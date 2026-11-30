@@ -56,9 +56,30 @@ Both are off when the table or key is absent. A malformed table, or
 reads as both off; the Settings tab shows the resolved state read-only. Set the
 ref of an Initiative born without one with `bd update <id> --external-ref R`.
 
+## Land strategy
+
+`land_strategy` in `.mugicrew/config.toml` (`mugicrew init workspace
+--land-strategy local|push|gitlab` writes it) chooses how a Landing reaches
+mainline. The default is `local`.
+
+```toml
+land_strategy = "push"
+```
+
+- `local`: fast-forward local main; no path touches a remote.
+- `push`: compose and gate like `local`, then push the squash to the git remote's
+  main before local main moves. Needs a writable git remote and an unattended
+  credential ([install](install.md#push), [landing](landing.md#the-push-strategy)).
+- `gitlab`: land through a Forge Merge Request ([gitlab](gitlab.md)).
+
+Put it at the top level, before any `[context.*]` table. A nested repo context
+lands under the same strategy, and under `push` or `gitlab` it needs its own
+remote (loop start refuses one without).
+
 ## The land gate
 
-A Checkpoint landed with the `local` strategy is first built with nix. Set
+A Checkpoint or a Chart landed with the `local` or `push` strategy is first built with nix
+(a Chart that lands as a bead pin, with nothing ahead of mainline, is not gated). Set
 `gate = "<attr>"` at the top level of `config.toml` (before any `[context.*]`
 table) to name the flake package that build targets; with no `gate` key the
 land goes ungated and records a `gate.skipped` event. A context's own gate is
@@ -75,10 +96,37 @@ command runs as `sh -c '<gate_command>'` in the Landing's tree, at the landed
 repo's root (the child's root for a nested repo), in the loop's own environment
 with no devShell wrapping (write `nix develop -c make test` if you want one),
 under a 15 minute timeout. Exit 0 passes and the composed commit lands. Any other
-ordinary exit is a builder failure: it files a base-pinned Critique and closes the
-Landing `obsolete: build failed`. A command that cannot start (exec error, exit
+ordinary exit is a builder failure: it files a base-pinned Critique on a Checkpoint,
+or a `gate-failed` chart-conflict on a Chart, and closes the Landing
+`obsolete: build failed`. A command that cannot start (exec error, exit
 126 or 127), the timeout, or a signal-killed shell is infra: `gate.infra`, the
 Landing stays open to retry.
+
+## Background grace
+
+`background_grace = "5m"` is a top-level key of `config.toml` (before any
+`[context.*]` table), a Go duration string. The default is `5m`; `"0"` turns it
+off, so every Stop sets "your turn" again. It is layered like `auto_exit`: the
+machine-local `<git-common-dir>/mugicrew/config.toml` wins over the checked-in
+`.mugicrew/config.toml`, which wins over the default. A missing key falls
+through silently; a bare integer, a negative value or bad syntax logs
+`config.unusable` and falls through to the next layer. It is config-only: the
+Settings tab has no row for it.
+
+A turn that ends with background work pending (a running background task or a
+scheduled session cron) is held out of "your turn" for at most this period, so
+the session reads as working and is not in Actionable. An ask still shows at
+once. A changed value applies from the next Stop with pending work.
+
+Accepted consequences:
+
+- A session doing real background work for longer than the period shows as
+  "your turn" early.
+- A recurring cron with an interval shorter than the period keeps a session from
+  ever showing as "your turn", though an ask still shows.
+- A question asked in prose beside a long-lived task shows up to one period late.
+
+See ADR 0447 (`docs/adr/0447-mugicrew-pending-background-work-holds-waiting-back-for-a-grace-period.md`).
 
 ## The personal layer
 
@@ -103,7 +151,8 @@ turn it off too, and `MUGICREW_EFFORT` plays no part.
 
 An open Latch is re-checked on the interval of the system it watches:
 `[jira] poll_interval` for a Jira ticket, `[gitlab] poll_interval` for a GitLab
-merge request. Each is a Go duration (default `15m`, minimum `1m`) in the layered
+merge request, a deploy-reach Latch (`latch mr --until deployed:<env>`) included;
+it has no key of its own. Each is a Go duration (default `15m`, minimum `1m`) in the layered
 `config.toml`; an unparseable or under-minimum value logs `config.unusable` and
 uses the default. Both are read once per loop start.
 

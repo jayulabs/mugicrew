@@ -385,37 +385,50 @@ func TestInitsRowHintsAndCoverage(t *testing.T) {
 	checkCoverage(t, "Inits row drawer", open, true, "5", "J", "K", "ctrl+down", "ctrl+up")
 }
 
-// A large graph (thousands of beads, deep subtrees) must not stall the refresh fold: the
-// counts are computed on the Update goroutine every snapshot.
-func TestInitStatsOfStaysCheapOnALargeGraph(t *testing.T) {
+// initStatsFixture is n Initiatives of members beads each: chains 5 deep, every fifth a Checkpoint.
+func initStatsFixture(n, members int) []bd.Bead {
 	var bs []bd.Bead
-	for in := 0; in < 8; in++ {
+	for in := 0; in < n; in++ {
 		root := fmt.Sprintf("in%d", in)
 		bs = append(bs, dbead(root, contract.KindInitiative, "open", "", 1))
 		parent := root
-		for n := 0; n < 400; n++ { // a chain of 5 levels under each Initiative, many Checkpoints
-			id := fmt.Sprintf("b%d-%d", in, n)
+		for k := 0; k < members; k++ {
+			id := fmt.Sprintf("b%d-%d", in, k)
 			kind := contract.KindErrand
-			if n%5 == 0 {
+			if k%5 == 0 {
 				kind = contract.KindCheckpoint
 			}
 			bs = append(bs, dbead(id, kind, "open", parent, 2))
-			if n%5 != 4 {
+			if k%5 != 4 {
 				parent = id
 			} else {
 				parent = root
 			}
 		}
 	}
-	m := sized(t, 160, 40)
-	m.beads = bs
-	start := time.Now()
-	got := m.initStatsOf()
-	if d := time.Since(start); d > 50*time.Millisecond {
-		t.Errorf("initStatsOf over %d beads took %v, want < 50ms", len(bs), d)
+	return bs
+}
+
+// A large graph (thousands of beads, deep subtrees) must not stall the refresh fold: the
+// counts are computed on the Update goroutine every snapshot. Counted in steps, not timed:
+// a wall-clock ceiling fails on a loaded host. Doubling the members per Initiative must
+// not square the work, and one subtree call hops at most 8 per bead.
+func TestInitStatsOfStaysCheapOnALargeGraph(t *testing.T) {
+	steps := func(members int) int {
+		m := sized(t, 160, 40)
+		m.beads = initStatsFixture(8, members)
+		got, n := m.initStatsCounted()
+		if members == 400 && got["in0"].cpOpen != 80 {
+			t.Errorf("in0 cpOpen = %d, want 80", got["in0"].cpOpen)
+		}
+		if _, hops := subtreeCounted(m.beads, "in0"); hops > 8*len(m.beads) {
+			t.Errorf("subtree hopped %d times over %d beads, want <= 8n", hops, len(m.beads))
+		}
+		return n
 	}
-	if got["in0"].cpOpen != 80 {
-		t.Errorf("in0 cpOpen = %d, want 80", got["in0"].cpOpen)
+	small, large := steps(400), steps(800)
+	if large > 2*small {
+		t.Errorf("initStatsOf steps grew %d -> %d doubling the members, want <= 2x", small, large)
 	}
 }
 
@@ -435,25 +448,24 @@ func TestInitsNewOpensInitiativeForm(t *testing.T) {
 }
 
 func TestInitsNewSavesInitiativeNotSignal(t *testing.T) {
-	var got, upd []string
-	m := initsModel(t, nil, nil) // before the seams: the model's setup installs its own
-	seam(t, &newSignal, func(string, string) (string, error) { t.Fatal("filed a Signal"); return "", nil })
-	seam(t, &newInitiative, func(title, body, _ string) (string, error) { got = []string{title, body}; return "i9", nil })
-	seam(t, &updateBead, func(id string, a []string) error { upd = append([]string{id}, a...); return nil })
+	m := initsModel(t, nil, nil)
 	m = typeText(t, pressN(t, m, "i"), "Seed")
 	m = press(t, press(t, press(t, m, tabKey()), runeKey("+")), ctrlS())
-	if !slices.Equal(got, []string{"Seed", ""}) || !slices.Equal(upd, []string{"i9", "--priority", "1"}) || len(m.modals) != 0 || !strings.Contains(m.status, "filed Initiative i9") {
-		t.Fatalf("got %v upd %v modals %d status %q", got, upd, len(m.modals), m.status)
+	got := filedOf(t, contract.KindInitiative)
+	if len(got) != 1 || got[0].Title != "Seed" || got[0].Description != "" || got[0].Priority != 1 || got[0].Parent != "" || len(m.modals) != 0 || !strings.Contains(m.status, "filed Initiative "+got[0].ID) {
+		t.Fatalf("filed %+v modals %d status %q", got, len(m.modals), m.status)
+	}
+	if sigs := filedOf(t, contract.KindSignal); len(sigs) != 0 {
+		t.Errorf("filed a Signal too: %+v", sigs)
 	}
 }
 
 func TestInitsNewEmptyTitleAndFailureKeepForm(t *testing.T) {
 	m := pressN(t, initsModel(t, nil, nil), "i")
-	seam(t, &newInitiative, func(string, string, string) (string, error) { t.Fatal("filed"); return "", nil })
-	if m = press(t, m, ctrlS()); len(m.modals) != 1 || !strings.Contains(view(m), "title required") {
+	if m = press(t, m, ctrlS()); len(m.modals) != 1 || !strings.Contains(view(m), "title required") || len(filedOf(t, contract.KindInitiative)) != 0 {
 		t.Errorf("empty title:\n%s", view(m))
 	}
-	seam(t, &newInitiative, func(string, string, string) (string, error) { return "", errTest })
+	graph(t).FailOn("Create", "*", errTest)
 	m = press(t, typeText(t, m, "T"), ctrlS())
 	if len(m.modals) != 1 || !strings.Contains(view(m), "boom") || m.modals[0].sf.title.text != "T" {
 		t.Errorf("failed write lost the form:\n%s", view(m))

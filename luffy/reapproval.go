@@ -11,12 +11,6 @@ import (
 	"jayulabs.org/mugicrew/git"
 )
 
-// The reads the re-approval rule makes, as seams so tests stay off a real bd and Forge.
-var (
-	approvalsOf  = func(container string) ([]bd.Bead, error) { return bd.ChildrenOfKind(container, contract.KindApproval) }
-	gatePivotsOf = func(container string) ([]bd.Bead, error) { return bd.BlockersOfKind(container, contract.KindPivot) }
-)
-
 // reapproval is the verdict on an Approval that finds its MR already un-drafted with
 // auto-approve off (Spec FR 19–24, 26): skip closes it approved with History; otherwise
 // the MR is set back to Draft with History (empty when no pivot caused it) and it waits.
@@ -80,11 +74,11 @@ func decideReapproval(kind contract.Kind, self bd.Bead, approvals, pivots []bd.B
 // reapprove handles an Approval whose container's MR is already un-drafted: it closes the
 // Approval approved on the skip; otherwise the MR is back to Draft and the Approval waits.
 func reapprove(ctx contract.Ctx, container, a bd.Bead) error {
-	approvals, err := approvalsOf(container.ID)
+	approvals, err := bd.ChildrenOfKind(container.ID, contract.KindApproval)
 	if err != nil {
 		return err
 	}
-	pivots, err := gatePivotsOf(container.ID)
+	pivots, err := bd.BlockersOfKind(container.ID, contract.KindPivot)
 	if err != nil {
 		return err
 	}
@@ -93,7 +87,7 @@ func reapprove(ctx contract.Ctx, container, a bd.Bead) error {
 		if _, err := appendHistory(a, v.history); err != nil {
 			return err
 		}
-		return closeOnPublish(ctx, a.ID, bd.ApprovedReason, nil)
+		return bd.CloseOnPublish(ctx, a.ID, bd.ApprovedReason, nil)
 	}
 	if v.history != "" {
 		body, err := appendHistory(a, v.history)
@@ -105,7 +99,7 @@ func reapprove(ctx contract.Ctx, container, a bd.Bead) error {
 	if err := ApprovalMR.Open(container, a, true); err != nil {
 		return fmt.Errorf("open MR: %w", err)
 	}
-	return edgesOnPublish(ctx, a.ID, nil)
+	return bd.EdgesOnPublish(ctx, a.ID, nil)
 }
 
 // appendHistory ends the Approval's body with line unless it already ends so: a
@@ -116,7 +110,7 @@ func appendHistory(a bd.Bead, line string) (string, error) {
 		return a.Description, nil
 	}
 	body := bd.EndApprovalHistory(a.Description, line)
-	return body, updateBody(a.ID, []string{"--description", body})
+	return body, bd.SetDescription(a.ID, body, bd.UnderClaim(a.ID))
 }
 
 // carriedLaps is the Approval History line of each carried Approval newer than the newest
@@ -157,7 +151,7 @@ func carriedLapsFor(a bd.Bead) []string {
 	if a.Parent == "" {
 		return nil
 	}
-	approvals, err := approvalsOf(a.Parent)
+	approvals, err := bd.ChildrenOfKind(a.Parent, contract.KindApproval)
 	if err != nil {
 		return nil
 	}

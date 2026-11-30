@@ -32,7 +32,11 @@ func (e *RefusedError) Error() string {
 // target that is not an open Initiative; otherwise one bd update --parent
 // re-parents the head alone, replacing any prior Initiative, so a move is one
 // call. Closed predecessors keep their place. Adoption is a human act.
-func AdoptChain(head, initiative string) error {
+func AdoptChain(head, initiative string) error { return AdoptChainUnder(head, initiative, nil) }
+
+// AdoptChainUnder is AdoptChain with its read-then-write serialized by s; the shell verb
+// and withdraw's seam pass none.
+func AdoptChainUnder(head, initiative string, s Serializer) error {
 	all, err := ListAll()
 	if err != nil {
 		return err
@@ -56,7 +60,7 @@ func AdoptChain(head, initiative string) error {
 	case ini.Kind != contract.KindInitiative || ini.Status == "closed":
 		return refuse("adopt", head, "the target is not an open Initiative", []Bead{ini})
 	}
-	if _, err := run("update", head, "--parent", initiative); err != nil {
+	if err := core.SetField(head, ParentField, initiative, s); err != nil {
 		return err
 	}
 	slog.Info("initiative.adopt", "bead", head, "initiative", initiative, "from", h.Parent)
@@ -83,7 +87,10 @@ func requireOpenInitiative(verb, id string) error {
 // ReleaseChain is `mugicrew initiative release` (Spec D5, FR16): it clears an
 // unclosed member chain head's parent, refusing a closed head or a bead that
 // is no Initiative's member.
-func ReleaseChain(head string) error {
+func ReleaseChain(head string) error { return ReleaseChainUnder(head, nil) }
+
+// ReleaseChainUnder is ReleaseChain with its read-then-write serialized by s.
+func ReleaseChainUnder(head string, s Serializer) error {
 	all, err := ListAll()
 	if err != nil {
 		return err
@@ -100,7 +107,7 @@ func ReleaseChain(head string) error {
 	case ReleaseRequiredWhy(h) != "" && RequireInitiativesOn():
 		return refuse("release", head, ReleaseRequiredWhy(h), []Bead{h})
 	}
-	if _, err := run("update", head, "--parent", ""); err != nil {
+	if err := core.SetField(head, ParentField, "", s); err != nil {
 		return err
 	}
 	slog.Info("initiative.release", "bead", head, "initiative", h.Parent)

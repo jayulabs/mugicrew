@@ -35,7 +35,7 @@ func histCommits() []git.MainlineCommit {
 		{SHA: "0000004aaaa", Time: now, Kind: "chart", Lands: "ch-a"},
 		{SHA: "0000005aaaa", Time: now, Kind: "spec", Lands: "sp-a"},
 		{SHA: "0000006aaaa", Time: now.Add(-48 * time.Hour), Kind: "checkpoint", Lands: "cp-b"},
-		{SHA: "0000007aaaa", Time: now, Kind: "checkpoint", Lands: "cp-gone"},
+		{SHA: "0000007aaaa", Time: now, Kind: "checkpoint", Lands: "cp-gone", Subject: "feat(mugicrew): Gone title"},
 		{SHA: "0000008aaaa", Time: now, Kind: "checkpoint", Lands: "cp-a"},
 	}
 }
@@ -74,7 +74,7 @@ func TestHistoryFoldsAndBadges(t *testing.T) {
 	v := body(m)
 	for _, want := range []string{"0000001 · 0m · leading", "0000003 · 0m · fix typo", "↺ 0000002 · 1h · revert of Alpha (cp-a)",
 		"0000004 · 0m · Gamma (ch-a)  CHART", "0000005 · 0m · Delta (sp-a) SPEC",
-		"0000006 · 2d · Beta (cp-b) rollback pending  CHECKPOINT", "0000008 · 0m · Alpha (cp-a) rolled back  CHECKPOINT", "cp-gone  CHECKPOINT"} {
+		"0000006 · 2d · Beta (cp-b) rollback pending  CHECKPOINT", "0000008 · 0m · Alpha (cp-a) rolled back  CHECKPOINT", "Gone title (cp-gone)  CHECKPOINT"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("History lacks %q:\n%s", want, v)
 		}
@@ -89,6 +89,64 @@ func TestHistoryFoldsAndBadges(t *testing.T) {
 	fresh, _ = send(t, fresh, histLoad(histCommits(), histBeads()))
 	if histSel(press(t, fresh, runeKey("6"))) != "0000001aaaa" {
 		t.Errorf("first selection is not the top row")
+	}
+}
+
+func TestSubjectTitle(t *testing.T) {
+	for _, c := range []struct {
+		revert  bool
+		subject string
+		want    string
+	}{
+		{false, "feat(mugicrew): T", "T"},
+		{false, "docs(lineage): T", "T"},
+		{false, "feat: T", "T"},
+		{false, "feat(old ctx): T (JIRA-1)", "T (JIRA-1)"},
+		{true, "revert: feat(mugicrew): T", "T"},
+		{true, "feat(mugicrew): T", ""},
+		{false, "land checkpoint/x", ""},
+		{false, "anchor Spec: x", ""},
+		{true, "revert abc123", ""},
+		{false, "chore: x", ""},
+		{false, "feat(mugicrew): ", ""},
+	} {
+		if got := subjectTitle(c.revert, c.subject); got != c.want {
+			t.Errorf("subjectTitle(%v, %q) = %q, want %q", c.revert, c.subject, got, c.want)
+		}
+	}
+}
+
+func TestHistoryTitleChain(t *testing.T) {
+	now := time.Now()
+	commits := []git.MainlineCommit{
+		{SHA: "0000001aaaa", Time: now, Kind: "chart", Lands: "ch-old", Subject: "docs(mugicrew): Old chart"},
+		{SHA: "0000002aaaa", Time: now, Reverts: "cp-x", Subject: "revert: feat(mugicrew): Alpha"},
+		{SHA: "0000003aaaa", Time: now, Kind: "checkpoint", Lands: "cp-live", Subject: "feat(mugicrew): Land-time title"},
+		{SHA: "0000004aaaa", Time: now, Kind: "checkpoint", Lands: "cp-old", Subject: "land checkpoint/cp-old"},
+	}
+	beads := []bd.Bead{{ID: "cp-live", Kind: contract.KindCheckpoint, Container: true, Status: "closed", Title: "Live title"}}
+	m := sized(t, 100, 24)
+	m, _ = send(t, m, histLoad(commits, beads))
+	m, _ = send(t, m, runeKey("6"))
+	v := body(m)
+	for _, want := range []string{"Old chart (ch-old)  CHART", "revert of Alpha (cp-x)", "Live title (cp-live)  CHECKPOINT", "cp-old  CHECKPOINT"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("History lacks %q:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "Land-time title") || strings.Contains(v, "land checkpoint/cp-old") {
+		t.Errorf("History shows a subject it should not:\n%s", v)
+	}
+	m = press(t, goSha(t, m, "0000003"), runeKey("j")) // legacy cp-old: bare id
+	if m = press(t, m, runeKey("u")); len(m.modals) != 1 || m.modals[0].inputs[0].text != "Roll back cp-old" {
+		t.Errorf("legacy row did not pre-fill the bare id")
+	}
+	gone := sized(t, 100, 24)
+	gone, _ = send(t, gone, histLoad(histCommits(), histBeads()))
+	gone, _ = send(t, gone, runeKey("6"))
+	gone = press(t, goSha(t, gone, "0000007"), runeKey("u"))
+	if len(gone.modals) != 1 || gone.modals[0].inputs[0].text != "Roll back Gone title" {
+		t.Errorf("old row did not pre-fill the derived title:\n%s", body(gone))
 	}
 }
 
@@ -155,8 +213,6 @@ func TestHistoryRevealAndScope(t *testing.T) {
 }
 
 func TestHistoryRefusalsOpenNothing(t *testing.T) {
-	filed := 0
-	seam(t, &newRollback, func(string, string, bd.Bead) (string, error) { filed++; return "x", nil })
 	m := historyModel(t)
 	check := func(name, want string) {
 		t.Helper()
@@ -184,61 +240,102 @@ func TestHistoryRefusalsOpenNothing(t *testing.T) {
 	if r := press(t, empty, runeKey("u")); len(r.modals) != 0 || r.status != "nothing to roll back" {
 		t.Errorf("empty: modals=%d status=%q", len(r.modals), r.status)
 	}
-	if filed != 0 {
-		t.Error("a refusal filed a Rollback")
+	if got := filedOf(t, contract.KindRollback); len(got) != 0 {
+		t.Errorf("a refusal filed %+v", got)
 	}
 }
 
 func TestHistoryRollbackFormFilesOnSubmitOnly(t *testing.T) {
-	var got []string
-	seam(t, &newRollback, func(title, body string, target bd.Bead) (string, error) {
-		got = append(got, title, body, target.ID)
-		return "rb-new", nil
-	})
 	m := goSha(t, historyModel(t), "0000006") // cp-b, unbadged
 	m = press(t, m, runeKey("u"))
 	if len(m.modals) != 1 || m.modals[0].inputs[0].text != "Roll back Beta" || !strings.Contains(body(m), "Rollback of cp-b") {
 		t.Fatalf("u did not open the prefilled form:\n%s", body(m))
 	}
-	if got != nil {
+	if got := filedOf(t, contract.KindRollback); got != nil {
 		t.Fatal("opening filed")
 	}
-	if c := press(t, m, tea.KeyMsg{Type: tea.KeyEsc}); len(c.modals) != 0 || got != nil {
-		t.Errorf("esc: modals=%d filed=%v", len(c.modals), got)
+	if c := press(t, m, tea.KeyMsg{Type: tea.KeyEsc}); len(c.modals) != 0 || filedOf(t, contract.KindRollback) != nil {
+		t.Errorf("esc: modals=%d filed=%v", len(c.modals), filedOf(t, contract.KindRollback))
 	}
 	blank := m
 	blank.modals = slices.Clone(m.modals)
 	blank.modals[0].inputs = []line{lineAt("  "), {}}
-	if b := press(t, blank, tea.KeyMsg{Type: tea.KeyEnter}); len(b.modals) != 1 || got != nil {
-		t.Errorf("blank title: modals=%d filed=%v, want the form kept", len(b.modals), got)
+	if b := press(t, blank, tea.KeyMsg{Type: tea.KeyEnter}); len(b.modals) != 1 || filedOf(t, contract.KindRollback) != nil {
+		t.Errorf("blank title: modals=%d filed=%v, want the form kept", len(b.modals), filedOf(t, contract.KindRollback))
 	}
 	m = typeText(t, press(t, m, tea.KeyMsg{Type: tea.KeyTab}), "x")
 	m = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	if want := []string{"Roll back Beta", "x", "cp-b"}; !slices.Equal(got, want) || len(m.modals) != 0 {
-		t.Errorf("submit: filed %v modals=%d, want %v", got, len(m.modals), want)
+	got := filedOf(t, contract.KindRollback)
+	if len(got) != 1 || got[0].Title != "Roll back Beta" || got[0].Description != "x" || !slices.Equal(got[0].Related, []string{"cp-b"}) || len(m.modals) != 0 {
+		t.Fatalf("submit: filed %+v modals=%d, want one Rollback titled Roll back Beta, body x, related to cp-b", got, len(m.modals))
 	}
-	if m.status != "filed Rollback rb-new of cp-b" {
-		t.Errorf("status = %q", m.status)
+	if want := "filed Rollback " + got[0].ID + " of cp-b"; m.status != want {
+		t.Errorf("status = %q, want %q", m.status, want)
 	}
 }
 
 // A failed create takes the form's retry path: the form stays open with the error.
 func TestHistoryRollbackCreateErrorRetries(t *testing.T) {
-	seam(t, &newRollback, func(string, string, bd.Bead) (string, error) { return "", errors.New("bd down") })
 	m := press(t, goSha(t, historyModel(t), "0000006"), runeKey("u"))
+	graph(t).FailOn("Create", "*", errors.New("bd down"))
 	m = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if len(m.modals) != 1 || !strings.Contains(body(m), "create: bd down") {
 		t.Errorf("modals=%d, want the form reopened with the error:\n%s", len(m.modals), body(m))
 	}
 }
 
+// An old row (Checkpoint left the snapshot) loads its target from the graph on
+// submit, so the filer sees the target's own context: and repo: stamp.
+func TestHistoryRollbackOldRowLoadsTarget(t *testing.T) {
+	submit := func(t *testing.T, labels []string, sha string) (Model, []bd.Bead) {
+		m := goSha(t, historyModel(t), sha)
+		graph(t).Seed(bd.Bead{ID: "cp-gone", Kind: contract.KindCheckpoint, Status: "closed", Labels: labels}) // the old row's target, off the snapshot
+		m = press(t, m, runeKey("u"))
+		return press(t, m, tea.KeyMsg{Type: tea.KeyEnter}), filedOf(t, contract.KindRollback)
+	}
+	stamped := []string{"kind:checkpoint", "context:vendor", "repo:vendor/x"}
+	t.Run("stamped", func(t *testing.T) {
+		_, got := submit(t, stamped, "0000007")
+		if len(got) != 1 || !slices.Equal(got[0].Related, []string{"cp-gone"}) || !slices.Contains(got[0].Labels, "context:vendor") || !slices.Contains(got[0].Labels, "repo:vendor/x") {
+			t.Errorf("filed=%+v, want a Rollback of cp-gone carrying the loaded stamp", got)
+		}
+	})
+	t.Run("unstamped", func(t *testing.T) {
+		_, got := submit(t, []string{"kind:checkpoint"}, "0000007")
+		if len(got) != 1 || slices.ContainsFunc(got[0].Labels, func(l string) bool { return strings.HasPrefix(l, "context:") || strings.HasPrefix(l, "repo:") }) {
+			t.Errorf("filed=%+v, want one Rollback with no stamp", got)
+		}
+	})
+	t.Run("snapshot row reads nothing", func(t *testing.T) {
+		graph(t).FailOn("Show", "*", errors.New("unexpected")) // a snapshot row reads no bead
+		_, got := submit(t, nil, "0000006")
+		if len(got) != 1 || !slices.Equal(got[0].Related, []string{"cp-b"}) {
+			t.Errorf("filed=%+v, want a Rollback of the snapshot bead", got)
+		}
+	})
+}
+
+func TestHistoryRollbackOldRowReadErrorRetries(t *testing.T) {
+	m := goSha(t, historyModel(t), "0000007")
+	graph(t).Seed(bd.Bead{ID: "cp-gone", Kind: contract.KindCheckpoint, Status: "closed", Labels: []string{"context:vendor"}})
+	graph(t).FailOn("Show", "cp-gone", errors.New("bd down"))
+	m = press(t, m, runeKey("u"))
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if filed := len(filedOf(t, contract.KindRollback)); filed != 0 || len(m.modals) != 1 || !strings.Contains(body(m), "create: bd down") {
+		t.Fatalf("filed=%d modals=%d, want the form kept with the error:\n%s", filed, len(m.modals), body(m))
+	}
+	graph(t).Heal("Show", "cp-gone")
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if filed := len(filedOf(t, contract.KindRollback)); filed != 1 || len(m.modals) != 0 {
+		t.Errorf("retry: filed=%d modals=%d, want one filing", filed, len(m.modals))
+	}
+}
+
 func TestHistoryRollbackSubmitRechecksGate(t *testing.T) {
-	filed := 0
-	seam(t, &newRollback, func(string, string, bd.Bead) (string, error) { filed++; return "x", nil })
 	m := press(t, goSha(t, historyModel(t), "0000006"), runeKey("u"))
 	m.beads = append(m.beads, bd.Bead{ID: "rb", Kind: contract.KindRollback, Status: "open", Related: []string{"cp-b"}})
 	m = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	if filed != 0 || m.status != "cp-b: rollback pending" {
+	if filed := len(filedOf(t, contract.KindRollback)); filed != 0 || m.status != "cp-b: rollback pending" {
 		t.Errorf("filed=%d status=%q, want refused", filed, m.status)
 	}
 }
@@ -392,5 +489,63 @@ func TestHistorySelectedLandKeepsBadgeColour(t *testing.T) {
 	}
 	if w := lipgloss.Width(sel); w != 100 {
 		t.Errorf("selected row width %d, want 100", w)
+	}
+}
+
+func TestHistoryOldCheckpointResolvesOpenRollback(t *testing.T) {
+	m := historyModel(t)
+	// cp-gone is a land absent from the snapshot.
+	if v := body(m); strings.Contains(v, "(cp-gone) rollback pending") {
+		t.Fatalf("badge without a Rollback:\n%s", v)
+	}
+	if o := press(t, goSha(t, m, "0000007"), runeKey("u")); len(o.modals) != 1 {
+		t.Errorf("without a Rollback u should open the form, modals=%d", len(o.modals))
+	}
+	m.beads = append(m.beads, bd.Bead{ID: "rb", Kind: contract.KindRollback, Status: "open", Related: []string{"cp-gone"}})
+	m, _ = send(t, m, histLoad(histCommits(), m.beads))
+	if v := body(m); !strings.Contains(v, "(cp-gone) rollback pending  CHECKPOINT") {
+		t.Errorf("old row lacks the badge:\n%s", v)
+	}
+	r := press(t, goSha(t, m, "0000007"), runeKey("u"))
+	if len(r.modals) != 0 || r.status != "cp-gone: rollback pending" || len(filedOf(t, contract.KindRollback)) != 0 {
+		t.Errorf("modals=%d status=%q filed=%v", len(r.modals), r.status, filedOf(t, contract.KindRollback))
+	}
+	// The form's submit recheck refuses too.
+	f := press(t, goSha(t, historyModel(t), "0000007"), runeKey("u"))
+	f.beads = append(f.beads, bd.Bead{ID: "rb", Kind: contract.KindRollback, Status: "open", Related: []string{"cp-gone"}})
+	f = press(t, f, tea.KeyMsg{Type: tea.KeyEnter})
+	if filed := len(filedOf(t, contract.KindRollback)); filed != 0 || f.status != "cp-gone: rollback pending" {
+		t.Errorf("submit: filed=%d status=%q", filed, f.status)
+	}
+}
+
+func TestHistoryOldRevertedCheckpointStaysRolledBack(t *testing.T) {
+	cs := append(histCommits(), git.MainlineCommit{SHA: "0000009aaaa", Time: time.Now(), Reverts: "cp-gone", Subject: "revert: feat(mugicrew): Gone title"})
+	bs := append(histBeads(), bd.Bead{ID: "rb", Kind: contract.KindRollback, Status: "open", Related: []string{"cp-gone"}})
+	m := sized(t, 100, 24)
+	m, _ = send(t, m, histLoad(cs, bs))
+	m, _ = send(t, m, runeKey("6"))
+	if v := body(m); !strings.Contains(v, "(cp-gone) rolled back  CHECKPOINT") {
+		t.Errorf("want rolled back:\n%s", v)
+	}
+}
+
+// A merge-method land and its merge-method revert, as MainlineLog reads them off the
+// merges' second parents, show as a land row with its kind badge (rolled back) and a
+// revert row.
+func TestHistoryMergeShapedLandAndRevert(t *testing.T) {
+	now := time.Now()
+	cs := []git.MainlineCommit{
+		{SHA: "0000002aaaa", Time: now, Reverts: "cp-m", Subject: "revert: feat(mugicrew): Merged title"},
+		{SHA: "0000001aaaa", Time: now, Kind: "checkpoint", Lands: "cp-m", Subject: "feat(mugicrew): Merged title"},
+	}
+	m := sized(t, 100, 24)
+	m, _ = send(t, m, histLoad(cs, []bd.Bead{{ID: "cp-m", Kind: contract.KindCheckpoint, Status: "closed", Title: "Merged"}}))
+	m, _ = send(t, m, runeKey("6"))
+	v := body(m)
+	for _, want := range []string{"↺ 0000002 · 0m · revert of Merged (cp-m)", "0000001 · 0m · Merged (cp-m) rolled back  CHECKPOINT"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("History lacks %q:\n%s", want, v)
+		}
 	}
 }

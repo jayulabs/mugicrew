@@ -14,7 +14,7 @@ import (
 	"jayulabs.org/mugicrew/git"
 )
 
-const initWorkspaceUsage = "usage: mugicrew init workspace [--land-strategy local|gitlab] [--require-initiatives <bool>] [--external-ref <bool>] [--jira-site <host>] [--context name=[repo:|path:]dir]..."
+const initWorkspaceUsage = "usage: mugicrew init workspace [--land-strategy local|push|gitlab] [--require-initiatives <bool>] [--external-ref <bool>] [--jira-site <host>] [--context name=[repo:|path:]dir]..."
 
 // runInitWorkspace is `mugicrew init workspace`: write the shared settings the
 // Workspace owns into .mugicrew/config.toml of the current linked worktree,
@@ -23,7 +23,7 @@ const initWorkspaceUsage = "usage: mugicrew init workspace [--land-strategy loca
 func runInitWorkspace(args []string, in io.Reader, w io.Writer) int {
 	fs := flag.NewFlagSet("init workspace", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	land := fs.String("land-strategy", "", "local or gitlab")
+	land := fs.String("land-strategy", "", "local, push or gitlab")
 	req := fs.String("require-initiatives", "", "true or false")
 	ext := fs.String("external-ref", "", "true or false")
 	site := fs.String("jira-site", "", "bare Jira host; empty clears it")
@@ -75,7 +75,7 @@ func runInitWorkspace(args []string, in io.Reader, w io.Writer) int {
 		if cur.LandStrategy != nil {
 			def = *cur.LandStrategy
 		}
-		v, ok := pr.ask("land strategy ("+git.LandStrategyLocal+"|"+git.LandStrategyGitlab+")", def, checkLandStrategy)
+		v, ok := pr.ask("land strategy ("+git.LandStrategyLocal+"|"+git.LandStrategyPush+"|"+git.LandStrategyGitlab+")", def, checkLandStrategy)
 		if !ok {
 			return fail("input ended before a valid land strategy")
 		}
@@ -86,7 +86,7 @@ func runInitWorkspace(args []string, in io.Reader, w io.Writer) int {
 			return fail("current land_strategy %q: %s", landV, rule)
 		}
 	default:
-		return fail("no flag and no current value; pass --land-strategy <local|gitlab>")
+		return fail("no flag and no current value; pass --land-strategy <local|push|gitlab>")
 	}
 	switch {
 	case given["require-initiatives"]:

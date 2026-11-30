@@ -43,14 +43,15 @@ func TestRevertMergedWithoutTrailerHoldsOnAErrand(t *testing.T) {
 	if err := reconcileRollback(r.rollback()); err == nil {
 		t.Fatal("want the tick to fail while the trailer is missing")
 	}
-	if !slices.Equal(r.errands, []string{"ws-rb|Merged MR: !9\n"}) || !strings.Contains(r.errandBody, "Reverts-Checkpoint: ws-cp") {
-		t.Errorf("errands %q body %q, want one Errand blocking the Rollback naming the trailer", r.errands, r.errandBody)
+	holds := r.holds()
+	if len(holds) != 1 || !strings.Contains(holds[0].Description, "Merged MR: !9\n") || !strings.Contains(holds[0].Description, "Reverts-Checkpoint: ws-cp") {
+		t.Fatalf("holds %+v, want one Errand blocking the Rollback naming the trailer", holds)
 	}
-	if !slices.Equal(r.raisers, []string{""}) {
-		t.Errorf("raisers %q, want none for the revert MR's trailerless hold", r.raisers)
+	if len(holds[0].DiscoveredFrom) != 0 {
+		t.Errorf("raisers %q, want none for the revert MR's trailerless hold", holds[0].DiscoveredFrom)
 	}
-	if len(r.closed) != 0 || r.fetches != 2 {
-		t.Errorf("closed %v fetches %d, want an open Rollback after a second fetch", r.closed, r.fetches)
+	if rbDone(r) || r.fetches != 2 {
+		t.Errorf("closed %v fetches %d, want an open Rollback after a second fetch", rbDone(r), r.fetches)
 	}
 }
 
@@ -59,8 +60,8 @@ func TestRevertHumanCloseAbandons(t *testing.T) {
 	stubRollbackSeams(t, r)
 	evs := eventlogtest.Capture(t)
 	tick(t, r)
-	if r.reasons["ws-rb"] != "abandoned: revert MR closed" || len(r.successors) != 0 {
-		t.Errorf("reasons %v successors %v, want abandoned with no successor", r.reasons, r.successors)
+	if _, reason := r.rbClosed(); reason != "abandoned: revert MR closed" || len(r.successors()) != 0 {
+		t.Errorf("reason %q successors %v, want abandoned with no successor", reason, r.successors())
 	}
 	if e := eventNamed(*evs, "revert.closed"); e.Attrs["mr"] != 9 {
 		t.Errorf("revert.closed = %v, want mr=9", e)
@@ -69,11 +70,12 @@ func TestRevertHumanCloseAbandons(t *testing.T) {
 
 func TestRevertCloseAfterSuccessorResumesFixForward(t *testing.T) {
 	r := pendingRevert(forge.MR{State: "closed"})
-	r.successors = []bd.Successor{{Description: git.ConflictPin(&git.RevertConflict{Base: "forgesha", Paths: []string{"a.go"}})}}
+	pin := git.ConflictPin(&git.RevertConflict{Base: "forgesha", Paths: []string{"a.go"}})
+	r.preSucc = &pin
 	stubRollbackSeams(t, r)
 	tick(t, r)
-	if r.reasons["ws-rb"] != bd.FixForwardCloseReason("ws-new") || r.reasons["ws-rb"] == "abandoned: revert MR closed" {
-		t.Errorf("reasons %v, want the fix-forward close, not an abandon", r.reasons)
+	if _, reason := r.rbClosed(); reason != bd.FixForwardCloseReason("ws-new") {
+		t.Errorf("close reason %q, want the fix-forward close, not an abandon", reason)
 	}
 }
 
@@ -87,14 +89,14 @@ func TestRevertCleanRebuildRepinsAndForcePushes(t *testing.T) {
 	if want := []string{"ws-rb Reverts-Checkpoint: ws-cp newsha"}; !slices.Equal(r.pushes, want) {
 		t.Errorf("pushes = %q, want %q", r.pushes, want)
 	}
-	if !strings.Contains(r.body, "Commit: newsha") || strings.Contains(r.body, "Commit: pinsha") {
-		t.Errorf("body = %q, want the pin replaced", r.body)
+	if body := r.rbBody(); !strings.Contains(body, "Commit: newsha") || strings.Contains(body, "Commit: pinsha") {
+		t.Errorf("body = %q, want the pin replaced", body)
 	}
 	if e := eventNamed(*evs, "revert.rebuilt"); e.Attrs["mr"] != 9 || e.Attrs["old"] != "pinsha" || e.Attrs["new"] != "newsha" {
 		t.Errorf("revert.rebuilt = %v", e)
 	}
-	if len(r.closed)+len(r.successors) != 0 {
-		t.Errorf("closed %v successors %v, want the Rollback pending", r.closed, r.successors)
+	if rbDone(r) || len(r.successors()) != 0 {
+		t.Errorf("closed %v successors %v, want the Rollback pending", rbDone(r), r.successors())
 	}
 }
 
@@ -112,8 +114,8 @@ func TestRevertLingeringFlagOnCurrentPinDoesNotRebuild(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			tick(t, r)
 			tick(t, r)
-			if len(r.pushes) != 0 || strings.Contains(r.body, "newsha") || len(r.closed)+len(r.successors) != 0 {
-				t.Errorf("pushes %v body %q, want no rebuild", r.pushes, r.body)
+			if len(r.pushes) != 0 || strings.Contains(r.rbBody(), "newsha") || rbDone(r) || len(r.successors()) != 0 {
+				t.Errorf("pushes %v body %q, want no rebuild", r.pushes, r.rbBody())
 			}
 			if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.pending", "revert.pending"}) {
 				t.Errorf("events = %v", got)
@@ -135,14 +137,14 @@ func TestRevertConflictedRebuildFixesForwardThenClosesMR(t *testing.T) {
 			}
 			evs := eventlogtest.Capture(t)
 			tick(t, r)
-			if r.branches["checkpoint/ws-new"] != "forgesha" || r.seeds != 0 {
+			if r.branches["checkpoint/"+r.succ()] != "forgesha" || r.seeds != 0 {
 				t.Errorf("branches %v seeds %d, want the successor cut at the fetched main unseeded", r.branches, r.seeds)
 			}
 			if !slices.Equal(r.mrClosed, []int{9}) || !slices.Equal(r.closedAtSet, []string{"1"}) {
 				t.Errorf("MR closes %v with %v successors, want !9 closed after the successor", r.mrClosed, r.closedAtSet)
 			}
-			if r.reasons["ws-rb"] != bd.FixForwardCloseReason("ws-new") {
-				t.Errorf("reasons %v", r.reasons)
+			if _, reason := r.rbClosed(); reason != bd.FixForwardCloseReason(r.succ()) {
+				t.Errorf("close reason %q", reason)
 			}
 			if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.conflict", "handoff.done", "revert.mr_closed"}) {
 				t.Errorf("events = %v", got)
@@ -166,14 +168,14 @@ func TestRevertMovedMainTrial(t *testing.T) {
 	stubRollbackSeams(t, r)
 	revertOnto = func(string, string, string) (string, error) { return "", &git.RevertConflict{Base: "forgesha"} }
 	tick(t, r)
-	if r.reasons["ws-rb"] != bd.FixForwardCloseReason("ws-new") {
-		t.Errorf("reasons %v, want a fix-forward", r.reasons)
+	if _, reason := r.rbClosed(); reason != bd.FixForwardCloseReason(r.succ()) {
+		t.Errorf("close reason %q, want a fix-forward", reason)
 	}
 	r = moved()
 	stubRollbackSeams(t, r)
 	tick(t, r)
-	if len(r.pushes) != 0 || !strings.Contains(r.body, "Checked: forgesha") || len(r.closed) != 0 {
-		t.Errorf("pushes %v body %q closed %v, want a clean trial to record the base only", r.pushes, r.body, r.closed)
+	if len(r.pushes) != 0 || !strings.Contains(r.rbBody(), "Checked: forgesha") || rbDone(r) {
+		t.Errorf("pushes %v body %q closed %v, want a clean trial to record the base only", r.pushes, r.rbBody(), rbDone(r))
 	}
 }
 
@@ -188,28 +190,32 @@ func TestRevertRedPipelineRetriesOnceThenHolds(t *testing.T) {
 		stubRollbackSeams(t, r)
 		evs := eventlogtest.Capture(t)
 		tick(t, r) // retry
-		if !slices.Equal(r.retries, []int{42}) || !strings.Contains(r.body, "Retried: pipeline 42") || len(r.errands) != 0 {
-			t.Fatalf("retries %v body %q errands %v, want one retry recorded", r.retries, r.body, r.errands)
+		if !slices.Equal(r.retries, []int{42}) || !strings.Contains(r.rbBody(), "Retried: pipeline 42") || len(r.holds()) != 0 {
+			t.Fatalf("retries %v body %q holds %v, want one retry recorded", r.retries, r.rbBody(), r.holds())
 		}
 		tick(t, r) // failed again: hold
 		tick(t, r) // held: nothing new
-		if !slices.Equal(r.retries, []int{42}) || !slices.Equal(r.errands, []string{"ws-rb|Pipeline: 42\n"}) {
-			t.Errorf("infra=%v retries %v errands %v, want one retry and one Errand", infra, r.retries, r.errands)
+		holds := r.holds()
+		if !slices.Equal(r.retries, []int{42}) || len(holds) != 1 || !strings.Contains(holds[0].Description, "Pipeline: 42\n") {
+			t.Fatalf("infra=%v retries %v holds %+v, want one retry and one Errand", infra, r.retries, holds)
 		}
-		if !slices.Equal(r.raisers, []string{""}) {
-			t.Errorf("raisers %q, want none for a Rollback's revert-pipeline hold", r.raisers)
+		if len(holds[0].DiscoveredFrom) != 0 {
+			t.Errorf("raisers %q, want none for a Rollback's revert-pipeline hold", holds[0].DiscoveredFrom)
 		}
-		if !strings.Contains(r.errandBody, "https://gl/p/42") || !strings.Contains(r.errandBody, "tail of job 5") {
-			t.Errorf("errand body = %q, want the URL and the job tail", r.errandBody)
+		if d := holds[0].Description; !strings.Contains(d, "https://gl/p/42") || !strings.Contains(d, "tail of job 5") {
+			t.Errorf("errand body = %q, want the URL and the job tail", d)
 		}
-		if e := eventNamed(*evs, "revert.pipeline_failed"); e.Attrs["infra"] != infra || e.Attrs["pipeline"] != 42 || e.Attrs["mr"] != 9 || e.Attrs["errand"] != "ws-errand" {
+		if e := eventNamed(*evs, "revert.pipeline_failed"); e.Attrs["infra"] != infra || e.Attrs["pipeline"] != 42 || e.Attrs["mr"] != 9 || e.Attrs["errand"] != holds[0].ID {
 			t.Errorf("revert.pipeline_failed = %v", e)
+		}
+		if body := r.rbBody(); !strings.Contains(body, "Held: pipeline 42 t1") {
+			t.Errorf("body = %q, want the Held: line", body)
 		}
 		if e := eventNamed(*evs, "revert.retried"); e.Attrs["pipeline"] != 42 || e.Attrs["mr"] != 9 {
 			t.Errorf("revert.retried = %v", e)
 		}
-		if len(r.closed) != 0 {
-			t.Errorf("closed %v, want the Rollback held open", r.closed)
+		if rbDone(r) {
+			t.Error("want the Rollback held open")
 		}
 	}
 }
@@ -226,15 +232,15 @@ func TestRevertHeldRollbackResolves(t *testing.T) {
 	r.mr.State, r.mr.MergeCommitSHA = "merged", "mergesha"
 	stubRollbackSeams(t, r)
 	tick(t, r)
-	if len(r.successors) != 1 || len(r.reasons) != 1 || r.reasons["ws-rb"] != "handed off: ws-new" {
-		t.Errorf("successors %v reasons %v, want a handoff", r.successors, r.reasons)
+	if _, reason := r.rbClosed(); len(r.successors()) != 1 || reason != bd.HandedOffReason(r.succ()) {
+		t.Errorf("successors %v reason %q, want a handoff", r.successors(), reason)
 	}
 	r = held()
 	r.mr.State = "closed"
 	stubRollbackSeams(t, r)
 	tick(t, r)
-	if r.reasons["ws-rb"] != "abandoned: revert MR closed" {
-		t.Errorf("reasons %v, want abandoned", r.reasons)
+	if _, reason := r.rbClosed(); reason != "abandoned: revert MR closed" {
+		t.Errorf("close reason %q, want abandoned", reason)
 	}
 }
 
@@ -247,11 +253,11 @@ func TestRevertFirstBuildConflictFixesForward(t *testing.T) {
 	}
 	evs := eventlogtest.Capture(t)
 	tick(t, r)
-	if r.branches["checkpoint/ws-new"] != "forgesha" || r.seeds != 0 {
+	if r.branches["checkpoint/"+r.succ()] != "forgesha" || r.seeds != 0 {
 		t.Errorf("branches %v seeds %d, want the successor cut at the fetched main unseeded", r.branches, r.seeds)
 	}
-	if r.reasons["ws-rb"] != bd.FixForwardCloseReason("ws-new") {
-		t.Errorf("reasons %v", r.reasons)
+	if _, reason := r.rbClosed(); reason != bd.FixForwardCloseReason(r.succ()) {
+		t.Errorf("close reason %q", reason)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.conflict", "handoff.done"}) {
 		t.Errorf("events = %v", got)
@@ -273,16 +279,16 @@ func TestRevertRebuildOpeningFreshMRClosesItAndAbandonsNextTick(t *testing.T) {
 	}
 	evs := eventlogtest.Capture(t)
 	tick(t, r)
-	if !slices.Equal(r.mrClosed, []int{12}) || !strings.Contains(r.body, "MR: !9") {
-		t.Errorf("closed %v body %q, want the fresh !12 closed and MR: !9 kept", r.mrClosed, r.body)
+	if !slices.Equal(r.mrClosed, []int{12}) || !strings.Contains(r.rbBody(), "MR: !9") {
+		t.Errorf("closed %v body %q, want the fresh !12 closed and MR: !9 kept", r.mrClosed, r.rbBody())
 	}
 	if e := eventNamed(*evs, "revert.mr_closed"); e.Attrs["mr"] != 12 {
 		t.Errorf("revert.mr_closed = %v, want mr=12", e)
 	}
 	r.mr.State = "closed"
 	tick(t, r)
-	if r.reasons["ws-rb"] != "abandoned: revert MR closed" {
-		t.Errorf("reasons %v, want abandoned", r.reasons)
+	if _, reason := r.rbClosed(); reason != "abandoned: revert MR closed" {
+		t.Errorf("close reason %q, want abandoned", reason)
 	}
 }
 
@@ -296,8 +302,8 @@ func TestRevertUnpushedPinIsPushedToTheSameMR(t *testing.T) {
 	if want := []string{"ws-rb Reverts-Checkpoint: ws-cp newsha"}; !slices.Equal(r.pushes, want) {
 		t.Errorf("pushes = %q, want %q", r.pushes, want)
 	}
-	if strings.Contains(r.body, "Commit: pinsha") || len(r.mrClosed) != 0 {
-		t.Errorf("body %q closed %v, want no rebuild", r.body, r.mrClosed)
+	if strings.Contains(r.rbBody(), "Commit: pinsha") || len(r.mrClosed) != 0 {
+		t.Errorf("body %q closed %v, want no rebuild", r.rbBody(), r.mrClosed)
 	}
 }
 
@@ -308,8 +314,8 @@ func TestRevertForgeRebaseStaysPending(t *testing.T) {
 	stubRollbackSeams(t, r)
 	evs := eventlogtest.Capture(t)
 	tick(t, r)
-	if len(r.pushes) != 0 || len(r.mrClosed) != 0 || !strings.Contains(r.body, "Commit: pinsha") {
-		t.Errorf("pushes %v closed %v body %q, want none", r.pushes, r.mrClosed, r.body)
+	if len(r.pushes) != 0 || len(r.mrClosed) != 0 || !strings.Contains(r.rbBody(), "Commit: pinsha") {
+		t.Errorf("pushes %v closed %v body %q, want none", r.pushes, r.mrClosed, r.rbBody())
 	}
 	if eventNamed(*evs, "revert.pending").Name == "" {
 		t.Errorf("events = %v, want revert.pending", eventlogtest.Names(*evs))
@@ -365,8 +371,8 @@ func TestRevertHandoffKeysOnTheRecordedMRMerge(t *testing.T) {
 			if fp != tc.want || done != "m-of-"+tc.want {
 				t.Errorf("firstParent(%q) revert.done sha %q, want the MR's %q", fp, done, tc.want)
 			}
-			if r.branches["checkpoint/ws-new"] != "seedsha" || r.seeds != 1 || !slices.Equal(r.closed, []string{"ws-rb"}) {
-				t.Errorf("branches %v seeds %d closed %v, want a handoff", r.branches, r.seeds, r.closed)
+			if r.branches["checkpoint/"+r.succ()] != "seedsha" || r.seeds != 1 || !rbDone(r) {
+				t.Errorf("branches %v seeds %d closed %v, want a handoff", r.branches, r.seeds, rbDone(r))
 			}
 		})
 	}
@@ -392,8 +398,8 @@ func TestRevertHandoffFailsLoudlyOnABadMRSha(t *testing.T) {
 			if name == "all shas empty" && (!strings.Contains(err.Error(), "ws-rb") || !strings.Contains(err.Error(), "!9")) {
 				t.Errorf("err = %v, want it to name the Rollback and the MR", err)
 			}
-			if len(r.successors) != 0 || len(r.closed) != 0 || r.mrReads != 1 {
-				t.Errorf("successors %d closed %v reads %d, want an open Rollback with one MR read", len(r.successors), r.closed, r.mrReads)
+			if len(r.successors()) != 0 || rbDone(r) || r.mrReads != 1 {
+				t.Errorf("successors %d closed %v reads %d, want an open Rollback with one MR read", len(r.successors()), rbDone(r), r.mrReads)
 			}
 		})
 	}
@@ -416,12 +422,13 @@ func TestRevertHandoffWithoutAnMRKeysOnTheTrailerCommit(t *testing.T) {
 // snapshot has no sha, which would fail the tick if the arm read one.
 func TestRevertPinnedFixForwardNeverKeysOnTheMR(t *testing.T) {
 	r := stampedRevert(&forge.MR{State: forge.StateMerged})
-	r.successors = []bd.Successor{{Description: git.ConflictPin(&git.RevertConflict{Base: "forgesha", Paths: []string{"a.go"}})}}
+	pin := git.ConflictPin(&git.RevertConflict{Base: "forgesha", Paths: []string{"a.go"}})
+	r.preSucc = &pin
 	fp, _, err := handedOffAt(t, r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fp != "" || !slices.Equal(r.closed, []string{"ws-rb"}) {
-		t.Errorf("firstParent(%q) closed %v, want no normalisation and the fix-forward close", fp, r.closed)
+	if fp != "" || !rbDone(r) {
+		t.Errorf("firstParent(%q) closed %v, want no normalisation and the fix-forward close", fp, rbDone(r))
 	}
 }

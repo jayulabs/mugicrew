@@ -532,3 +532,128 @@ func TestSetDraftPutsOnlyTheTitleBothWays(t *testing.T) {
 		}
 	}
 }
+
+func argvs(t *testing.T, log string) []string {
+	t.Helper()
+	b, _ := os.ReadFile(log)
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func TestEnvironmentID(t *testing.T) {
+	log := fakeGlab(t,
+		"HTTP/2.0 200 OK\n\n"+`[{"id":5,"name":"prod/eu west"},{"id":6,"name":"prod/eu west2"}]`,
+		"HTTP/2.0 200 OK\n\n[]")
+	id, ok, err := EnvironmentID(proj, "prod/eu west")
+	if err != nil || !ok || id != 5 {
+		t.Fatalf("EnvironmentID = %d, %v, %v", id, ok, err)
+	}
+	if got := argvs(t, log)[0]; !strings.Contains(got, "environments?name=prod%2Feu+west") {
+		t.Errorf("argv %q lacks the escaped name", got)
+	}
+	if id, ok, err := EnvironmentID(proj, "nope"); err != nil || ok || id != 0 {
+		t.Errorf("unknown = %d, %v, %v; want not found, no error", id, ok, err)
+	}
+}
+
+func TestDeployedSHA(t *testing.T) {
+	fakeGlab(t,
+		"HTTP/2.0 200 OK\n\n"+`{"id":5,"last_deployment":{"sha":"abc"}}`,
+		"HTTP/2.0 200 OK\n\n"+`{"id":5}`,
+		"HTTP/2.0 200 OK\n\n"+`{"id":5,"last_deployment":null}`,
+		"HTTP/2.0 404 Not Found\n\n{}")
+	if sha, err := DeployedSHA(proj, 5); err != nil || sha != "abc" {
+		t.Errorf("present = %q, %v", sha, err)
+	}
+	for _, name := range []string{"absent", "null"} {
+		if sha, err := DeployedSHA(proj, 5); err != nil || sha != "" {
+			t.Errorf("%s = %q, %v; want empty", name, sha, err)
+		}
+	}
+	if _, err := DeployedSHA(proj, 5); !errors.Is(err, ErrNotFound) {
+		t.Errorf("404 = %v, want ErrNotFound", err)
+	}
+}
+
+func TestMergeBase(t *testing.T) {
+	log := fakeGlab(t,
+		"HTTP/2.0 200 OK\n\n"+`{"id":"base1"}`,
+		"HTTP/2.0 400 Bad Request\n\n"+`{"message":"bad ref"}`,
+		"HTTP/2.0 404 Not Found\n\n{}")
+	if id, err := MergeBase(proj, "a1", "main"); err != nil || id != "base1" {
+		t.Fatalf("200 = %q, %v", id, err)
+	}
+	if got := argvs(t, log)[0]; !strings.Contains(got, "repository/merge_base?refs%5B%5D=a1&refs%5B%5D=main") {
+		t.Errorf("argv %q", got)
+	}
+	if _, err := MergeBase(proj, "a", "b"); !errors.Is(err, ErrUnknownRef) || errors.Is(err, ErrNotFound) {
+		t.Errorf("400 = %v", err)
+	}
+	if _, err := MergeBase(proj, "a", "b"); !errors.Is(err, ErrNoCommonAncestor) || errors.Is(err, ErrNotFound) {
+		t.Errorf("404 = %v", err)
+	}
+}
+
+func TestGetMRReadsTargetBranch(t *testing.T) {
+	fakeGlab(t, "HTTP/2.0 200 OK\n\n"+`{"iid":7,"target_branch":"main"}`)
+	if mr, err := GetMR(proj, 7); err != nil || mr.TargetBranch != "main" {
+		t.Errorf("GetMR = %+v, %v", mr, err)
+	}
+}
+
+func TestLandedCommit(t *testing.T) {
+	if sha, un, err := LandedCommit(proj, &MR{SquashCommitSHA: "s", MergeCommitSHA: "m"}); sha != "s" || un != nil || err != nil {
+		t.Errorf("squash wins: %q %v %v", sha, un, err)
+	}
+	if sha, _, _ := LandedCommit(proj, &MR{MergeCommitSHA: "m"}); sha != "m" {
+		t.Errorf("merge sha = %q", sha)
+	}
+	ff := &MR{SHA: "h", TargetBranch: "main"}
+	for _, bad := range []*MR{{SHA: "h"}, {TargetBranch: "main"}} {
+		if _, un, err := LandedCommit(proj, bad); err == nil || un != nil {
+			t.Errorf("malformed read %+v = %+v, %v; want error", bad, un, err)
+		}
+	}
+	fakeGlab(t, "HTTP/2.0 200 OK\n\n"+`{"id":"h"}`)
+	if sha, un, err := LandedCommit(proj, ff); sha != "h" || un != nil || err != nil {
+		t.Errorf("head on target: %q %v %v", sha, un, err)
+	}
+	fakeGlab(t, "HTTP/2.0 200 OK\n\n"+`{"id":"other"}`)
+	if sha, un, err := LandedCommit(proj, ff); sha != "" || err != nil || un == nil || un.HeadSHA != "h" || un.TargetBranch != "main" {
+		t.Errorf("head off target: %q %+v %v", sha, un, err)
+	}
+	fakeGlab(t, "HTTP/2.0 404 Not Found\n\n{}")
+	if _, un, err := LandedCommit(proj, ff); !errors.Is(err, ErrNoCommonAncestor) || un != nil {
+		t.Errorf("no common ancestor = %+v, %v; want error, never unnamed", un, err)
+	}
+	fakeGlab(t, "HTTP/2.0 500 Oops\n\nboom")
+	if _, un, err := LandedCommit(proj, ff); err == nil || un != nil {
+		t.Errorf("failed read = %+v, %v; want error, never unnamed", un, err)
+	}
+	fakeGlab(t, "HTTP/2.0 400 Bad\n\n{}")
+	if _, un, err := LandedCommit(proj, ff); err == nil || un != nil {
+		t.Errorf("unknown ref = %+v, %v; want error", un, err)
+	}
+}
+
+func TestContains(t *testing.T) {
+	fakeGlab(t,
+		"HTTP/2.0 200 OK\n\n"+`{"id":"L"}`,
+		"HTTP/2.0 200 OK\n\n"+`{"id":"L"}`,
+		"HTTP/2.0 200 OK\n\n"+`{"id":"X"}`,
+		"HTTP/2.0 404 Not Found\n\n{}",
+		"HTTP/2.0 400 Bad\n\n{}")
+	if ok, err := Contains(proj, "L", "D"); !ok || err != nil {
+		t.Errorf("ancestor = %v, %v", ok, err)
+	}
+	if ok, err := Contains(proj, "L", "L"); !ok || err != nil {
+		t.Errorf("equal = %v, %v", ok, err)
+	}
+	if ok, err := Contains(proj, "L", "D"); ok || err != nil {
+		t.Errorf("diverged = %v, %v", ok, err)
+	}
+	for _, want := range []error{ErrNoCommonAncestor, ErrUnknownRef} {
+		if ok, err := Contains(proj, "L", "D"); ok || !errors.Is(err, want) {
+			t.Errorf("err = %v, %v; want %v", ok, err, want)
+		}
+	}
+}

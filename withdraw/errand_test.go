@@ -20,15 +20,15 @@ func TestWithdrawErrandSweepsErrandsAfterIt(t *testing.T) {
 		b("t3", contract.KindErrand, "", "t2"),
 		b("cp", contract.KindCheckpoint, "", "tk"),
 	}
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
 	res, err := Withdraw("tk", Opts{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []closeCall{{[]string{"t2", "t3"}, "withdrawn: tk"}, {[]string{"tk"}, "withdrawn"}}
-	if !slices.EqualFunc(*calls, want, func(a, b closeCall) bool { return slices.Equal(a.ids, b.ids) && a.reason == b.reason }) {
-		t.Errorf("calls = %v, want %v", *calls, want)
+	if !slices.EqualFunc(closeBatches(f), want, func(a, b closeCall) bool { return slices.Equal(a.ids, b.ids) && a.reason == b.reason }) {
+		t.Errorf("calls = %v, want %v", closeBatches(f), want)
 	}
 	if !slices.Equal(res.Closed, []string{"t2", "t3", "tk"}) {
 		t.Errorf("closed = %v", res.Closed)
@@ -52,7 +52,7 @@ func TestWithdrawChainSweepsErrands(t *testing.T) {
 		b("pre", contract.KindErrand, ""),
 	)
 	g[2].BlockedBy = []string{"pre"} // cp
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	p, err := PlanOf("cp", Opts{})
 	if err != nil || len(p.Refusals) != 0 {
 		t.Fatalf("plan = %+v, %v", p, err)
@@ -68,14 +68,14 @@ func TestWithdrawChainSweepsErrands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 2 || !slices.Equal((*calls)[0].ids, []string{"post", "pre"}) || (*calls)[0].reason != "withdrawn: cp" || (*calls)[1].reason != "withdrawn" {
-		t.Errorf("calls = %v", *calls)
+	if len(closeBatches(f)) != 2 || !slices.Equal(closeBatches(f)[0].ids, []string{"post", "pre"}) || closeBatches(f)[0].reason != "withdrawn: cp" || closeBatches(f)[1].reason != "withdrawn" {
+		t.Errorf("calls = %v", closeBatches(f))
 	}
 	if len(res.Before) != 1 || res.Before[0].Bead.ID != "pre" || len(res.Swept) != 1 {
 		t.Errorf("result = %+v", res)
 	}
 
-	graph(t, append(g, b("sig", contract.KindSignal, "", "post"))...)
+	seeded(t, append(g, b("sig", contract.KindSignal, "", "post"))...)
 	_, err = Withdraw("cp", Opts{})
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != OrderedAfter || !slices.Equal(re.Refusals[0].Beads, []string{"sig"}) {
@@ -86,25 +86,9 @@ func TestWithdrawChainSweepsErrands(t *testing.T) {
 // A close that fails between the two batches re-reads what closed.
 func TestWithdrawErrandFailureBetweenBatches(t *testing.T) {
 	g := []bd.Bead{b("tk", contract.KindErrand, ""), b("t2", contract.KindErrand, "", "tk")}
-	graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
-	listAll = func() ([]bd.Bead, error) {
-		out := slices.Clone(g)
-		for i := range out {
-			if out[i].ID == "t2" && n > 0 {
-				out[i].Status = "closed"
-			}
-		}
-		return out, nil
-	}
-	forceClose = func(ids []string, reason string) error {
-		n++
-		if n == 1 {
-			return nil
-		}
-		return errors.New("boom")
-	}
-	n = 0
+	f.FailOn("Close", "tk", errors.New("boom")) // the second batch is the only one carrying tk
 	if _, err := Withdraw("tk", Opts{}); err == nil {
 		t.Fatal("want the close error")
 	}
@@ -114,20 +98,18 @@ func TestWithdrawErrandFailureBetweenBatches(t *testing.T) {
 	}
 }
 
-var n int
-
 // A swept Errand with a live session refuses the whole withdraw, with the session fix.
 func TestWithdrawErrandLiveSessionRefuses(t *testing.T) {
 	g := []bd.Bead{b("tk", contract.KindErrand, ""), b("t2", contract.KindErrand, "", "tk")}
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	_, err := Withdraw("tk", busy("t2"))
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || !slices.Equal(re.Refusals[0].Beads, []string{"t2"}) ||
 		re.Refusals[0].Fix == inFlightFix || re.Refusals[0].Reason(KindWithdraw) != "in-flight effort" {
 		t.Errorf("err = %v", err)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closeBatches(f)) != 0 {
+		t.Errorf("closed %v", closeBatches(f))
 	}
 }
 
@@ -142,7 +124,7 @@ func TestWithdrawChainSweepsPreCarryErrandAndReportsLeftOpen(t *testing.T) {
 	)
 	g[2].BlockedBy = []string{"pre"}        // cp
 	g[len(g)-2].BlockedBy = []string{"pre"} // other, outside the chain, waits on pre
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
 	p, err := PlanOf("cp", Opts{})
 	if err != nil || len(p.Refusals) != 0 {
@@ -154,8 +136,8 @@ func TestWithdrawChainSweepsPreCarryErrandAndReportsLeftOpen(t *testing.T) {
 	if _, err := Withdraw("cp", Opts{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 2 || !slices.Equal((*calls)[0].ids, []string{"early"}) || (*calls)[0].reason != "withdrawn: cp" {
-		t.Errorf("calls = %v", *calls)
+	if len(closeBatches(f)) != 2 || !slices.Equal(closeBatches(f)[0].ids, []string{"early"}) || closeBatches(f)[0].reason != "withdrawn: cp" {
+		t.Errorf("calls = %v", closeBatches(f))
 	}
 	e := (*evs)[0]
 	if e.Name != "withdraw.done" || !slices.Equal(e.Attrs["left_open"].([]string), []string{"pre"}) ||
@@ -174,15 +156,15 @@ func TestWithdrawChainBeforeClosesPreLandErrands(t *testing.T) {
 	)
 	g[2].BlockedBy = []string{"pre"} // cp
 	g[len(g)-2].BlockedBy = []string{"pre0"}
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
 	res, err := Withdraw("cp", Opts{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 2 || !slices.Equal((*calls)[0].ids, []string{"post", "pre", "pre0"}) || (*calls)[0].reason != "withdrawn: cp" ||
-		!slices.Equal((*calls)[1].ids, []string{"spec", "b1", "b2", "cp"}) {
-		t.Errorf("calls = %v", *calls)
+	if len(closeBatches(f)) != 2 || !slices.Equal(closeBatches(f)[0].ids, []string{"post", "pre", "pre0"}) || closeBatches(f)[0].reason != "withdrawn: cp" ||
+		!slices.Equal(closeBatches(f)[1].ids, []string{"spec", "b1", "b2", "cp"}) {
+		t.Errorf("calls = %v", closeBatches(f))
 	}
 	e := (*evs)[0]
 	if !slices.Equal(e.Attrs["swept"].([]string), []string{"post"}) ||
@@ -196,21 +178,21 @@ func TestWithdrawChainBeforeClosesPreLandErrands(t *testing.T) {
 func TestWithdrawChainBeforeClosedLiveSessionRefuses(t *testing.T) {
 	g := append(fixture(), b("pre", contract.KindErrand, ""))
 	g[2].BlockedBy = []string{"pre"} // cp
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	_, err := Withdraw("cp", busy("pre"))
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || !slices.Equal(re.Refusals[0].Beads, []string{"pre"}) || re.Refusals[0].Fix != sessionFix {
 		t.Errorf("err = %v", err)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closeBatches(f)) != 0 {
+		t.Errorf("closed %v", closeBatches(f))
 	}
 }
 
 // A racing claim on an open Errand refuses with the session fix, not the effort one.
 func TestWithdrawErrandFenceRaceUsesSessionFix(t *testing.T) {
-	graph(t, b("tk", contract.KindErrand, ""))
-	casErr["tk"] = bd.ErrClaimedSince
+	f := seeded(t, b("tk", contract.KindErrand, ""))
+	f.FailOn("Claim", "tk", bd.ErrClaimedSince)
 	_, err := Withdraw("tk", Opts{})
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || re.Refusals[0].Fix != sessionFix {
@@ -220,12 +202,12 @@ func TestWithdrawErrandFenceRaceUsesSessionFix(t *testing.T) {
 
 // An open unclaimed Errand in the set is CAS-claimed by the fence.
 func TestWithdrawErrandCASClaimsOpenErrand(t *testing.T) {
-	graph(t, b("tk", contract.KindErrand, ""))
+	f := seeded(t, b("tk", contract.KindErrand, ""))
 	if _, err := Withdraw("tk", Opts{}); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(cas, []string{"claim tk"}) {
-		t.Errorf("cas = %v", cas)
+	if i := f.CallIndex(func(c string) bool { return c == "Claim tk" }); i < 0 {
+		t.Errorf("calls = %v, want a Claim tk", f.Calls())
 	}
 }
 
@@ -265,14 +247,14 @@ func TestWithdrawErrandHeadHasNoBackwardReach(t *testing.T) {
 		b("pre2", contract.KindErrand, ""),
 		b("t2", contract.KindErrand, "", "tk", "pre2"),
 	}
-	calls := graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
 	res, err := Withdraw("tk", Opts{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(res.Closed, []string{"t2", "tk"}) || len(res.Before) != 0 || len(*calls) != 2 {
-		t.Errorf("closed = %v, before = %v, calls = %v", res.Closed, res.Before, *calls)
+	if !slices.Equal(res.Closed, []string{"t2", "tk"}) || len(res.Before) != 0 || len(closeBatches(f)) != 2 {
+		t.Errorf("closed = %v, before = %v, calls = %v", res.Closed, res.Before, closeBatches(f))
 	}
 	e := (*evs)[0]
 	if !slices.Equal(e.Attrs["swept"].([]string), []string{"t2"}) || len(e.Attrs["swept_before"].([]string)) != 0 ||
@@ -288,7 +270,8 @@ func TestWithdrawChainBeforeClosedExitedSessionKilled(t *testing.T) {
 	g := append(fixture(), b("pre", contract.KindErrand, ""))
 	g[2].BlockedBy = []string{"pre"} // cp
 	g[len(g)-1].Status = "in_progress"
-	graph(t, g...)
+	w.fake.Seed(g...)
+	stubSeams(t)
 	w.sessions["pre"] = session.Info{Session: "pre", State: session.Exited}
 	p, err := PlanOf("cp", Opts{})
 	if err != nil || len(p.Refusals) != 0 || len(p.Before) != 1 {

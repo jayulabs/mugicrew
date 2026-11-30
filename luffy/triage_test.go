@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/forge"
@@ -25,11 +26,7 @@ import (
 // to assert events.
 func TestMain(m *testing.M) {
 	eventlogtest.Discard()
-	discoveredFrom = func(string) ([]bd.Bead, error) { return nil, nil }
 	initiativesSetting = func() cfglayer.Initiatives { return cfglayer.Initiatives{} }
-	initiativesByRef = func(string) ([]bd.Bead, error) { return nil, nil }
-	draftsOf = func(string) ([]bd.Bead, error) { return nil, nil }
-	isRespin = func(string) (bool, error) { return false, nil }
 	os.Exit(m.Run())
 }
 
@@ -53,58 +50,119 @@ func TestChartSuccessorSeedsPlaceholderBody(t *testing.T) {
 	}
 }
 
-// fakeSignalGraph is a stateful stand-in for the bd/git legs reconcileSignal and
-// SeedSpec drive (ADR 0035 §10): the Signal's caused-by successors by kind, the
-// trailers on mainline, and every write — so leg choice, the refusal to mix legs,
-// and crash-rerun idempotence are checkable with no live bd or git. There is no
-// close seam: reconcile never closes the Signal (ADR 0096), the publish does.
+// fakeSignalGraph is the bdtest graph reconcileSignal and SeedSpec drive (ADR 0035
+// §10), seeded with the triaged Signal claimed as the TUI launch leaves it (ADR 0423
+// §3), plus the git seams they still stub: the trailers on mainline and the branches
+// cut. So leg choice, the refusal to mix legs, and crash-rerun idempotence are
+// checkable through f.Bead and Edges with no live bd or git. There is no close seam:
+// reconcile never closes the Signal (ADR 0096), the publish does.
 type fakeSignalGraph struct {
-	succ     map[contract.Kind]string
-	bodies   map[string]bd.Successor
-	trailers map[string]bool   // legacy "Spec: <id>" commits already on mainline
-	pins     map[string]string // Spec id → its body (carries the Anchor: pin once written)
-	spawns   int
-	anchors  int      // Anchor: pins written
-	cuts     []string // branches cut, in order
-	failAt   string   // "anchor": crash there once
-	seq      []string // carry calls, in order: "carry <pred> <succ>"
-	carryErr error    // carry: the error bd.Carry returns
-	// surveys: each Chart's kind:survey children in any status (bd children lists
-	// closed and Drafts alike), as spawnSurvey reads and writes them.
-	surveys map[string][]bd.Successor
+	f        *bdtest.Fake
+	trailers map[string]bool // legacy "Spec: <id>" commits already on mainline
+	seeded   map[string]bool // beads the test seeded, so spawned() is what the leg created
+	cuts     []string        // branches cut, in order
+	failAt   string          // "anchor": crash there once
 }
 
-// drop deletes the Signal's successor Draft, and the Chart's Survey with it (both
-// carry the Signal's drafted-by), as a session drop's DeleteDrafts does.
-func (g *fakeSignalGraph) drop(k contract.Kind) {
-	delete(g.surveys, g.succ[k])
-	delete(g.succ, k)
+// drop deletes the Signal's successor Draft of kind k, and the Chart's Survey with it
+// (both carry the Signal's drafted-by), as a session drop's DeleteDrafts does.
+func (g *fakeSignalGraph) drop(t testing.TB, k contract.Kind) {
+	t.Helper()
+	id, ok := g.succ(k)
+	if !ok {
+		t.Fatalf("drop: no %s successor", k)
+	}
+	ids := []string{id}
+	kids, err := bd.ChildrenOfKind(id, contract.KindSurvey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids = append(ids, bd.IDs(kids)...)
+	if err := g.f.Delete(ids, bd.UnderClaim("ws-sig")); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func stubSignalSeams(t *testing.T) *fakeSignalGraph {
+// seed adds beads the test, not the leg, owns.
+func (g *fakeSignalGraph) seed(bs ...bd.Bead) {
+	for _, b := range bs {
+		g.seeded[b.ID] = true
+	}
+	g.f.Seed(bs...)
+}
+
+// setSucc seeds a caused-by successor of kind k of the Signal, as a leg that ran before.
+func (g *fakeSignalGraph) setSucc(k contract.Kind, id string) {
+	g.seed(bd.Bead{ID: id, Kind: k, Status: "open", Title: "seeded", CausedBy: "ws-sig", Labels: []string{"kind:" + string(k)}})
+}
+
+// succ is the Signal's caused-by successor of kind k, as the legs read it.
+func (g *fakeSignalGraph) succ(k contract.Kind) (string, bool) {
+	id, ok, err := bd.SuccessorOf("ws-sig", k)
+	if err != nil {
+		panic(err)
+	}
+	return id, ok
+}
+
+// spawned is the beads the legs created, by id.
+func (g *fakeSignalGraph) spawned() []bd.Bead {
+	all, err := bd.ListAll()
+	if err != nil {
+		panic(err)
+	}
+	return slices.DeleteFunc(all, func(b bd.Bead) bool { return g.seeded[b.ID] })
+}
+
+// spawnedOf is the one bead of kind k the legs created; zero when none.
+func (g *fakeSignalGraph) spawnedOf(k contract.Kind) bd.Bead {
+	for _, b := range g.spawned() {
+		if b.Kind == k {
+			return b
+		}
+	}
+	return bd.Bead{}
+}
+
+// pin is the Anchor: sha pinned on the Spec's body, "" when none.
+func (g *fakeSignalGraph) pin(specID string) string {
+	sha, _ := git.ParseAnchor(g.f.Bead(specID).Description)
+	return sha
+}
+
+// dependent seeds an open bead ordered after the Signal, for a carry to move.
+func (g *fakeSignalGraph) dependent(id string) {
+	g.seed(bd.Bead{ID: id, Kind: contract.KindSpec, Status: "open", Title: "after", BlockedBy: []string{"ws-sig"}})
+}
+
+// carried lists the beads that wait on succ, in id order.
+func (g *fakeSignalGraph) carried(succ string) []string {
+	rows, err := g.f.Edges(succ, bd.Up, "blocks")
+	if err != nil {
+		panic(err)
+	}
+	var ids []string
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+func stubSignalSeams(t *testing.T) *fakeSignalGraph { return newSignalGraph(t, t, true) }
+
+// newSignalGraph seeds the Signal on a bdtest graph (claimed, or not to watch the fake
+// refuse a write) and stubs the git seams. ft is the TB the fake reports violations to.
+func newSignalGraph(t *testing.T, ft testing.TB, claimed bool) *fakeSignalGraph {
 	t.Helper()
 	swap[io.Writer](t, &stdout, io.Discard) // SeedInitiative prints the Initiative's id
-	g := &fakeSignalGraph{succ: map[contract.Kind]string{}, bodies: map[string]bd.Successor{}, trailers: map[string]bool{}, pins: map[string]string{}, surveys: map[string][]bd.Successor{}}
-	swap(t, &successorOf, func(_ string, k contract.Kind) (string, bool, error) { id, ok := g.succ[k]; return id, ok, nil })
-	swap(t, &spawnSuccessor, func(_ string, s bd.Successor) (string, bool, error) {
-		if id, ok := g.succ[s.Kind]; ok {
-			return id, false, nil
-		}
-		g.spawns++
-		id := "ws-" + string(s.Kind)
-		if g.spawns > 1 {
-			id += fmt.Sprint(g.spawns) // a re-spawn after a drop gets a new id
-		}
-		g.succ[s.Kind], g.bodies[id] = id, s
-		return id, true, nil
-	})
-	swap(t, &spawnSurvey, func(chartID, title, drafter string) (string, bool, error) {
-		if len(g.surveys[chartID]) > 0 {
-			return "ws-survey", false, nil
-		}
-		g.surveys[chartID] = append(g.surveys[chartID], bd.Successor{Kind: contract.KindSurvey, Title: title, Description: contract.SurveyBody, DraftedBy: drafter})
-		return "ws-survey", true, nil
-	})
+	sig := openSignal()
+	if claimed {
+		sig = bdtest.Claimed(sig)
+	}
+	g := &fakeSignalGraph{trailers: map[string]bool{}, seeded: map[string]bool{"ws-sig": true, "ws-init": true, "ws-closed-init": true}}
+	g.f = bdtest.New(ft, sig,
+		bd.Bead{ID: "ws-init", Kind: contract.KindInitiative, Status: "open", Title: "effort", Container: true},
+		bd.Bead{ID: "ws-closed-init", Kind: contract.KindInitiative, Status: "closed", Title: "done effort", Container: true})
 	swap(t, &landStrategy, func() (string, error) { return git.LandStrategyLocal, nil })
 	swap(t, &repoLanded, func(_ git.Repo, tr string) (string, error) {
 		if g.trailers[tr] {
@@ -119,12 +177,6 @@ func stubSignalSeams(t *testing.T) *fakeSignalGraph {
 		}
 		return "tipsha", nil
 	})
-	swap(t, &showSpec, func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Description: g.pins[id]}, nil })
-	swap(t, &setDescription, func(id, body string, _ bd.Serializer) error {
-		g.anchors++
-		g.pins[id] = body
-		return nil
-	})
 	swap(t, &cutBranch, func(b, _ string) (bool, error) {
 		if slices.Contains(g.cuts, b) {
 			return false, nil
@@ -132,11 +184,18 @@ func stubSignalSeams(t *testing.T) *fakeSignalGraph {
 		g.cuts = append(g.cuts, b)
 		return true, nil
 	})
-	swap(t, &carry, func(pred, succ string) ([]string, []bd.CarrySkip, error) {
-		g.seq = append(g.seq, "carry "+pred+" "+succ)
-		return nil, nil, g.carryErr
-	})
 	return g
+}
+
+// faultT is a testing.TB that records Errorf instead of failing the test, so a test
+// can watch the fake refuse a write that runs under an unheld claim.
+type faultT struct {
+	testing.TB
+	errs []string
+}
+
+func (f *faultT) Errorf(format string, args ...any) {
+	f.errs = append(f.errs, fmt.Sprintf(format, args...))
 }
 
 // swap points a package seam at v for the rest of the test.
@@ -150,13 +209,25 @@ func openSignal() bd.Bead {
 	return bd.Bead{ID: "ws-sig", Kind: contract.KindSignal, Status: "open", Title: "sharp fix"}
 }
 
+// triageEvents is the triage.* events of a capture: a carry records its own besides.
+func triageEvents(evs *[]eventlogtest.Event) []eventlogtest.Event {
+	return slices.DeleteFunc(slices.Clone(*evs), func(e eventlogtest.Event) bool { return !strings.HasPrefix(e.Name, "triage.") })
+}
+
+// draftBySignal is whether b is a Draft by the Signal, so the session's publish and
+// drop take it.
+func draftBySignal(b bd.Bead) bool {
+	return b.Status == "deferred" && slices.Contains(b.Labels, contract.DraftedBy("ws-sig"))
+}
+
 // ADR 0035 §10: --spec seeds one kind:spec leaf successor with the body verbatim
-// and the defaulted title; reconcile then anchors "Spec: <id>" once, carries,
+// and the defaulted title; reconcile then anchors once, carries,
 // emits one triage.fastlane, and never takes the Chart leg. It leaves the Signal
 // open: the session's clean-exit publish closes it (ADR 0096).
 func TestFastLaneSeedsAnchorsAndLeavesSignalForPublish(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	g := stubSignalSeams(t)
+	g.dependent("ws-after")
 	sig := openSignal()
 	if err := SeedSpec(sig, "", "the spec body", ""); err != nil {
 		t.Fatalf("SeedSpec: %v", err)
@@ -164,20 +235,23 @@ func TestFastLaneSeedsAnchorsAndLeavesSignalForPublish(t *testing.T) {
 	if err := reconcileSignal(sig, ""); err != nil {
 		t.Fatalf("reconcileSignal: %v", err)
 	}
-	s := g.bodies["ws-spec"]
-	if g.spawns != 1 || s.Kind != contract.KindSpec || s.Container || s.Description != "the spec body" || s.Title != "sharp fix" || s.DraftedBy != "ws-sig" {
-		t.Errorf("spawns=%d spec=%+v, want one leaf kind:spec Draft by the Signal with the body and defaulted title", g.spawns, s)
+	s := g.spawnedOf(contract.KindSpec)
+	if n := len(g.spawned()); n != 1 || s.Container || !strings.HasPrefix(s.Description, "the spec body") || s.Title != "sharp fix" || s.CausedBy != "ws-sig" || !draftBySignal(s) {
+		t.Errorf("spawned %d, spec=%+v, want one leaf kind:spec Draft by the Signal, caused-by it, with the body and defaulted title", n, s)
 	}
-	if sha, ok := git.ParseAnchor(g.pins["ws-spec"]); g.anchors != 1 || !ok || sha != "tipsha" || len(g.trailers) != 0 {
-		t.Errorf("anchors=%d pins=%v trailers=%v, want one Anchor: pin at the tip and no Spec: commit", g.anchors, g.pins, g.trailers)
+	if got := g.pin(s.ID); got != "tipsha" || len(g.trailers) != 0 {
+		t.Errorf("pin = %q trailers=%v, want one Anchor: pin at the tip and no Spec: commit", got, g.trailers)
 	}
-	if want := []string{"carry ws-sig ws-spec"}; !slices.Equal(g.seq, want) {
-		t.Errorf("seq = %v, want %v", g.seq, want)
+	if want := []string{"ws-after"}; !slices.Equal(g.carried(s.ID), want) {
+		t.Errorf("carried = %v, want %v", g.carried(s.ID), want)
 	}
-	if _, chart := g.succ[contract.KindChart]; chart || len(g.cuts) != 0 {
+	if _, chart := g.succ(contract.KindChart); chart || len(g.cuts) != 0 {
 		t.Errorf("fast lane must not take the Chart leg (chart=%v cuts=%v)", chart, g.cuts)
 	}
-	if len(*evs) != 1 || (*evs)[0].Name != "triage.fastlane" || (*evs)[0].Attrs["spec"] != "ws-spec" || (*evs)[0].Attrs["anchor"] != "tipsha" {
+	if got := g.f.Bead("ws-sig"); got.Status != "in_progress" {
+		t.Errorf("Signal status = %q, want it left for the publish", got.Status)
+	}
+	if ev := triageEvents(evs); len(ev) != 1 || ev[0].Name != "triage.fastlane" || ev[0].Attrs["spec"] != s.ID || ev[0].Attrs["anchor"] != "tipsha" {
 		t.Errorf("events = %+v, want one triage.fastlane naming the spec and anchor", *evs)
 	}
 }
@@ -187,12 +261,13 @@ func TestFastLaneSeedsAnchorsAndLeavesSignalForPublish(t *testing.T) {
 func TestFastLaneLegacyRerunLogsTrailerSha(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	g := stubSignalSeams(t)
-	g.succ[contract.KindSpec], g.trailers["Spec: ws-spec"] = "ws-spec", true
+	g.setSucc(contract.KindSpec, "ws-spec")
+	g.trailers["Spec: ws-spec"] = true
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatalf("reconcileSignal: %v", err)
 	}
-	if g.anchors != 0 || len(*evs) != 1 || (*evs)[0].Attrs["anchor"] != "landedsha" {
-		t.Errorf("anchors=%d events=%+v, want no pin and one triage.fastlane with anchor=landedsha", g.anchors, *evs)
+	if ev := triageEvents(evs); g.pin("ws-spec") != "" || len(ev) != 1 || ev[0].Attrs["anchor"] != "landedsha" {
+		t.Errorf("pin=%q events=%+v, want no pin and one triage.fastlane with anchor=landedsha", g.pin("ws-spec"), *evs)
 	}
 }
 
@@ -202,19 +277,20 @@ func TestFastLaneFailureLogsTriageFailed(t *testing.T) {
 	for _, crash := range []string{"read", "anchor", "carry"} {
 		evs := eventlogtest.Capture(t)
 		g := stubSignalSeams(t)
-		g.succ[contract.KindSpec] = "ws-spec"
+		g.setSucc(contract.KindSpec, "ws-spec")
 		switch crash {
 		case "read":
 			repoLanded = func(git.Repo, string) (string, error) { return "", errors.New("git broke") }
 		case "carry":
-			g.carryErr = errors.New("bd down")
+			g.dependent("ws-after")
+			g.f.FailOn("AddEdge", "*", errors.New("bd down"))
 		default:
 			g.failAt = crash
 		}
 		if err := reconcileSignal(openSignal(), ""); err == nil {
 			t.Fatalf("crash at %s: want an error", crash)
 		}
-		triage := slices.DeleteFunc(slices.Clone(*evs), func(e eventlogtest.Event) bool { return !strings.HasPrefix(e.Name, "triage.") })
+		triage := triageEvents(evs)
 		if len(triage) != 1 || triage[0].Name != "triage.failed" || triage[0].Level != slog.LevelError ||
 			triage[0].Attrs["spec"] != "ws-spec" || triage[0].Attrs["err"] == nil {
 			t.Errorf("crash at %s: events = %+v, want one triage.failed with spec and err", crash, *evs)
@@ -228,7 +304,7 @@ func TestSeedSpecExplicitTitle(t *testing.T) {
 	if err := SeedSpec(openSignal(), "custom", "body", ""); err != nil {
 		t.Fatalf("SeedSpec: %v", err)
 	}
-	if got := g.bodies["ws-spec"].Title; got != "custom" {
+	if got := g.spawnedOf(contract.KindSpec).Title; got != "custom" {
 		t.Errorf("title = %q, want the explicit one", got)
 	}
 }
@@ -240,8 +316,9 @@ func TestFastLaneRerunAfterCrashConverges(t *testing.T) {
 	for _, crash := range []string{"anchor", "carry"} {
 		for _, reseed := range []bool{true, false} {
 			g := stubSignalSeams(t)
+			g.dependent("ws-after")
 			if crash == "carry" {
-				g.carryErr = errors.New("bd down")
+				g.f.FailOn("AddEdge", "*", errors.New("bd down"))
 			} else {
 				g.failAt = crash
 			}
@@ -252,7 +329,7 @@ func TestFastLaneRerunAfterCrashConverges(t *testing.T) {
 			if err := reconcileSignal(sig, ""); err == nil {
 				t.Fatalf("crash at %s: want an error", crash)
 			}
-			g.carryErr = nil
+			g.f.Heal("AddEdge", "*")
 			if reseed {
 				if err := SeedSpec(sig, "", "body", ""); err != nil {
 					t.Fatalf("re-SeedSpec: %v", err)
@@ -261,18 +338,19 @@ func TestFastLaneRerunAfterCrashConverges(t *testing.T) {
 			if err := reconcileSignal(sig, ""); err != nil {
 				t.Fatalf("re-run after %s crash: %v", crash, err)
 			}
+			specID := g.spawnedOf(contract.KindSpec).ID
+			pinned := g.f.Bead(specID).Description
 			// A third run once the publish closed the Signal is a pure no-op.
-			g.seq = nil
+			g.dependent("ws-late")
 			sig.Status = "closed"
 			if err := reconcileSignal(sig, ""); err != nil {
 				t.Fatalf("re-run on closed Signal: %v", err)
 			}
-			if g.spawns != 1 || g.anchors != 1 || len(g.seq) != 0 || len(g.cuts) != 0 {
-				t.Errorf("crash=%s reseed=%v: spawns=%d anchors=%d seq=%v cuts=%v, want 1/1/none/none",
-					crash, reseed, g.spawns, g.anchors, g.seq, g.cuts)
+			if n := len(g.spawned()); n != 1 || g.pin(specID) != "tipsha" || g.f.Bead(specID).Description != pinned || len(g.cuts) != 0 {
+				t.Errorf("crash=%s reseed=%v: spawned %d pin=%q cuts=%v, want one Spec pinned once and no cut", crash, reseed, n, g.pin(specID), g.cuts)
 			}
-			if _, chart := g.succ[contract.KindChart]; chart {
-				t.Errorf("crash=%s reseed=%v: a re-run spawned a Chart", crash, reseed)
+			if want := []string{"ws-after"}; !slices.Equal(g.carried(specID), want) {
+				t.Errorf("crash=%s reseed=%v: carried = %v, want %v (a closed Signal carries nothing)", crash, reseed, g.carried(specID), want)
 			}
 		}
 	}
@@ -282,12 +360,12 @@ func TestFastLaneRerunAfterCrashConverges(t *testing.T) {
 // loudly and writes nothing.
 func TestSeedSpecRefusesChartedSignal(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindChart] = "ws-chart"
+	g.setSucc(contract.KindChart, "ws-chart")
 	if err := SeedSpec(openSignal(), "", "body", ""); err == nil {
 		t.Fatal("--spec on a charted Signal must error")
 	}
-	if g.spawns != 0 || g.anchors != 0 || len(g.seq) != 0 {
-		t.Errorf("refusal must change nothing: spawns=%d anchors=%d seq=%v", g.spawns, g.anchors, g.seq)
+	if n := len(g.spawned()); n != 0 {
+		t.Errorf("refusal must change nothing: spawned %d", n)
 	}
 }
 
@@ -298,8 +376,8 @@ func TestSeedSpecRefusesJiraSignal(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "INITIATIVE") {
 		t.Fatalf("err = %v, want a refusal naming INITIATIVE", err)
 	}
-	if g.spawns != 0 || g.anchors != 0 || len(g.seq) != 0 {
-		t.Errorf("refusal must change nothing: spawns=%d anchors=%d seq=%v", g.spawns, g.anchors, g.seq)
+	if n := len(g.spawned()); n != 0 {
+		t.Errorf("refusal must change nothing: spawned %d", n)
 	}
 }
 
@@ -314,6 +392,9 @@ func TestSpecFastLaneSuccessorShape(t *testing.T) {
 	if s.Title != "a signal" || s.Description != "the body" {
 		t.Errorf("got title=%q body=%q, want the defaulted title and the body verbatim", s.Title, s.Description)
 	}
+	if s.Serializer != bd.UnderClaim("s") {
+		t.Errorf("Serializer = %v, want the Signal's claim", s.Serializer)
+	}
 	if s := specFastLaneSuccessor(sig, "custom", "b"); s.Title != "custom" {
 		t.Errorf("explicit title overridden: %q", s.Title)
 	}
@@ -325,12 +406,12 @@ func TestSeedSpecClosedSignal(t *testing.T) {
 	g := stubSignalSeams(t)
 	sig := openSignal()
 	sig.Status = "closed"
-	if err := SeedSpec(sig, "", "body", ""); err == nil || g.spawns != 0 {
-		t.Errorf("closed un-seeded Signal: err=%v spawns=%d, want an error and no spawn", err, g.spawns)
+	if err := SeedSpec(sig, "", "body", ""); err == nil || len(g.spawned()) != 0 {
+		t.Errorf("closed un-seeded Signal: err=%v spawned=%d, want an error and no spawn", err, len(g.spawned()))
 	}
-	g.succ[contract.KindSpec] = "ws-spec"
-	if err := SeedSpec(sig, "", "body", ""); err != nil || g.spawns != 0 {
-		t.Errorf("closed fast-laned Signal: err=%v spawns=%d, want a no-op", err, g.spawns)
+	g.setSucc(contract.KindSpec, "ws-spec")
+	if err := SeedSpec(sig, "", "body", ""); err != nil || len(g.spawned()) != 0 {
+		t.Errorf("closed fast-laned Signal: err=%v spawned=%d, want a no-op", err, len(g.spawned()))
 	}
 }
 
@@ -343,8 +424,8 @@ func TestSeedSpecUsageErrors(t *testing.T) {
 	if err := SeedSpec(openSignal(), "", "  \n", ""); err == nil {
 		t.Error("--spec with an empty body must error")
 	}
-	if g.spawns != 0 {
-		t.Errorf("usage errors must spawn nothing, spawned %d", g.spawns)
+	if n := len(g.spawned()); n != 0 {
+		t.Errorf("usage errors must spawn nothing, spawned %d", n)
 	}
 }
 
@@ -352,14 +433,16 @@ func TestSeedSpecUsageErrors(t *testing.T) {
 // its branch cut, the carry, no anchor — and the Signal left open for the publish.
 func TestBareReconcileTakesChartLeg(t *testing.T) {
 	g := stubSignalSeams(t)
+	g.dependent("ws-after")
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatalf("reconcileSignal: %v", err)
 	}
-	if _, chart := g.succ[contract.KindChart]; !chart || !slices.Equal(g.cuts, []string{"chart/ws-chart"}) || g.anchors != 0 ||
-		!slices.Equal(g.seq, []string{"carry ws-sig ws-chart"}) {
-		t.Errorf("chart=%v cuts=%v anchors=%d seq=%v, want the Chart leg", chart, g.cuts, g.anchors, g.seq)
+	chart := g.spawnedOf(contract.KindChart)
+	if chart.ID == "" || chart.CausedBy != "ws-sig" || !chart.Container || !draftBySignal(chart) ||
+		!slices.Equal(g.cuts, []string{"chart/" + chart.ID}) || !slices.Equal(g.carried(chart.ID), []string{"ws-after"}) {
+		t.Errorf("chart=%+v cuts=%v carried=%v, want the Chart leg", chart, g.cuts, g.carried(chart.ID))
 	}
-	if _, spec := g.succ[contract.KindSpec]; spec {
+	if s := g.spawnedOf(contract.KindSpec); s.ID != "" {
 		t.Error("the Chart leg must not spawn a Spec")
 	}
 }
@@ -372,9 +455,13 @@ func TestAcceptSeedsSurveyUnderChart(t *testing.T) {
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatalf("reconcileSignal: %v", err)
 	}
-	want := []bd.Successor{{Kind: contract.KindSurvey, Title: "sharp fix", Description: contract.SurveyBody, DraftedBy: "ws-sig"}}
-	if got := g.surveys["ws-chart"]; !slices.Equal(got, want) {
-		t.Errorf("surveys under ws-chart = %+v, want %+v", got, want)
+	chart := g.spawnedOf(contract.KindChart)
+	kids, err := bd.ChildrenOfKind(chart.ID, contract.KindSurvey)
+	if err != nil || len(kids) != 1 {
+		t.Fatalf("surveys under the Chart = %+v, %v, want one", kids, err)
+	}
+	if s := kids[0]; s.Title != "sharp fix" || s.Description != contract.SurveyBody || s.Parent != chart.ID || !draftBySignal(s) {
+		t.Errorf("survey = %+v, want the Signal's title, the shared body, a Draft by the Signal under the Chart", s)
 	}
 }
 
@@ -383,28 +470,41 @@ func TestAcceptSeedsSurveyUnderChart(t *testing.T) {
 // a dropped triage takes the Survey with the Chart, so a re-triage seeds afresh.
 func TestAcceptRerunSeedsNoSecondSurvey(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.carryErr = errors.New("bd down") // crash after the Chart and its Survey exist
+	g.dependent("ws-after")
+	g.f.FailOn("AddEdge", "*", errors.New("bd down")) // crash after the Chart and its Survey exist
 	sig := openSignal()
 	if err := reconcileSignal(sig, ""); err == nil {
 		t.Fatal("carry crash: want an error")
 	}
-	g.carryErr = nil
+	g.f.Heal("AddEdge", "*")
 	if err := reconcileSignal(sig, ""); err != nil {
 		t.Fatalf("re-run after crash: %v", err)
 	}
-	sig.Status = "closed" // published; the Survey's charting session has since closed it too
+	chart := g.spawnedOf(contract.KindChart)
+	kids, _ := bd.ChildrenOfKind(chart.ID, contract.KindSurvey)
+	if len(kids) != 1 {
+		t.Fatalf("Surveys under the Chart = %d, want 1", len(kids))
+	}
+	if err := g.f.Close([]string{kids[0].ID}, "charted", false); err != nil { // the Survey's charting session closed it
+		t.Fatal(err)
+	}
+	sig.Status = "closed" // published
 	if err := reconcileSignal(sig, ""); err != nil {
 		t.Fatalf("re-run on closed Signal: %v", err)
 	}
-	if n := len(g.surveys["ws-chart"]); n != 1 {
-		t.Errorf("Surveys under ws-chart = %d after re-runs, want 1", n)
+	if kids, _ = bd.ChildrenOfKind(chart.ID, contract.KindSurvey); len(kids) != 1 {
+		t.Errorf("Surveys under the Chart = %d after re-runs, want 1", len(kids))
 	}
-	g.drop(contract.KindChart)
+	g.drop(t, contract.KindChart)
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatalf("re-triage after drop: %v", err)
 	}
-	if len(g.surveys["ws-chart"]) != 0 || len(g.surveys["ws-chart2"]) != 1 {
-		t.Errorf("surveys = %+v, want the dropped Chart's gone and one under the new Chart", g.surveys)
+	chart2 := g.spawnedOf(contract.KindChart)
+	if old, _ := bd.ChildrenOfKind(chart.ID, contract.KindSurvey); len(old) != 0 || chart2.ID == chart.ID {
+		t.Errorf("dropped Chart's Surveys = %v, new Chart %q, want none and a fresh Chart", old, chart2.ID)
+	}
+	if kids, _ = bd.ChildrenOfKind(chart2.ID, contract.KindSurvey); len(kids) != 1 {
+		t.Errorf("Surveys under the new Chart = %d, want 1", len(kids))
 	}
 }
 
@@ -412,7 +512,9 @@ func TestAcceptRerunSeedsNoSecondSurvey(t *testing.T) {
 // error that mutates nothing — no anchor read or write, no spawn, cut, or carry.
 func TestReconcileSignalBothSuccessorsErrorsWithoutMutation(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindSpec], g.succ[contract.KindChart] = "ws-spec", "ws-chart"
+	g.dependent("ws-after")
+	g.setSucc(contract.KindSpec, "ws-spec")
+	g.setSucc(contract.KindChart, "ws-chart")
 	repoLanded = func(git.Repo, string) (string, error) {
 		t.Error("landed base read with both successors")
 		return "", git.ErrNotLanded
@@ -420,20 +522,20 @@ func TestReconcileSignalBothSuccessorsErrorsWithoutMutation(t *testing.T) {
 	if err := reconcileSignal(openSignal(), ""); err == nil {
 		t.Fatal("both successors present must error")
 	}
-	if g.spawns != 0 || g.anchors != 0 || len(g.cuts) != 0 || len(g.seq) != 0 {
-		t.Errorf("spawns=%d anchors=%d cuts=%v seq=%v, want nothing written", g.spawns, g.anchors, g.cuts, g.seq)
+	if len(g.spawned()) != 0 || g.pin("ws-spec") != "" || len(g.cuts) != 0 || len(g.carried("ws-spec"))+len(g.carried("ws-chart")) != 0 {
+		t.Errorf("spawned=%d cuts=%v, want nothing written", len(g.spawned()), g.cuts)
 	}
 }
 
 // A Chart successor present means the Chart leg: no "Spec:" anchor is written.
 func TestReconcileSignalChartedWritesNoAnchor(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindChart] = "ws-chart"
+	g.setSucc(contract.KindChart, "ws-chart")
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatalf("reconcileSignal: %v", err)
 	}
-	if g.anchors != 0 || g.spawns != 0 || len(g.cuts) != 1 {
-		t.Errorf("anchors=%d spawns=%d cuts=%v, want the Chart leg with no anchor", g.anchors, g.spawns, g.cuts)
+	if s := g.spawnedOf(contract.KindSpec); s.ID != "" || len(g.cuts) != 1 {
+		t.Errorf("spec=%+v cuts=%v, want the Chart leg with no Spec or anchor", s, g.cuts)
 	}
 }
 
@@ -441,13 +543,14 @@ func TestReconcileSignalChartedWritesNoAnchor(t *testing.T) {
 // so a transient git failure can't stamp a second "Spec: <id>" commit.
 func TestFastLaneFailedAnchorReadWritesNothing(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindSpec] = "ws-spec"
+	g.dependent("ws-after")
+	g.setSucc(contract.KindSpec, "ws-spec")
 	repoLanded = func(git.Repo, string) (string, error) { return "", errors.New("git log: boom") }
 	if err := reconcileSignal(openSignal(), ""); err == nil {
 		t.Fatal("a failed anchor read must error")
 	}
-	if g.anchors != 0 || len(g.seq) != 0 {
-		t.Errorf("anchors=%d seq=%v, want nothing written", g.anchors, g.seq)
+	if g.pin("ws-spec") != "" || len(g.carried("ws-spec")) != 0 {
+		t.Errorf("pin=%q carried=%v, want nothing written", g.pin("ws-spec"), g.carried("ws-spec"))
 	}
 }
 
@@ -457,8 +560,8 @@ func TestFastLaneFailedAnchorReadWritesNothing(t *testing.T) {
 // Signal re-carries without a second successor; a closed Signal carries nothing.
 func TestReconcileSignalCarriesAndLeavesCloseToPublish(t *testing.T) {
 	for _, leg := range []contract.Kind{contract.KindChart, contract.KindSpec} {
-		succ := "ws-" + string(leg)
 		g := stubSignalSeams(t)
+		g.dependent("ws-after")
 		if leg == contract.KindSpec {
 			if err := SeedSpec(openSignal(), "", "body", ""); err != nil {
 				t.Fatalf("SeedSpec: %v", err)
@@ -467,57 +570,63 @@ func TestReconcileSignalCarriesAndLeavesCloseToPublish(t *testing.T) {
 		if err := reconcileSignal(openSignal(), ""); err != nil {
 			t.Fatalf("%s leg: reconcileSignal: %v", leg, err)
 		}
-		if want := []string{"carry ws-sig " + succ}; !slices.Equal(g.seq, want) {
-			t.Errorf("%s leg: seq = %v, want %v", leg, g.seq, want)
+		succ, _ := g.succ(leg)
+		if want := []string{"ws-after"}; !slices.Equal(g.carried(succ), want) {
+			t.Errorf("%s leg: carried = %v, want %v", leg, g.carried(succ), want)
 		}
 
-		g.seq = nil
+		g.dependent("ws-again") // a re-run re-carries what arrived since, without a second successor
 		if err := reconcileSignal(openSignal(), ""); err != nil {
 			t.Fatalf("%s leg: re-run: %v", leg, err)
 		}
-		if want := []string{"carry ws-sig " + succ}; !slices.Equal(g.seq, want) || g.spawns != 1 || len(g.cuts) > 1 || g.anchors > 1 {
-			t.Errorf("%s leg: re-run seq=%v spawns=%d cuts=%v anchors=%d, want a re-carry and no second successor, branch or anchor",
-				leg, g.seq, g.spawns, g.cuts, g.anchors)
+		if want := []string{"ws-after", "ws-again"}; !slices.Equal(g.carried(succ), want) || len(g.spawned()) != 1+btoi(leg == contract.KindChart) || len(g.cuts) > 1 {
+			t.Errorf("%s leg: re-run carried=%v spawned=%d cuts=%v, want a re-carry and no second successor or branch",
+				leg, g.carried(succ), len(g.spawned()), g.cuts)
 		}
 
-		g.seq, g.carryErr = nil, errors.New("bd down")
+		g.dependent("ws-late")
+		g.f.FailOn("AddEdge", "*", errors.New("bd down"))
 		if err := reconcileSignal(openSignal(), ""); err == nil {
 			t.Errorf("%s leg: a carry error must fail the reconcile", leg)
 		}
+		g.f.Heal("AddEdge", "*")
 
-		g.seq, g.carryErr = nil, nil
 		sig := openSignal()
 		sig.Status = "closed"
 		if err := reconcileSignal(sig, ""); err != nil {
 			t.Fatalf("%s leg: re-entrant reconcileSignal: %v", leg, err)
 		}
-		if len(g.seq) != 0 {
-			t.Errorf("%s leg: a closed Signal must not carry again, got %v", leg, g.seq)
+		if slices.Contains(g.carried(succ), "ws-late") {
+			t.Errorf("%s leg: a closed Signal must not carry again, got %v", leg, g.carried(succ))
 		}
 	}
 }
 
 // Spec FR 18–19: a re-run after a drop deleted the Draft, on the still-open
 // Signal, spawns a successor with a new id — on the Chart leg with a new
-// chart/<newID>, on the fast lane (re-seeded) with a fresh Spec: <newID> anchor.
+// chart/<newID>, on the fast lane (re-seeded) with a fresh Anchor: pin.
 func TestReconcileSignalRerunAfterDropSpawnsFreshSuccessor(t *testing.T) {
 	t.Run("chart", func(t *testing.T) {
 		g := stubSignalSeams(t)
+		g.dependent("ws-after")
 		if err := reconcileSignal(openSignal(), ""); err != nil {
 			t.Fatalf("reconcileSignal: %v", err)
 		}
-		g.drop(contract.KindChart)
+		first, _ := g.succ(contract.KindChart)
+		g.drop(t, contract.KindChart)
 		if err := reconcileSignal(openSignal(), ""); err != nil {
 			t.Fatalf("re-run after drop: %v", err)
 		}
-		if g.spawns != 2 || !slices.Equal(g.cuts, []string{"chart/ws-chart", "chart/ws-chart2"}) ||
-			!slices.Equal(g.seq, []string{"carry ws-sig ws-chart", "carry ws-sig ws-chart2"}) {
-			t.Errorf("spawns=%d cuts=%v seq=%v, want a new Chart, branch and carry", g.spawns, g.cuts, g.seq)
+		second, ok := g.succ(contract.KindChart)
+		if !ok || second == first || !slices.Equal(g.cuts, []string{"chart/" + first, "chart/" + second}) ||
+			!slices.Equal(g.carried(second), []string{"ws-after"}) {
+			t.Errorf("chart %q then %q cuts=%v carried=%v, want a new Chart, branch and carry", first, second, g.cuts, g.carried(second))
 		}
 	})
 	t.Run("fast lane", func(t *testing.T) {
 		evs := eventlogtest.Capture(t)
 		g := stubSignalSeams(t)
+		var ids, pins []string
 		for range 2 {
 			if err := SeedSpec(openSignal(), "", "body", ""); err != nil {
 				t.Fatalf("SeedSpec: %v", err)
@@ -525,13 +634,60 @@ func TestReconcileSignalRerunAfterDropSpawnsFreshSuccessor(t *testing.T) {
 			if err := reconcileSignal(openSignal(), ""); err != nil {
 				t.Fatalf("reconcileSignal: %v", err)
 			}
-			g.drop(contract.KindSpec)
+			id, _ := g.succ(contract.KindSpec)
+			ids, pins = append(ids, id), append(pins, g.pin(id))
+			g.drop(t, contract.KindSpec)
 		}
-		if g.spawns != 2 || g.anchors != 2 || g.pins["ws-spec"] == "" || g.pins["ws-spec2"] == "" {
-			t.Errorf("spawns=%d anchors=%d pins=%v, want a new Spec and a fresh pin (the old one inert)", g.spawns, g.anchors, g.pins)
+		if ids[0] == ids[1] || pins[0] != "tipsha" || pins[1] != "tipsha" {
+			t.Errorf("specs %v pins %v, want a new Spec and a fresh pin (the old one inert)", ids, pins)
 		}
-		if len(*evs) != 2 || (*evs)[1].Name != "triage.fastlane" || (*evs)[1].Attrs["spec"] != "ws-spec2" || (*evs)[1].Attrs["anchor"] != "tipsha" {
+		if ev := triageEvents(evs); len(ev) != 2 || ev[1].Name != "triage.fastlane" || ev[1].Attrs["spec"] != ids[1] || ev[1].Attrs["anchor"] != "tipsha" {
 			t.Errorf("events = %+v, want a triage.fastlane per run, the last naming the new Spec and anchor", *evs)
+		}
+	})
+}
+
+// ADR 0070: the triaged Signal's claim serializes the Chart's and the Survey's spawns
+// and the fast-lane Anchor pin; with the Signal unclaimed the fake refuses each.
+func TestSignalWritesRefusedWithoutTheSignalsClaim(t *testing.T) {
+	violations := func(ft *faultT) bool {
+		return len(ft.errs) > 0 && strings.Contains(ft.errs[0], "ADR 0070 violation")
+	}
+	t.Run("chart", func(t *testing.T) {
+		ft := &faultT{TB: t}
+		g := newSignalGraph(t, ft, false)
+		if err := reconcileSignal(openSignal(), ""); err == nil || !violations(ft) || len(g.spawned()) != 0 {
+			t.Errorf("err=%v errs=%v spawned=%d, want the Chart spawn refused", err, ft.errs, len(g.spawned()))
+		}
+	})
+	t.Run("survey", func(t *testing.T) {
+		ft := &faultT{TB: t}
+		g := newSignalGraph(t, ft, false)
+		g.seed(bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "deferred", CausedBy: "ws-sig", Container: true})
+		if err := reconcileSignal(openSignal(), ""); err == nil || !violations(ft) || len(g.spawned()) != 0 {
+			t.Errorf("err=%v errs=%v spawned=%d, want the Survey spawn refused", err, ft.errs, len(g.spawned()))
+		}
+	})
+	t.Run("anchor", func(t *testing.T) {
+		ft := &faultT{TB: t}
+		g := newSignalGraph(t, ft, false)
+		g.setSucc(contract.KindSpec, "ws-spec")
+		if err := reconcileSignal(openSignal(), ""); err == nil || !violations(ft) || g.pin("ws-spec") != "" {
+			t.Errorf("err=%v errs=%v pin=%q, want the Anchor pin refused", err, ft.errs, g.pin("ws-spec"))
+		}
+	})
+	t.Run("initiative", func(t *testing.T) {
+		ft := &faultT{TB: t}
+		g := newSignalGraph(t, ft, false)
+		if err := SeedInitiative(openSignal(), "", "body", ""); err == nil || !violations(ft) || len(g.spawned()) != 0 {
+			t.Errorf("err=%v errs=%v spawned=%d, want the Initiative spawn refused", err, ft.errs, len(g.spawned()))
+		}
+	})
+	t.Run("spec", func(t *testing.T) {
+		ft := &faultT{TB: t}
+		g := newSignalGraph(t, ft, false)
+		if err := SeedSpec(openSignal(), "", "body", ""); err == nil || !violations(ft) || len(g.spawned()) != 0 {
+			t.Errorf("err=%v errs=%v spawned=%d, want the Spec spawn refused", err, ft.errs, len(g.spawned()))
 		}
 	})
 }
@@ -659,18 +815,6 @@ func TestReconcileNonSignalErrors(t *testing.T) {
 	}
 }
 
-// stubInitiative stands in for bd.InitiativeOf: a bead parented under ws-init is
-// in an unclosed Initiative; any other parent (none, or a closed Initiative)
-// yields none.
-func stubInitiative(t *testing.T) {
-	swap(t, &initiativeOf, func(b bd.Bead) (string, error) {
-		if b.Parent == "ws-init" {
-			return "ws-init", nil
-		}
-		return "", nil
-	})
-}
-
 // Spec D2, FR11: the accept leg's Chart and the fast lane's Spec are born inside
 // the Signal's Initiative, and outside one when the Signal has none.
 func TestSignalSuccessorsJoinTheSignalsInitiative(t *testing.T) {
@@ -681,25 +825,27 @@ func TestSignalSuccessorsJoinTheSignalsInitiative(t *testing.T) {
 		}
 		t.Run("accept/"+parent, func(t *testing.T) {
 			g := stubSignalSeams(t)
-			stubInitiative(t)
 			sig := openSignal()
 			sig.Parent = parent
 			if err := reconcileSignal(sig, ""); err != nil {
 				t.Fatalf("reconcileSignal: %v", err)
 			}
-			if got := g.bodies["ws-chart"].Parent; got != want {
-				t.Errorf("Chart Parent = %q, want %q", got, want)
+			chart := g.spawnedOf(contract.KindChart)
+			if chart.Parent != want {
+				t.Errorf("Chart Parent = %q, want %q", chart.Parent, want)
+			}
+			if kids, _ := bd.ChildrenOfKind(chart.ID, contract.KindSurvey); len(kids) != 1 {
+				t.Errorf("Surveys under the Chart = %d, want 1", len(kids))
 			}
 		})
 		t.Run("fastlane/"+parent, func(t *testing.T) {
 			g := stubSignalSeams(t)
-			stubInitiative(t)
 			sig := openSignal()
 			sig.Parent = parent
 			if err := SeedSpec(sig, "", "the spec body", ""); err != nil {
 				t.Fatalf("SeedSpec: %v", err)
 			}
-			if got := g.bodies["ws-spec"].Parent; got != want {
+			if got := g.spawnedOf(contract.KindSpec).Parent; got != want {
 				t.Errorf("Spec Parent = %q, want %q", got, want)
 			}
 		})
@@ -713,7 +859,7 @@ func TestSignalSuccessorsJoinTheSignalsInitiative(t *testing.T) {
 func TestSeedInitiativeSpawnsOneAndIsIdempotent(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	g := stubSignalSeams(t)
-	stubInitiative(t)
+	g.dependent("ws-after")
 	sig := openSignal()
 	sig.Parent = "ws-init" // a member Signal triaged INITIATIVE still births a top-level Initiative
 	for range 2 {
@@ -721,18 +867,18 @@ func TestSeedInitiativeSpawnsOneAndIsIdempotent(t *testing.T) {
 			t.Fatalf("SeedInitiative: %v", err)
 		}
 	}
-	ini := g.bodies["ws-initiative"]
-	if g.spawns != 1 || ini.Kind != contract.KindInitiative || !ini.Container || ini.Title != "the effort" ||
-		ini.Description != "## Done when\n" || ini.DraftedBy != "ws-sig" || ini.Parent != "" {
-		t.Errorf("spawns=%d initiative=%+v, want one unparented kind:initiative container Draft by the Signal", g.spawns, ini)
+	ini := g.spawnedOf(contract.KindInitiative)
+	if n := len(g.spawned()); n != 1 || ini.CausedBy != "ws-sig" || !ini.Container || ini.Title != "the effort" ||
+		ini.Description != "## Done when\n" || !draftBySignal(ini) || ini.Parent != "" {
+		t.Errorf("spawned %d, initiative=%+v, want one unparented kind:initiative container Draft by the Signal", n, ini)
 	}
-	if want := []string{"carry ws-sig ws-initiative", "carry ws-sig ws-initiative"}; !slices.Equal(g.seq, want) {
-		t.Errorf("seq = %v, want %v", g.seq, want)
+	if want := []string{"ws-after"}; !slices.Equal(g.carried(ini.ID), want) {
+		t.Errorf("carried = %v, want %v", g.carried(ini.ID), want)
 	}
-	if len(g.cuts) != 0 || g.anchors != 0 {
-		t.Errorf("cuts=%v anchors=%d, want no branch and no anchor", g.cuts, g.anchors)
+	if len(g.cuts) != 0 {
+		t.Errorf("cuts=%v, want no branch", g.cuts)
 	}
-	if len(*evs) != 2 || (*evs)[0].Name != "triage.initiative" || (*evs)[0].Attrs["initiative"] != "ws-initiative" {
+	if ev := triageEvents(evs); len(ev) != 2 || ev[0].Name != "triage.initiative" || ev[0].Attrs["initiative"] != ini.ID {
 		t.Errorf("events = %+v, want triage.initiative naming the Initiative per run", *evs)
 	}
 }
@@ -743,7 +889,7 @@ func TestSeedInitiativeDefaultTitle(t *testing.T) {
 	if err := SeedInitiative(openSignal(), "", "body", ""); err != nil {
 		t.Fatalf("SeedInitiative: %v", err)
 	}
-	if got := g.bodies["ws-initiative"].Title; got != "sharp fix" {
+	if got := g.spawnedOf(contract.KindInitiative).Title; got != "sharp fix" {
 		t.Errorf("title = %q, want the Signal's", got)
 	}
 }
@@ -767,19 +913,19 @@ func TestSeedInitiativeRefusals(t *testing.T) {
 	} {
 		g := stubSignalSeams(t)
 		if tc.succ != "" {
-			g.succ[tc.succ] = "ws-" + string(tc.succ)
+			g.setSucc(tc.succ, "ws-"+string(tc.succ))
 		}
 		if err := SeedInitiative(tc.sig, "", tc.body, ""); err == nil {
 			t.Errorf("%s: want a refusal", name)
 		}
-		if g.spawns != 0 || len(g.seq) != 0 {
-			t.Errorf("%s: spawns=%d seq=%v, want nothing written", name, g.spawns, g.seq)
+		if n := len(g.spawned()); n != 0 {
+			t.Errorf("%s: spawned %d, want nothing written", name, n)
 		}
 	}
 	g := stubSignalSeams(t)
-	g.succ[contract.KindInitiative] = "ws-initiative"
-	if err := SeedInitiative(closed, "", "body", ""); err != nil || g.spawns != 0 || len(g.seq) != 0 {
-		t.Errorf("closed Signal with its Initiative: err=%v spawns=%d seq=%v, want a no-op", err, g.spawns, g.seq)
+	g.setSucc(contract.KindInitiative, "ws-initiative")
+	if err := SeedInitiative(closed, "", "body", ""); err != nil || len(g.spawned()) != 0 {
+		t.Errorf("closed Signal with its Initiative: err=%v spawned=%d, want a no-op", err, len(g.spawned()))
 	}
 }
 
@@ -787,15 +933,16 @@ func TestSeedInitiativeRefusals(t *testing.T) {
 // Initiative successor, writing nothing.
 func TestAcceptAndFastLaneRefuseBesideInitiative(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindInitiative] = "ws-initiative"
+	g.dependent("ws-after")
+	g.setSucc(contract.KindInitiative, "ws-initiative")
 	if err := reconcileSignal(openSignal(), ""); err == nil {
 		t.Error("accept beside an Initiative must error")
 	}
 	if err := SeedSpec(openSignal(), "", "body", ""); err == nil {
 		t.Error("fast lane beside an Initiative must error")
 	}
-	if g.spawns != 0 || len(g.cuts) != 0 || len(g.seq) != 0 || g.anchors != 0 {
-		t.Errorf("spawns=%d cuts=%v seq=%v anchors=%d, want nothing written", g.spawns, g.cuts, g.seq, g.anchors)
+	if n := len(g.spawned()); n != 0 || len(g.cuts) != 0 || len(g.carried("ws-initiative")) != 0 {
+		t.Errorf("spawned=%d cuts=%v, want nothing written", n, g.cuts)
 	}
 }
 
@@ -903,9 +1050,6 @@ func TestNestedSignalChartAndAnchorGoToTheChild(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(child, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	swap(t, &successorBead, func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Labels: []string{"context:kid"}}, nil
-	})
 	var cuts, anchors []string
 	swap(t, &repoCut, func(r git.Repo, name, base string) (bool, error) {
 		cuts = append(cuts, string(r)+" "+name+" "+base)
@@ -920,22 +1064,23 @@ func TestNestedSignalChartAndAnchorGoToTheChild(t *testing.T) {
 		stamped = append(stamped, id)
 		return nil
 	})
-	if err := reconcileSignal(openSignal(), ""); err != nil {
+	if err := reconcileSignal(openSignal(), "kid"); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"ws-chart"}; !slices.Equal(stamped, want) {
+	chartID, _ := g.succ(contract.KindChart)
+	if want := []string{chartID}; !slices.Equal(stamped, want) {
 		t.Errorf("stamped = %v, want %v", stamped, want)
 	}
-	if want := []string{child + " chart/ws-chart main"}; !slices.Equal(cuts, want) || len(g.cuts) != 0 {
+	if want := []string{child + " chart/" + chartID + " main"}; !slices.Equal(cuts, want) || len(g.cuts) != 0 {
 		t.Errorf("child cuts = %v, workspace cuts = %v, want %v and none", cuts, g.cuts, want)
 	}
-	g.drop(contract.KindChart)
-	g.succ[contract.KindSpec] = "ws-spec"
+	g.drop(t, contract.KindChart)
+	g.seed(bd.Bead{ID: "ws-spec", Kind: contract.KindSpec, Status: "open", Title: "kid spec", CausedBy: "ws-sig", Labels: []string{"kind:spec", "context:kid"}})
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{child}; !slices.Equal(anchors, want) || g.anchors != 1 {
-		t.Errorf("child tips = %v, pins written = %d, want %v and one pin", anchors, g.anchors, want)
+	if want := []string{child}; !slices.Equal(anchors, want) || g.pin("ws-spec") != "childsha" {
+		t.Errorf("child tips = %v, pin = %q, want %v and a pin at the child's tip", anchors, g.pin("ws-spec"), want)
 	}
 }
 
@@ -982,14 +1127,14 @@ func TestReconcileRefusesJiraSignal(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "INITIATIVE") {
 		t.Errorf("Chart leg err = %v, want a refusal naming INITIATIVE", err)
 	}
-	g.succ[contract.KindSpec] = "ws-spec" // after a seeded Spec
+	g.setSucc(contract.KindSpec, "ws-spec") // after a seeded Spec
 	if err := reconcileSignal(jiraSignal(), ""); err == nil {
 		t.Error("fast-lane leg must refuse a Jira Signal")
 	}
-	if g.spawns != 0 || g.anchors != 0 || len(g.seq) != 0 || len(g.cuts) != 0 {
-		t.Errorf("spawns=%d anchors=%d seq=%v cuts=%v, want no write", g.spawns, g.anchors, g.seq, g.cuts)
+	if len(g.spawned()) != 0 || g.pin("ws-spec") != "" || len(g.cuts) != 0 {
+		t.Errorf("spawned=%d pin=%q cuts=%v, want no write", len(g.spawned()), g.pin("ws-spec"), g.cuts)
 	}
-	delete(g.succ, contract.KindSpec)
+	g.drop(t, contract.KindSpec)
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Errorf("ref-less Signal: %v", err)
 	}
@@ -1001,7 +1146,7 @@ func TestSeedInitiativeCarriesJiraRefAndTitle(t *testing.T) {
 	if err := SeedInitiative(jiraSignal(), "other", "body", ""); err != nil {
 		t.Fatalf("SeedInitiative: %v", err)
 	}
-	if ini := g.bodies["ws-initiative"]; ini.ExternalRef != "jira-ABC-1" || ini.Title != "sharp fix" {
+	if ini := g.spawnedOf(contract.KindInitiative); ini.ExternalRef != "jira-ABC-1" || ini.Title != "sharp fix" {
 		t.Errorf("initiative = %+v, want the Signal's ref and title", ini)
 	}
 }
@@ -1023,21 +1168,19 @@ func TestTriagePromptJiraSectionOnlyForJiraRef(t *testing.T) {
 func TestFastLaneGitlabPinsFetchedMainline(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	g := stubSignalSeams(t)
-	g.succ[contract.KindSpec] = "ws-spec"
-	body, fetches := "the spec body\n", 0
+	g.seed(bd.Bead{ID: "ws-spec", Kind: contract.KindSpec, Status: "open", Title: "spec", CausedBy: "ws-sig", Description: "the spec body\n"})
+	fetches := 0
 	swap(t, &landStrategy, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &showSpec, func(string) (bd.Bead, error) { return bd.Bead{Description: body}, nil })
 	swap(t, &fetchForge, func() (string, error) { fetches++; return "forgesha", nil })
-	swap(t, &setDescription, func(_, b string, _ bd.Serializer) error { body = b; return nil })
 	for i := 0; i < 2; i++ {
 		if err := reconcileSignal(openSignal(), ""); err != nil {
 			t.Fatalf("reconcileSignal: %v", err)
 		}
 	}
-	if sha, ok := git.ParseAnchor(body); !ok || sha != "forgesha" || fetches != 1 || g.anchors != 0 {
-		t.Errorf("pin=(%q,%v) fetches=%d anchors=%d, want forgesha, one fetch, no commit", sha, ok, fetches, g.anchors)
+	if got := g.pin("ws-spec"); got != "forgesha" || fetches != 1 {
+		t.Errorf("pin=%q fetches=%d, want forgesha and one fetch", got, fetches)
 	}
-	for _, e := range *evs {
+	for _, e := range triageEvents(evs) {
 		if e.Attrs["anchor"] != "forgesha" {
 			t.Errorf("event %+v, want anchor=forgesha", e)
 		}
@@ -1046,20 +1189,16 @@ func TestFastLaneGitlabPinsFetchedMainline(t *testing.T) {
 
 func TestFastLaneNestedGitlabPinsChildTip(t *testing.T) {
 	g := stubSignalSeams(t)
-	g.succ[contract.KindSpec] = "ws-spec"
-	body := "the spec body\n"
+	g.seed(bd.Bead{ID: "ws-spec", Kind: contract.KindSpec, Status: "open", Title: "spec", CausedBy: "ws-sig", Description: "the spec body\n"})
 	swap(t, &landStrategy, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &successorBead, func(id string) (bd.Bead, error) { return bd.Bead{ID: id}, nil })
 	swap(t, &repoOf, func(bd.Bead) git.Repo { return "kid" })
-	swap(t, &showSpec, func(string) (bd.Bead, error) { return bd.Bead{Description: body}, nil })
 	swap(t, &fetchForge, func() (string, error) { t.Fatal("workspace fetch"); return "", nil })
 	swap(t, &repoFetch, func(r git.Repo) (string, error) { return "kid-tip", nil })
-	swap(t, &setDescription, func(_, b string, _ bd.Serializer) error { body = b; return nil })
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if sha, ok := git.ParseAnchor(body); !ok || sha != "kid-tip" || g.anchors != 0 {
-		t.Errorf("pin=(%q,%v) anchors=%d, want kid-tip and no commit", sha, ok, g.anchors)
+	if got := g.pin("ws-spec"); got != "kid-tip" {
+		t.Errorf("pin=%q, want kid-tip and no commit", got)
 	}
 }
 
@@ -1067,30 +1206,33 @@ func TestFastLaneNestedGitlabPinsChildTip(t *testing.T) {
 // reason initiative by id, verb and key, after the Initiative's id; other skip
 // reasons add nothing.
 func TestSeedInitiativePrintsSkippedLatches(t *testing.T) {
+	latch := func(id, ref string) bd.Bead {
+		return bd.Bead{ID: id, Kind: contract.KindLatch, Status: "open", ExternalRef: ref}
+	}
 	for name, tc := range map[string]struct {
-		skipped []bd.CarrySkip
+		latches []bd.Bead
+		closed  bool // a closed dependent, which Carry skips for a reason that prints nothing
 		want    string
 	}{
-		"latches": {[]bd.CarrySkip{{Bead: "lt-j", Reason: "initiative"}, {Bead: "ws-x", Reason: "hierarchy"}, {Bead: "lt-m", Reason: "initiative"}},
-			"ws-initiative\nlatch lt-j jira PROJ-1\nlatch lt-m mr https://gl.example.com/grp/proj/-/merge_requests/7\n"},
-		"none":  {nil, "ws-initiative\n"},
-		"other": {[]bd.CarrySkip{{Bead: "ws-x", Reason: "cycle"}}, "ws-initiative\n"},
+		"latches": {[]bd.Bead{latch("lt-j", "jira-latch-PROJ-1"), latch("lt-m", "gitlab-mr-latch-gl.example.com/grp/proj!7")}, true,
+			"ID\nlatch lt-j jira PROJ-1\nlatch lt-m mr https://gl.example.com/grp/proj/-/merge_requests/7\n"},
+		"none":  {nil, false, "ID\n"},
+		"other": {nil, true, "ID\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			stubSignalSeams(t)
-			stubInitiative(t)
-			swap(t, &carry, func(string, string) ([]string, []bd.CarrySkip, error) { return nil, tc.skipped, nil })
-			swap(t, &show, func(id string) (bd.Bead, error) {
-				ref := map[string]string{"lt-j": "jira-latch-PROJ-1", "lt-m": "gitlab-mr-latch-gl.example.com/grp/proj!7"}[id]
-				return bd.Bead{ID: id, ExternalRef: ref}, nil
-			})
+			g := stubSignalSeams(t)
+			g.seed(tc.latches...)
+			if tc.closed {
+				g.seed(bd.Bead{ID: "ws-x", Kind: contract.KindSpec, Status: "closed", BlockedBy: []string{"ws-sig"}})
+			}
+			g.f.Mutate("ws-sig", func(b *bd.Bead) { b.BlockedBy = bd.IDs(tc.latches) })
 			var buf strings.Builder
 			swap[io.Writer](t, &stdout, &buf)
 			if err := SeedInitiative(openSignal(), "", "body", ""); err != nil {
 				t.Fatalf("SeedInitiative: %v", err)
 			}
-			if buf.String() != tc.want {
-				t.Errorf("output = %q, want %q", buf.String(), tc.want)
+			if want := strings.ReplaceAll(tc.want, "ID", g.spawnedOf(contract.KindInitiative).ID); buf.String() != want {
+				t.Errorf("output = %q, want %q", buf.String(), want)
 			}
 		})
 	}
@@ -1122,5 +1264,20 @@ func TestLatchVerbKeyMRRoundTrips(t *testing.T) {
 	}
 	if got := "gitlab-mr-latch-" + forge.MRCanonical(p, iid); got != ref {
 		t.Errorf("round trip = %q, want %q", got, ref)
+	}
+}
+
+// A deploy-reach Latch's ref tail splits on @: the MR prints as its URL and the
+// condition rides back as --until, so re-latching keeps it; a plain MR ref prints as today.
+func TestLatchVerbKeyDeployReachCarriesUntil(t *testing.T) {
+	verb, key := latchVerbKey("gitlab-mr-latch-gl.example.com/grp/proj!7@deployed:prod")
+	if want := "https://gl.example.com/grp/proj/-/merge_requests/7 --until deployed:prod"; verb != "mr" || key != want {
+		t.Errorf("got %q %q, want mr %q", verb, key, want)
+	}
+	if verb, key := latchVerbKey("gitlab-mr-latch-gl.example.com/grp/proj!7"); verb != "mr" || key != "https://gl.example.com/grp/proj/-/merge_requests/7" {
+		t.Errorf("plain MR: %q %q", verb, key)
+	}
+	if verb, key := latchVerbKey("jira-latch-PROJ-1"); verb != "jira" || key != "PROJ-1" {
+		t.Errorf("jira: %q %q", verb, key)
 	}
 }

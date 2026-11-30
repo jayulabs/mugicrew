@@ -474,9 +474,10 @@ var worktreeRun = func(b bd.Bead, d route.Destination, e *effort, out io.Writer)
 	cut.Store(wt, true)
 	defer cut.Delete(wt)
 	e.started()
+	hold := bd.UnderHold(b.ID, func() bool { return liveness.Holding(b.ID) })
 	if err := preSpawn(b.ID); err != nil { // nothing spawned; an effort tree still needs the backstop's teardown
 		if effortTree {
-			backstop(b, wt, true, teardown, out, e.attrs...)
+			backstop(b, wt, true, teardown, out, hold, e.attrs...)
 		}
 		return false, err
 	}
@@ -489,7 +490,7 @@ var worktreeRun = func(b bd.Bead, d route.Destination, e *effort, out io.Writer)
 	e.out.Limit = e.intent.Limit
 	if effortTree { // the backstop owns an effort tree's teardown (Spec D6)
 		var kept bool
-		e.out.Stranded, kept = backstop(b, wt, err != nil, teardown, out, e.attrs...)
+		e.out.Stranded, kept = backstop(b, wt, err != nil, teardown, out, hold, e.attrs...)
 		if kept { // a handed close (a pivoted: one) would strand the live ref on a closed bead; keep it open to retry
 			e.intent.Close = nil
 		}
@@ -518,10 +519,8 @@ func preSpawn(id string) error {
 // without a subprocess.
 var backstop = session.Backstop
 
-// PublishEnv names the file a worktree child leaves its effort's intent in, for
-// the parent's publish (Spec D6). Set only on the dispatch child, whose reconcile
-// verb reads and unsets it once, so a nested reconcile has no Publisher.
-const PublishEnv = "MUGICREW_PUBLISH"
+// PublishEnv is eventlog.PublishEnv; see there.
+const PublishEnv = eventlog.PublishEnv
 
 // intentPath is effort id's intent file.
 // ponytail: a force stop leaves the child running with no parent to read it, so

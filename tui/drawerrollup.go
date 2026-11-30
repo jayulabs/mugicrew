@@ -12,11 +12,9 @@ import (
 	"jayulabs.org/mugicrew/stats"
 )
 
-// rollupLineage and rollupEvents are the rollup's bd and event log reads, seams so
-// tests never exec bd or touch the log.
+// rollupEvents is the rollup's event log read, a seam so tests never touch the log.
 var (
-	rollupLineage = bd.LoadLineage
-	rollupEvents  = func() ([]eventlog.Event, error) {
+	rollupEvents = func() ([]eventlog.Event, error) {
 		path, err := eventlog.Resolve()
 		if err != nil {
 			return nil, err
@@ -99,7 +97,7 @@ func (m Model) syncRollup() (Model, tea.Cmd) {
 		msg := rollupMsg{id: id, gen: gen}
 		if lin == nil {
 			var err error
-			if lin, err = rollupLineage(); err != nil {
+			if lin, err = bd.LoadLineage(); err != nil {
 				msg.entry = rollupEntry{err: err, loaded: true, gen: gen}
 				return msg
 			}

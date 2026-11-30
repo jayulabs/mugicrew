@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -57,25 +58,34 @@ func seam[T any](t *testing.T, p *T, v T) {
 }
 
 func TestSurgeryFilesThenDictates(t *testing.T) {
-	seam(t, &newSurgery, func(title, p, ini string, req bool) (string, string, error) { return "sg", "cp", nil })
+	inMainlineRepo(t)
 	calls := stubActions(t)
 	m := formModel(t)
 	m.crew = map[string]contract.Crewmate{"franky": fakeCrew{}}
 	m = typeText(t, pressN(t, m, "u"), "Fix")
 	m, cmd := send(t, m, enter())
 	m, _ = send(t, m, cmd())
-	if m.attachTo != "sg" || !m.launching["sg"] {
+	sgs := filedOf(t, contract.KindSurgery)
+	if len(sgs) != 1 {
+		t.Fatalf("filed Surgeries = %+v", sgs)
+	}
+	sg := sgs[0]
+	if m.attachTo != sg.ID || !m.launching[sg.ID] {
 		t.Errorf("dictation not started: attachTo=%q launching=%v", m.attachTo, m.launching)
 	}
-	if has(*calls, "hitlClaim sg") {
-		t.Errorf("a Surgery's filing already claimed it: %v", *calls)
+	if !claimedByMe(t, sg.ID) { // filed claimed; a launch claim on it would have been refused
+		t.Errorf("a Surgery's filing claimed it and the launch left that claim alone: %v", *calls)
+	}
+	cp := graph(t).Bead(sg.Parent)
+	if cp.Kind != contract.KindCheckpoint || cp.Parent != "" || sg.Status != "in_progress" {
+		t.Errorf("Surgery %s %s under %+v, want claimed under a fresh unparented Checkpoint", sg.ID, sg.Status, cp)
 	}
 }
 
 // A Surgery's first launch goes through launchNow, so a branch an orphaned worktree
 // holds opens the orphan dialog (Spec FR25).
 func TestSurgeryLaunchBusyOnOrphanOpensDialog(t *testing.T) {
-	seam(t, &newSurgery, func(title, p, ini string, req bool) (string, string, error) { return "sg", "cp", nil })
+	inMainlineRepo(t)
 	stubActions(t)
 	busy := exec.Command("sh", "-c", "exit 128").Run()
 	seam(t, &startSession, func(bd.Bead, contract.AgentCommand) error { return busy })
@@ -85,7 +95,6 @@ func TestSurgeryLaunchBusyOnOrphanOpensDialog(t *testing.T) {
 		}
 		return git.Holder{Path: "/tmp/mugicrew-wt-x/wt"}, true, nil
 	})
-	seam(t, &listAll, func() ([]bd.Bead, error) { return nil, nil })
 	m := formModel(t)
 	m.crew = map[string]contract.Crewmate{"franky": fakeCrew{}}
 	m = typeText(t, pressN(t, m, "u"), "Fix")
@@ -101,17 +110,14 @@ func TestSurgeryLaunchBusyOnOrphanOpensDialog(t *testing.T) {
 func TestERawEditIsGone(t *testing.T) {
 	stubExec(t)
 	t.Setenv("EXPLORER", "ls")
-	var called bool
-	seam(t, &updateBead, func(string, []string) error { called = true; return nil })
 	m := selectBead(t, formModel(t), "long")
-	if n := press(t, m, runeKey("E")); len(n.modals) != 0 || called {
-		t.Errorf("E: modals %d, bd update %v", len(n.modals), called)
+	before := graph(t).Bead("long")
+	if n := press(t, m, runeKey("E")); len(n.modals) != 0 || !reflect.DeepEqual(graph(t).Bead("long"), before) {
+		t.Errorf("E: modals %d, bead %+v, want %+v", len(n.modals), graph(t).Bead("long"), before)
 	}
 }
 
 func TestRejectOnlyOnOpenUnclaimedSignal(t *testing.T) {
-	var id, reason string
-	seam(t, &closeBead, func(i, r string) error { id, reason = i, r; return nil })
 	m := formModel(t)
 	for _, other := range []string{"claimed", "long", "ch"} {
 		o := selectBead(t, m, other)
@@ -127,16 +133,17 @@ func TestRejectOnlyOnOpenUnclaimedSignal(t *testing.T) {
 		t.Errorf("no z hint: %q", hints(m))
 	}
 	m = press(t, typeText(t, press(t, m, runeKey("z")), "dup"), esc())
-	if id != "" {
-		t.Fatal("esc rejected")
+	if b := graph(t).Bead("sig"); b.Status != "open" {
+		t.Fatalf("esc rejected: sig is %s", b.Status)
 	}
 	m = press(t, typeText(t, press(t, m, runeKey("z")), "dup"), enter())
-	if id != "sig" || reason != "rejected: dup" || len(m.modals) != 0 {
-		t.Errorf("reject %q %q", id, reason)
+	if b := graph(t).Bead("sig"); b.Status != "closed" || b.CloseReason != "rejected: dup" || len(m.modals) != 0 {
+		t.Errorf("reject: sig is %s %q, modals %d", b.Status, b.CloseReason, len(m.modals))
 	}
-	m = press(t, press(t, selectBead(t, m, "sig"), runeKey("z")), enter()) // blank reason
-	if reason != rejectDefault {
-		t.Errorf("blank reason %q", reason)
+	m = formModel(t)                                                       // the mirror reseeds the graph with sig open again
+	_ = press(t, press(t, selectBead(t, m, "sig"), runeKey("z")), enter()) // blank reason
+	if b := graph(t).Bead("sig"); b.CloseReason != rejectDefault {
+		t.Errorf("blank reason %q", b.CloseReason)
 	}
 }
 
@@ -152,9 +159,6 @@ func TestRejectReason(t *testing.T) {
 }
 
 func TestAdoptAndRelease(t *testing.T) {
-	var head, ini, released string
-	seam(t, &adoptChain, func(h, i string) error { head, ini = h, i; return nil })
-	seam(t, &releaseChain, func(h string) error { released = h; return nil })
 	m := formModel(t)
 	// the Initiative itself and a closed bead take neither; a member takes A
 	for _, id := range []string{"ini", "old"} {
@@ -168,59 +172,54 @@ func TestAdoptAndRelease(t *testing.T) {
 		t.Errorf("unparented hints %q", h)
 	}
 	m = press(t, press(t, s, runeKey("a")), esc())
-	if head != "" {
-		t.Fatal("esc adopted")
+	if p := graph(t).Bead("sig").Parent; p != "" {
+		t.Fatalf("esc adopted into %q", p)
 	}
 	m = press(t, press(t, s, runeKey("a")), enter())
-	if head != "sig" || ini != "ini" {
-		t.Errorf("adopt %q into %q", head, ini)
+	if p := graph(t).Bead("sig").Parent; p != "ini" {
+		t.Errorf("adopt: sig's parent = %q, want ini", p)
 	}
 	c := selectBead(t, m, "ch")
 	if h := hints(c); !strings.Contains(h, "a/A adopt/release") {
 		t.Errorf("member hints %q", h)
 	}
 	c = press(t, c, runeKey("A"))
-	if released != "ch" || len(c.modals) != 0 {
-		t.Errorf("release %q, modals %d", released, len(c.modals))
+	if p := graph(t).Bead("ch").Parent; p != "" || len(c.modals) != 0 {
+		t.Errorf("release: ch's parent = %q, modals %d", p, len(c.modals))
 	}
 }
 
 // Under Require Initiatives A flashes the adopt-pointing reason and runs no release.
 func TestReleaseRefusedWhenRequired(t *testing.T) {
-	var released string
-	seam(t, &releaseChain, func(h string) error { released = h; return nil })
 	m := formModel(t)
 	m.initiatives.Required = true
 	c := press(t, selectBead(t, m, "ch"), runeKey("A"))
-	if released != "" || !strings.Contains(c.status, "mugicrew initiative adopt ch <other>") {
-		t.Errorf("released %q, status %q", released, c.status)
+	if p := graph(t).Bead("ch").Parent; p != "ini" || !strings.Contains(c.status, "mugicrew initiative adopt ch <other>") {
+		t.Errorf("ch's parent %q, status %q", p, c.status)
 	}
 }
 
 // A refresh while a form is open leaves its target alone.
 func TestRefreshKeepsFormTarget(t *testing.T) {
-	var id, reason string
-	seam(t, &closeBead, func(i, r string) error { id, reason = i, r; return nil })
 	m := press(t, selectBead(t, formModel(t), "sig"), runeKey("z"))
 	m = typeText(t, m, "no")
 	m, _ = send(t, m, loadedMsg{beads: append([]bd.Bead{{ID: "aaa", Kind: contract.KindSignal, Status: "open", Title: "First", Created: epoch.Add(-time.Hour)}}, stubBeads()...), live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m, _ = send(t, m, loadedMsg{beads: append(stubBeads(), bd.Bead{ID: "sig", Kind: contract.KindSignal, Status: "open", Title: "A signal", Created: epoch}), live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m = press(t, m, enter())
-	if id != "sig" || reason != "rejected: no" {
-		t.Errorf("closed %q %q", id, reason)
+	if b := graph(t).Bead("sig"); b.Status != "closed" || b.CloseReason != "rejected: no" {
+		t.Errorf("sig is %s %q, want closed: rejected: no", b.Status, b.CloseReason)
 	}
 }
 
 // A stale reject dialog won't close a Signal someone claimed meanwhile.
 func TestRejectRechecksGate(t *testing.T) {
-	seam(t, &closeBead, func(i, r string) error { t.Fatal("closed a claimed signal"); return nil })
 	m := press(t, selectBead(t, formModel(t), "sig"), runeKey("z"))
 	bs := stubBeads()
 	bs = append(bs, bd.Bead{ID: "sig", Kind: contract.KindSignal, Status: "in_progress", Assignee: "x", Title: "A signal", Created: epoch})
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m = press(t, m, enter())
-	if !strings.Contains(m.status, "no longer") {
-		t.Errorf("status %q", m.status)
+	if b := graph(t).Bead("sig"); !strings.Contains(m.status, "no longer") || b.Status != "in_progress" {
+		t.Errorf("status %q, sig is %s", m.status, b.Status)
 	}
 }
 
@@ -269,15 +268,11 @@ var errTest = errors.New("boom")
 // adopt re-checks the pinned head and the target Initiative when the human answers.
 func TestAdoptCancelsWhenTargetGone(t *testing.T) {
 	m := formModel(t)
-	called := false
-	old := adoptChain
-	adoptChain = func(string, string) error { called = true; return nil }
-	t.Cleanup(func() { adoptChain = old })
 	m = press(t, selectBead(t, m, "sig"), runeKey("a"))
 	m, _ = send(t, m, loadedMsg{beads: slices.DeleteFunc(slices.Clone(m.beads), func(b bd.Bead) bool { return b.ID == "ini" }), live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m = press(t, m, enterKey())
-	if called || !strings.Contains(m.status, "adopt cancelled") {
-		t.Errorf("called=%v status=%q", called, m.status)
+	if p := graph(t).Bead("sig").Parent; p != "" || !strings.Contains(m.status, "adopt cancelled") {
+		t.Errorf("sig's parent=%q status=%q", p, m.status)
 	}
 }
 
@@ -373,9 +368,6 @@ func blockModel(t *testing.T) Model {
 }
 
 func TestAddBlockerPicker(t *testing.T) {
-	var blocked, blocker string
-	var err error
-	seam(t, &addBlocker, func(a, b string) error { blocked, blocker = a, b; return err })
 	m := press(t, selectBead(t, blockModel(t), "sig"), runeKey("B"))
 	if len(m.modals) != 1 {
 		t.Fatalf("modals %d, status %q", len(m.modals), m.status)
@@ -397,11 +389,11 @@ func TestAddBlockerPicker(t *testing.T) {
 		t.Errorf("first row %q lacks %s", first, picked)
 	}
 	done := press(t, m, enter())
-	if blocked != "sig" || blocker != picked || done.status != "sig now waits on "+picked {
-		t.Errorf("wrote %q<-%q, status %q", blocked, blocker, done.status)
+	if got := graph(t).Bead("sig").BlockedBy; !slices.Contains(got, picked) || !slices.Contains(got, "claimed") || done.status != "sig now waits on "+picked {
+		t.Errorf("sig waits on %v, status %q", got, done.status)
 	}
 	// a cycle error from bd surfaces and nothing else happens
-	err = errors.New("would create a cycle")
+	graph(t).FailOn("AddEdge", "sig", errors.New("would create a cycle"))
 	done = press(t, m, enter())
 	if !strings.Contains(done.status, "would create a cycle") {
 		t.Errorf("status %q", done.status)
@@ -429,8 +421,6 @@ func TestAddBlockerRefusalsAndHints(t *testing.T) {
 }
 
 func TestAddBlockerStaleAndPending(t *testing.T) {
-	called := false
-	seam(t, &addBlocker, func(string, string) error { called = true; return nil })
 	m := press(t, selectBead(t, blockModel(t), "sig"), runeKey("B"))
 	picked := blockTargets(m.beads, &bd.Bead{ID: "sig", BlockedBy: []string{"claimed"}})[0]
 	picked.Status = "closed"
@@ -443,8 +433,8 @@ func TestAddBlockerStaleAndPending(t *testing.T) {
 	}
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m = press(t, m, enter())
-	if called || !strings.Contains(m.status, "cancelled") {
-		t.Errorf("called %v, status %q", called, m.status)
+	if got := graph(t).Bead("sig").BlockedBy; !slices.Equal(got, []string{"claimed"}) || !strings.Contains(m.status, "cancelled") {
+		t.Errorf("sig waits on %v, status %q", got, m.status)
 	}
 	m = selectBead(t, m, "sig")
 	m.pending = map[string]string{"sig": "blocking"}
@@ -454,10 +444,6 @@ func TestAddBlockerStaleAndPending(t *testing.T) {
 }
 
 func TestUnblockPicker(t *testing.T) {
-	var blocked, blocker string
-	var err error
-	seam(t, &removeBlocker, func(a, b string) error { blocked, blocker = a, b; return err })
-	seam(t, &closeBead, func(string, string) error { t.Error("close called"); return nil })
 	m := blockModel(t)
 	bs := slices.Clone(m.beads)
 	for i := range bs {
@@ -471,10 +457,16 @@ func TestUnblockPicker(t *testing.T) {
 		t.Fatalf("modals %d, status %q", len(m.modals), m.status)
 	}
 	done := press(t, m, enter())
-	if blocked != "sig" || blocker != "claimed" || done.status != "sig no longer waits on claimed" {
-		t.Errorf("wrote %q<-%q, status %q", blocked, blocker, done.status)
+	if got := graph(t).Bead("sig").BlockedBy; !slices.Equal(got, []string{"oldb"}) || done.status != "sig no longer waits on claimed" {
+		t.Errorf("sig waits on %v, status %q", got, done.status)
 	}
-	err = errors.New("boom")
+	if b := graph(t).Bead("claimed"); b.Status == "closed" {
+		t.Error("removing the edge closed the blocker")
+	}
+	if again := press(t, m, enter()); again.status != "sig no longer waits on claimed" { // removing an absent edge is no error
+		t.Errorf("second removal status %q", again.status)
+	}
+	graph(t).FailOn("RemoveEdge", "sig", errors.New("boom"))
 	if done = press(t, m, enter()); !strings.Contains(done.status, "boom") {
 		t.Errorf("status %q", done.status)
 	}
@@ -495,8 +487,6 @@ func TestUnblockRefusalsAndHints(t *testing.T) {
 }
 
 func TestUnblockStaleAndPending(t *testing.T) {
-	called := false
-	seam(t, &removeBlocker, func(string, string) error { called = true; return nil })
 	m := press(t, selectBead(t, blockModel(t), "sig"), runeKey("U"))
 	var bs []bd.Bead
 	for _, b := range m.beads {
@@ -507,8 +497,8 @@ func TestUnblockStaleAndPending(t *testing.T) {
 	}
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}, sessions: map[string]session.Info{}})
 	m = press(t, m, enter())
-	if called || !strings.Contains(m.status, "cancelled") {
-		t.Errorf("called %v, status %q", called, m.status)
+	if got := graph(t).Bead("sig").BlockedBy; !slices.Equal(got, []string{"claimed"}) || !strings.Contains(m.status, "cancelled") {
+		t.Errorf("sig waits on %v, status %q", got, m.status)
 	}
 	m = selectBead(t, blockModel(t), "sig")
 	m.pending = map[string]string{"sig": "unblocking"}
@@ -587,14 +577,12 @@ func TestNewMenuRebaseFlashPerOutcome(t *testing.T) {
 
 // ADR 0349: under Require Initiatives A still releases a member Errand.
 func TestReleaseErrandPassesWhenRequired(t *testing.T) {
-	var released string
-	seam(t, &releaseChain, func(h string) error { released = h; return nil })
 	m := formModel(t)
 	m.initiatives.Required = true
 	m, _ = send(t, m, loadedMsg{beads: append(stubBeads(), bd.Bead{ID: "tk", Kind: contract.KindErrand, Status: "open", Parent: "ini", Created: epoch}), live: map[string]bool{}, sessions: map[string]session.Info{}})
 	press(t, selectBead(t, m, "tk"), runeKey("A"))
-	if released != "tk" {
-		t.Errorf("released %q", released)
+	if p := graph(t).Bead("tk").Parent; p != "" {
+		t.Errorf("tk's parent = %q, want released", p)
 	}
 }
 

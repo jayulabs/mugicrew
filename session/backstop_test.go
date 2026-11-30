@@ -8,11 +8,22 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/route"
 )
+
+// liveHold is the Serializer a caller hands the backstop in these tests: a live dispatcher hold.
+func liveHold() bd.Serializer { return bd.UnderHold("mc-b", func() bool { return true }) }
+
+// tearing is a teardown that records itself in did.
+func tearing(did *[]string) func() { return func() { *did = append(*did, "teardown") } }
+
+// labelled reports whether id carries label.
+func labelled(g *bdtest.Fake, id, label string) bool { return g.Bead(id).HasLabel(label) }
 
 // The backstop runs the integrate verb with no agent after an effort and maps its
 // exit (Spec D6, FR 15–19, 23): 0 deletes the effort branch and the tree;
@@ -28,6 +39,12 @@ import (
 // Surgery's abandoned close) is no sweep: the integrate runs. kept says the effort
 // branch outlives the backstop.
 func TestBackstopMapsIntegrateOutcome(t *testing.T) {
+	const (
+		same   = ""          // the bead's status is left as seeded
+		signal = "signal"    // a stranded Signal is filed and carries the close
+		paused = "paused"    // integrate-conflict is on the bead
+		none   = "no-effect" // nothing written
+	)
 	cases := []struct {
 		name     string
 		failed   bool
@@ -38,95 +55,135 @@ func TestBackstopMapsIntegrateOutcome(t *testing.T) {
 		sweep    string // "": none; "member" or "container": the bead or ws-cp closed obsolete: before the backstop; "during": both, while the integrate runs
 		stranded bool
 		kept     bool
-		want     []string // what the backstop did, in order
+		want     []string // the git steps the backstop took, in order
+		final    string   // the bead's status afterwards ("" = as seeded)
+		effect   string   // the bd end state beyond status
 	}{
-		{"integrated", false, 0, false, "closed", "open", "", false, false, []string{"integrate", "teardown", "delete effort/mc-b"}},
-		{"conflict on a closed bead", false, 2, true, "closed", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict", "reopen mc-b"}},
-		{"conflict on an open bead", false, 2, true, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict"}},
-		{"held", false, 2, false, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict"}},
-		{"landed", false, 3, false, "in_progress", "open", "", false, true, []string{"integrate", "abort /wt", "signal mc-b", "close mc-b obsolete: container landed; carried by mc-sig", "teardown"}},
-		{"landed on a closed bead", false, 3, false, "closed", "open", "", false, true, []string{"integrate", "abort /wt", "signal mc-b", "reopen mc-b", "close mc-b obsolete: container landed; carried by mc-sig", "teardown"}},
-		{"landed, facts fail", false, 3, false, "in_progress", "open", "facts", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict"}},
-		{"landed, signal fails", false, 3, false, "in_progress", "open", "signal", true, true, []string{"integrate", "abort /wt", "signal mc-b", "pause mc-b integrate-conflict"}},
-		{"landed, close fails", false, 3, false, "in_progress", "open", "close", true, true, []string{"integrate", "abort /wt", "signal mc-b", "close mc-b obsolete: container landed; carried by mc-sig", "pause mc-b integrate-conflict"}},
-		{"swept, landed", false, 3, false, "closed", "closed", "member", false, true, []string{"teardown"}},
-		{"no cut point", false, 4, false, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict"}},
-		{"no cut point on a closed bead", false, 4, false, "closed", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict", "reopen mc-b"}},
-		{"transient on a closed bead", false, 1, false, "closed", "open", "", false, true, []string{"integrate", "abort /wt", "teardown", "reopen mc-b"}},
-		{"transient on an open bead", false, 1, false, "in_progress", "open", "", false, true, []string{"integrate", "abort /wt", "teardown"}},
-		{"transient mid-rebase", false, 1, true, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict"}},
-		{"failed effort", true, 0, false, "in_progress", "open", "", false, true, []string{"teardown"}},
-		{"swept, transient", false, 1, false, "closed", "closed", "member", false, true, []string{"teardown"}},
-		{"swept, conflict", false, 2, true, "closed", "closed", "container", false, true, []string{"teardown"}},
-		{"swept, clean", false, 0, false, "closed", "closed", "container", false, true, []string{"teardown"}},
-		{"swept member, container still open", false, 1, false, "closed", "open", "member", false, true, []string{"teardown"}},
-		{"empty surgery closed abandoned", false, 0, false, "closed", "closed", "", false, false, []string{"integrate", "teardown", "delete effort/mc-b"}},
-		{"swept during a transient", false, 1, false, "closed", "open", "during", false, true, []string{"integrate", "abort /wt", "teardown"}},
-		{"swept during a conflict", false, 2, true, "closed", "open", "during", false, true, []string{"integrate", "abort /wt", "teardown"}},
+		{"integrated", false, 0, false, "closed", "open", "", false, false, []string{"integrate", "teardown", "delete effort/mc-b"}, "", none},
+		{"conflict on a closed bead", false, 2, true, "closed", "open", "", true, true, []string{"integrate", "abort /wt"}, "open", paused},
+		{"conflict on an open bead", false, 2, true, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"held", false, 2, false, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"landed", false, 3, false, "in_progress", "open", "", false, true, []string{"integrate", "abort /wt", "teardown"}, "closed", signal},
+		{"landed on a closed bead", false, 3, false, "closed", "open", "", false, true, []string{"integrate", "abort /wt", "teardown"}, "closed", signal},
+		{"landed, facts fail", false, 3, false, "in_progress", "open", "facts", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"landed, signal fails", false, 3, false, "in_progress", "open", "signal", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"landed, close fails", false, 3, false, "in_progress", "open", "close", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"swept, landed", false, 3, false, "closed", "closed", "member", false, true, []string{"teardown"}, "", none},
+		{"no cut point", false, 4, false, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"no cut point on a closed bead", false, 4, false, "closed", "open", "", true, true, []string{"integrate", "abort /wt"}, "open", paused},
+		{"transient on a closed bead", false, 1, false, "closed", "open", "", false, true, []string{"integrate", "abort /wt", "teardown"}, "open", none},
+		{"transient on an open bead", false, 1, false, "in_progress", "open", "", false, true, []string{"integrate", "abort /wt", "teardown"}, "", none},
+		{"transient mid-rebase", false, 1, true, "in_progress", "open", "", true, true, []string{"integrate", "abort /wt"}, "", paused},
+		{"failed effort", true, 0, false, "in_progress", "open", "", false, true, []string{"teardown"}, "", none},
+		{"swept, transient", false, 1, false, "closed", "closed", "member", false, true, []string{"teardown"}, "", none},
+		{"swept, conflict", false, 2, true, "closed", "closed", "container", false, true, []string{"teardown"}, "", none},
+		{"swept, clean", false, 0, false, "closed", "closed", "container", false, true, []string{"teardown"}, "", none},
+		{"swept member, container still open", false, 1, false, "closed", "open", "member", false, true, []string{"teardown"}, "", none},
+		{"empty surgery closed abandoned", false, 0, false, "closed", "closed", "", false, false, []string{"integrate", "teardown", "delete effort/mc-b"}, "", none},
+		{"swept during a transient", false, 1, false, "closed", "open", "during", false, true, []string{"integrate", "abort /wt", "teardown"}, "", none},
+		{"swept during a conflict", false, 2, true, "closed", "open", "during", false, true, []string{"integrate", "abort /wt", "teardown"}, "", none},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, c.exit, c.rebasing, c.status, c.cpStatus, c.sweep)
+			g := backstopGraph(t, &did, c.exit, c.rebasing, c.status, c.cpStatus, c.sweep)
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-			stranded, kept := Backstop(b, "/wt", c.failed, func() { did = append(did, "teardown") }, io.Discard)
+			stranded, kept := Backstop(b, "/wt", c.failed, tearing(&did), io.Discard, liveHold())
 			if stranded != c.stranded || kept != c.kept {
 				t.Errorf("stranded, kept = %v, %v; want %v, %v", stranded, kept, c.stranded, c.kept)
 			}
 			if !slices.Equal(did, c.want) {
 				t.Errorf("did %q, want %q", did, c.want)
 			}
+			got := g.Bead("mc-b")
+			if want := cmpStatus(c.final, c.status); got.Status != want {
+				t.Errorf("status = %q, want %q", got.Status, want)
+			}
+			if p := labelled(g, "mc-b", "paused:"+bd.PausedIntegrateConflict); p != (c.effect == paused) {
+				t.Errorf("paused:integrate-conflict = %v, want %v", p, c.effect == paused)
+			}
+			made := g.CreatedByRun()
+			wantMade := 0
+			if c.effect == signal || c.sweep == "close" {
+				wantMade = 1
+			}
+			if len(made) != wantMade {
+				t.Errorf("created %d beads, want %d", len(made), wantMade)
+			}
+			if c.effect == signal && len(made) == 1 {
+				if want := bd.CarriedByReason(made[0].ID); got.CloseReason != want {
+					t.Errorf("close reason %q, want %q", got.CloseReason, want)
+				}
+			}
 			names := eventlogtest.Names(*evs)
 			if landed := c.exit == 3 && !c.stranded && c.sweep == ""; slices.Contains(names, "effort.stranded") != landed {
 				t.Errorf("events %v: effort.stranded logged %v, want %v", names, !landed, landed)
 			}
-			paused := slices.Contains(names, "effort.paused")
-			if paused != c.stranded {
-				t.Errorf("events %v: effort.paused logged %v, want %v", eventlogtest.Names(*evs), paused, c.stranded)
+			pausedEv := slices.Contains(names, "effort.paused")
+			if pausedEv != c.stranded {
+				t.Errorf("events %v: effort.paused logged %v, want %v", names, pausedEv, c.stranded)
 			}
 		})
 	}
 }
 
-// stubBackstop scripts the backstop's integrate exit, whether a rebase is stopped
-// in the tree, the bead's and its container ws-cp's status and which of them a
-// sweep closed obsolete: (see the sweep column), and records every git and bd write in *did.
-func stubBackstop(t *testing.T, did *[]string, exit int, rebasing bool, status, cpStatus, sweep string) {
-	t.Helper()
-	origI, origA, origP, origS, origR, origD := integrateIn, abortRebase, pauseBead, showBead, reopenBead, deleteBranch
-	t.Cleanup(func() {
-		integrateIn, abortRebase, pauseBead, showBead, reopenBead, deleteBranch = origI, origA, origP, origS, origR, origD
+// cmpStatus is final, or seeded when final is "".
+func cmpStatus(final, seeded string) string {
+	if final == "" {
+		return seeded
+	}
+	return final
+}
+
+// Every reopen and the offPin re-pin run under the Serializer the caller handed the backstop; the
+// commutative writes (pause, unpause, comment, close, the Conflict edge) pass none, so a backstop
+// that only pauses or closes never asks it.
+func TestBackstopWritesUnderTheSerializerItWasHanded(t *testing.T) {
+	asked := 0
+	ser := bd.UnderHold("mc-b", func() bool { asked++; return true })
+	run := func(t *testing.T, exit int, status string, setup func(g *bdtest.Fake)) {
+		t.Helper()
+		asked = 0
+		eventlogtest.Capture(t)
+		var did []string
+		g := backstopGraph(t, &did, exit, false, status, "open", "")
+		if setup != nil {
+			setup(g)
+		}
+		Backstop(bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}, "/wt", false, tearing(&did), io.Discard, ser)
+	}
+	t.Run("transient reopen", func(t *testing.T) {
+		run(t, 1, "closed", nil)
+		if asked != 1 {
+			t.Errorf("serializer asked %d times, want 1", asked)
+		}
 	})
-	origF, origSig, origC := landedFacts, fileStranded, closeBead
-	t.Cleanup(func() { landedFacts, fileStranded, closeBead = origF, origSig, origC })
-	origRem, origStrat := remnantOf, landStrategy
-	t.Cleanup(func() { remnantOf, landStrategy = origRem, origStrat })
-	origK := conflictKids
-	t.Cleanup(func() { conflictKids = origK })
-	conflictKids = func(string, contract.Kind) ([]bd.Bead, error) { return nil, nil }
-	landStrategy = func() (string, error) { return git.LandStrategyLocal, nil }
-	remnantOf = func(string) (bd.Bead, bool, error) { return bd.Bead{}, false, nil }
-	landedFacts = func(b bd.Bead, _ *Child) (strandedInfo, error) {
-		if sweep == "facts" {
-			return strandedInfo{}, errors.New("no facts")
+	t.Run("conflict pause on an open bead", func(t *testing.T) {
+		run(t, 2, "in_progress", nil)
+		if asked != 0 {
+			t.Errorf("serializer asked %d times, want 0", asked)
 		}
-		return strandedInfo{Title: "t", Body: "b"}, nil
-	}
-	fileStranded = func(origin, title, body string) (string, bool, error) {
-		*did = append(*did, "signal "+origin)
-		if sweep == "signal" {
-			return "", false, errors.New("bd down")
+	})
+	t.Run("off-pin re-pin and reopen", func(t *testing.T) {
+		swapSeam(t, &routeBead, func(bd.Bead) (route.Destination, error) { return route.Destination{Container: "checkpoint/ws-cp"}, nil })
+		swapSeam(t, &containerTip, func(git.Repo, string) (string, error) { return "n3w", nil })
+		swapSeam(t, &isAncestor, func(git.Repo, string, string) bool { return false })
+		run(t, ExitOffPin, "closed", func(g *bdtest.Fake) {
+			g.Mutate("mc-b", func(b *bd.Bead) { b.Description = "Fix.\nBase: b4se\nTip: 0ld" })
+		})
+		if asked != 2 {
+			t.Errorf("serializer asked %d times, want 2 (re-pin, reopen)", asked)
 		}
-		return "mc-sig", true, nil
-	}
-	closeBead = func(id, reason string) error {
-		*did = append(*did, "close "+id+" "+reason)
-		if sweep == "close" {
-			return errors.New("bd down")
-		}
-		return nil
-	}
+	})
+}
+
+// backstopGraph seeds the graph a backstop test reads back, mc-b under its Checkpoint ws-cp with
+// the statuses given, and scripts the backstop over it (stubBackstop). sweep also injects the bd
+// faults "signal" (a failed Signal create) and "close" (a failed close of mc-b).
+func backstopGraph(t *testing.T, did *[]string, exit int, rebasing bool, status, cpStatus, sweep string) *bdtest.Fake {
+	t.Helper()
+	gittest.InScratchRepo(t) // bd.AppendLines takes the land lock
 	reason, cpReason := "Closed", "abandoned: surgery ended with no commits"
 	switch sweep {
 	case "member":
@@ -134,10 +191,40 @@ func stubBackstop(t *testing.T, did *[]string, exit int, rebasing bool, status, 
 	case "container":
 		cpReason = bd.ObsoleteReason + " x"
 	}
+	g := bdtest.New(t,
+		bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Status: status, Parent: "ws-cp", CloseReason: reason},
+		bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: cpStatus, CloseReason: cpReason},
+	)
+	switch sweep {
+	case "signal":
+		g.FailOn("Create", "*", errors.New("bd down"))
+	case "close":
+		g.FailOn("Close", "mc-b", errors.New("bd down"))
+	}
+	stubBackstop(t, g, did, exit, rebasing, sweep)
+	return g
+}
+
+// stubBackstop scripts the backstop's integrate exit, whether a rebase is stopped in the tree
+// and the git facts a landed refusal reads, recording every git step in *did. sweep "facts" fails
+// the landing facts and "during" closes ws-cp obsolete: in g while the integrate runs.
+func stubBackstop(t *testing.T, g *bdtest.Fake, did *[]string, exit int, rebasing bool, sweep string) {
+	t.Helper()
+	origI, origA, origD := integrateIn, abortRebase, deleteBranch
+	t.Cleanup(func() { integrateIn, abortRebase, deleteBranch = origI, origA, origD })
+	origF, origStrat, origT := landedFacts, landStrategy, trailerCount
+	t.Cleanup(func() { landedFacts, landStrategy, trailerCount = origF, origStrat, origT })
+	landStrategy = func() (string, error) { return git.LandStrategyLocal, nil }
+	landedFacts = func(b bd.Bead, _ *Child) (strandedInfo, error) {
+		if sweep == "facts" {
+			return strandedInfo{}, errors.New("no facts")
+		}
+		return strandedInfo{Title: "t", Body: "b"}, nil
+	}
 	integrateIn = func(string, io.Writer) int {
 		*did = append(*did, "integrate")
 		if sweep == "during" {
-			cpStatus, cpReason = "closed", bd.ObsoleteReason+" x"
+			g.Mutate("ws-cp", func(b *bd.Bead) { b.Status, b.CloseReason = "closed", bd.ObsoleteReason+" x" })
 		}
 		return exit
 	}
@@ -148,18 +235,7 @@ func stubBackstop(t *testing.T, did *[]string, exit int, rebasing bool, status, 
 		}
 		return nil
 	}
-	pauseBead = func(id, cause string) error { *did = append(*did, "pause "+id+" "+cause); return nil }
-	showBead = func(id string) (bd.Bead, error) {
-		if id == "ws-cp" {
-			return bd.Bead{ID: id, Status: cpStatus, CloseReason: cpReason}, nil
-		}
-		return bd.Bead{ID: id, Status: status, Parent: "ws-cp", CloseReason: reason}, nil
-	}
-	reopenBead = func(id string) error { *did = append(*did, "reopen "+id); return nil }
-	origT, origN := trailerCount, notBuiltNote
-	t.Cleanup(func() { trailerCount, notBuiltNote = origT, origN })
 	trailerCount = func(git.Repo, string, string) (int, error) { return 1, nil }
-	notBuiltNote = func(string) string { return "" }
 	deleteBranch = func(name string) error { *did = append(*did, "delete "+name); return nil }
 }
 
@@ -172,21 +248,27 @@ func TestBackstopLiftsNotBuilt(t *testing.T) {
 		count int
 		want  []string
 	}{
-		{"built", 1, []string{"integrate", "teardown", "unpause mc-b not-built", "delete effort/mc-b"}},
-		{"built nothing", 0, []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}},
+		{"built", 1, []string{"integrate", "teardown", "delete effort/mc-b"}},
+		{"built nothing", 0, []string{"integrate", "teardown"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 0, false, "closed", "open", "")
-			origU := unpause
-			t.Cleanup(func() { unpause = origU })
-			unpause = func(id, cause string) error { did = append(did, "unpause "+id+" "+cause); return nil }
+			g := backstopGraph(t, &did, 0, false, "closed", "open", "")
+			label := "paused:" + bd.PausedNotBuilt
+			g.Mutate("mc-b", func(b *bd.Bead) { b.Labels = []string{label} })
+			b := g.Bead("mc-b")
+			b.Kind = contract.KindBuild
 			trailerCount = func(git.Repo, string, string) (int, error) { return c.count, nil }
-			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp", Labels: []string{"paused:" + bd.PausedNotBuilt}}
-			stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
+			stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
 			if stranded != (c.count == 0) || kept != (c.count == 0) || !slices.Equal(did, c.want) {
 				t.Errorf("stranded, kept = %v, %v; did %q, want %q", stranded, kept, did, c.want)
+			}
+			if lifted := !labelled(g, "mc-b", label); lifted != (c.count > 0) {
+				t.Errorf("paused:not-built lifted = %v, want %v", lifted, c.count > 0)
+			}
+			if open := g.Bead("mc-b").Status == "open"; open != (c.count == 0) {
+				t.Errorf("reopened = %v, want %v", open, c.count == 0)
 			}
 			resumed := false
 			for _, e := range *evs {
@@ -226,25 +308,33 @@ func TestBackstopPausesNotBuilt(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 0, false, c.status, "open", c.sweep)
+			g := backstopGraph(t, &did, 0, false, c.status, "open", c.sweep)
 			trailerCount = func(_ git.Repo, parent, trailer string) (int, error) {
 				if parent != "ws-cp" || trailer != git.TrailerFor("build", "mc-b") {
 					t.Errorf("counted %q %q", parent, trailer)
 				}
 				return c.count, c.err
 			}
-			notBuiltNote = func(string) string { return c.note }
+			if c.note != "" {
+				g.AddComment("mc-b", "Not built: "+c.note)
+			}
 			b := bd.Bead{ID: "mc-b", Kind: c.kind, Parent: "ws-cp"}
-			stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
+			stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
 			want := []string{"integrate", "teardown", "delete effort/mc-b"}
 			if c.paused {
-				want = []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}
+				want = []string{"integrate", "teardown"}
 			}
 			if stranded != c.paused || kept != c.paused {
 				t.Errorf("stranded, kept = %v, %v", stranded, kept)
 			}
 			if !slices.Equal(did, want) {
 				t.Errorf("did %q, want %q", did, want)
+			}
+			if got := labelled(g, "mc-b", "paused:"+bd.PausedNotBuilt); got != c.paused {
+				t.Errorf("paused:not-built = %v, want %v", got, c.paused)
+			}
+			if c.paused && g.Bead("mc-b").Status != "open" {
+				t.Errorf("status = %q, want reopened", g.Bead("mc-b").Status)
 			}
 			var ev map[string]any
 			for _, e := range *evs {
@@ -278,7 +368,7 @@ func TestBackstopPausesNotBuilt(t *testing.T) {
 // child repo (kid.Main), not the host's tree, so it is not paused as not built (FR 29, ADR 0248).
 func TestBackstopCountsNestedBuildTrailerInChild(t *testing.T) {
 	var did []string
-	stubBackstop(t, &did, 0, false, "closed", "open", "")
+	g := backstopGraph(t, &did, 0, false, "closed", "open", "")
 	origP := probeChildren
 	t.Cleanup(func() { probeChildren = origP })
 	kid := Child{Repo: "/wt/child", Main: "/root/child", Context: "c", Dir: "child", Effort: "mc-b"}
@@ -289,11 +379,11 @@ func TestBackstopCountsNestedBuildTrailerInChild(t *testing.T) {
 		return 1, nil
 	}
 	b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-	stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
+	stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
 	if counted != kid.Main {
 		t.Errorf("counted in %q, want the child's %q", counted, kid.Main)
 	}
-	if stranded || kept || slices.Contains(did, "pause mc-b not-built") {
+	if stranded || kept || labelled(g, "mc-b", "paused:"+bd.PausedNotBuilt) {
 		t.Errorf("stranded, kept = %v, %v; did %q", stranded, kept, did)
 	}
 }
@@ -308,38 +398,44 @@ func TestBackstopOffPin(t *testing.T) {
 		for _, c := range []struct {
 			name     string
 			desc     string
+			status   string
 			onBase   bool
 			stranded bool
 			want     []string
+			final    string
+			wantDesc string
+			paused   bool
 		}{
-			{"moot", body, true, false, []string{"integrate", "abort /wt", "close mc-b moot: container already on base b4se", "teardown", "delete effort/mc-b"}},
-			{"re-pin", body, false, false, []string{"integrate", "abort /wt", "describe mc-b Fix.\nBase: b4se\nTip: n3w\nRe-pinned: 0ld", "teardown", "delete effort/mc-b", "reopen mc-b"}},
-			{"no pinned tip", "Fix.\nBase: b4se", false, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict", "reopen mc-b"}},
-			{"second refusal", body + "\nRe-pinned: 0lder", false, true, []string{"integrate", "abort /wt", "pause mc-b integrate-conflict", "reopen mc-b"}},
+			{"moot", body, "in_progress", true, false, []string{"integrate", "abort /wt", "teardown", "delete effort/mc-b"}, "closed", body, false},
+			{"re-pin", body, "closed", false, false, []string{"integrate", "abort /wt", "teardown", "delete effort/mc-b"}, "open", "Fix.\nBase: b4se\nTip: n3w\nRe-pinned: 0ld", false},
+			{"no pinned tip", "Fix.\nBase: b4se", "closed", false, true, []string{"integrate", "abort /wt"}, "open", "Fix.\nBase: b4se", true},
+			{"second refusal", body + "\nRe-pinned: 0lder", "closed", false, true, []string{"integrate", "abort /wt"}, "open", body + "\nRe-pinned: 0lder", true},
 		} {
 			t.Run(string(kind)+" "+c.name, func(t *testing.T) {
 				evs := eventlogtest.Capture(t)
 				var did []string
-				stubBackstop(t, &did, ExitOffPin, false, "closed", "open", "")
-				origS, origR, origT, origA, origD := showBead, routeBead, containerTip, isAncestor, setDescription
-				t.Cleanup(func() {
-					showBead, routeBead, containerTip, isAncestor, setDescription = origS, origR, origT, origA, origD
-				})
-				showBead = func(id string) (bd.Bead, error) {
-					return bd.Bead{ID: id, Kind: kind, Status: "closed", Parent: "ws-cp", Description: c.desc}, nil
-				}
-				routeBead = func(bd.Bead) (route.Destination, error) { return route.Destination{Container: "checkpoint/ws-cp"}, nil }
-				containerTip = func(git.Repo, string) (string, error) { return "n3w", nil }
-				isAncestor = func(_ git.Repo, a, b string) bool { return c.onBase && a == "b4se" && b == "n3w" }
-				setDescription = func(id, d string) error { did = append(did, "describe "+id+" "+d); return nil }
-				closeBead = func(id, reason string) error { did = append(did, "close "+id+" "+reason); return nil }
+				g := backstopGraph(t, &did, ExitOffPin, false, c.status, "open", "")
+				g.Mutate("mc-b", func(b *bd.Bead) { b.Kind, b.Description = kind, c.desc })
+				swapSeam(t, &routeBead, func(bd.Bead) (route.Destination, error) { return route.Destination{Container: "checkpoint/ws-cp"}, nil })
+				swapSeam(t, &containerTip, func(git.Repo, string) (string, error) { return "n3w", nil })
+				swapSeam(t, &isAncestor, func(_ git.Repo, a, b string) bool { return c.onBase && a == "b4se" && b == "n3w" })
 				b := bd.Bead{ID: "mc-b", Kind: kind, Parent: "ws-cp"}
-				stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
+				stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
 				if stranded != c.stranded || !kept {
 					t.Errorf("stranded, kept = %v, %v; want %v, true", stranded, kept, c.stranded)
 				}
 				if !slices.Equal(did, c.want) {
 					t.Errorf("did %q, want %q", did, c.want)
+				}
+				got := g.Bead("mc-b")
+				if got.Status != c.final || got.Description != c.wantDesc {
+					t.Errorf("status %q description %q; want %q, %q", got.Status, got.Description, c.final, c.wantDesc)
+				}
+				if c.name == "moot" && got.CloseReason != "moot: container already on base b4se" {
+					t.Errorf("close reason %q", got.CloseReason)
+				}
+				if labelled(g, "mc-b", "paused:"+bd.PausedIntegrateConflict) != c.paused {
+					t.Errorf("paused:integrate-conflict = %v, want %v", !c.paused, c.paused)
 				}
 				if paused := slices.Contains(eventlogtest.Names(*evs), "effort.paused"); paused != c.stranded {
 					t.Errorf("effort.paused logged %v, want %v", paused, c.stranded)
@@ -365,7 +461,8 @@ func TestBackstopLandedCarriesToRemnant(t *testing.T) {
 		t.Run("cut="+cut, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 3, false, "in_progress", "open", "")
+			g := backstopGraph(t, &did, 3, false, "in_progress", "open", "")
+			g.Seed(bd.Bead{ID: "mc-rem", Kind: contract.KindRemnant, Status: "open", Related: []string{"ws-cp"}})
 			origH, origK := headIn, keptLine
 			t.Cleanup(func() { headIn, keptLine = origH, origK })
 			headIn = func(ref string) (string, error) {
@@ -380,26 +477,9 @@ func TestBackstopLandedCarriesToRemnant(t *testing.T) {
 				}
 				return "", errors.New("unexpected " + ref)
 			}
-			remnantOf = func(id string) (bd.Bead, bool, error) {
-				if id != "ws-cp" {
-					t.Errorf("remnantOf(%q)", id)
-				}
-				return bd.Bead{ID: "mc-rem", Status: "open"}, true, nil
-			}
-			body := ""
-			origA := appendLines
-			t.Cleanup(func() { appendLines = origA })
-			appendLines = func(id string, lines ...string) error {
-				for _, l := range lines {
-					if !strings.Contains(body, l) { // idempotent per line, as bd.AppendLines
-						body += l + "\n"
-					}
-				}
-				return nil
-			}
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Title: "T", Parent: "ws-cp"}
 			for range 2 {
-				stranded, kept := Backstop(b, "/wt", false, func() {}, io.Discard)
+				stranded, kept := Backstop(b, "/wt", false, func() {}, io.Discard, liveHold())
 				if stranded || !kept {
 					t.Fatalf("stranded, kept = %v, %v", stranded, kept)
 				}
@@ -410,16 +490,14 @@ func TestBackstopLandedCarriesToRemnant(t *testing.T) {
 			} else {
 				want = "Kept: effort/mc-b h1 (no cut ref)\n" + want
 			}
-			if body != want {
+			if body := g.Bead("mc-rem").Description; strings.TrimSpace(body) != strings.TrimSpace(want) {
 				t.Errorf("remnant body %q, want %q", body, want)
 			}
-			for _, d := range did {
-				if strings.HasPrefix(d, "signal") || strings.HasPrefix(d, "delete") {
-					t.Errorf("did %q", did)
-				}
+			if made := g.CreatedByRun(); len(made) != 0 || slices.ContainsFunc(did, func(d string) bool { return strings.HasPrefix(d, "delete") }) {
+				t.Errorf("created %v, did %q: want no Signal and no branch delete", made, did)
 			}
-			if !slices.Contains(did, "close mc-b obsolete: container landed; carried by mc-rem") {
-				t.Errorf("did %q: no carried close", did)
+			if got := g.Bead("mc-b"); got.Status != "closed" || got.CloseReason != "obsolete: container landed; carried by mc-rem" {
+				t.Errorf("mc-b %q %q: want the carried close", got.Status, got.CloseReason)
 			}
 			var found bool
 			for _, e := range *evs {
@@ -441,65 +519,112 @@ func TestBackstopLandedCarriesToRemnant(t *testing.T) {
 // appends no line to it.
 func TestBackstopLandedClosedRemnantYieldsTheSignal(t *testing.T) {
 	var did []string
-	stubBackstop(t, &did, 3, false, "in_progress", "open", "")
-	remnantOf = func(string) (bd.Bead, bool, error) {
-		return bd.Bead{ID: "mc-rem", Status: "closed"}, true, nil
-	}
-	origA := appendLines
-	t.Cleanup(func() { appendLines = origA })
-	appendLines = func(id string, _ ...string) error {
-		t.Errorf("appended to %s", id)
-		return nil
-	}
+	g := backstopGraph(t, &did, 3, false, "in_progress", "open", "")
+	g.Seed(bd.Bead{ID: "mc-rem", Kind: contract.KindRemnant, Status: "closed", Related: []string{"ws-cp"}})
 	b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Title: "T", Parent: "ws-cp"}
-	Backstop(b, "/wt", false, func() {}, io.Discard)
-	if !slices.Contains(did, "signal mc-b") || !slices.Contains(did, "close mc-b obsolete: container landed; carried by mc-sig") {
-		t.Errorf("did %q: want the per-child Signal and its carried close", did)
+	Backstop(b, "/wt", false, func() {}, io.Discard, liveHold())
+	made := g.CreatedByRun()
+	if len(made) != 1 || made[0].Kind != contract.KindSignal || !slices.Contains(made[0].DiscoveredFrom, "mc-b") {
+		t.Fatalf("created %v: want the per-child Signal discovered from mc-b", made)
+	}
+	if got := g.Bead("mc-b"); got.Status != "closed" || got.CloseReason != bd.CarriedByReason(made[0].ID) {
+		t.Errorf("mc-b %q %q: want the carried close", got.Status, got.CloseReason)
+	}
+	if body := g.Bead("mc-rem").Description; body != "" {
+		t.Errorf("appended to the closed Remnant: %q", body)
 	}
 }
 
-// A child refused ExitLanded under an open Workspace Checkpoint on gitlab whose
-// Remnant isn't filed yet files no Signal and isn't closed: it pauses, so it is
-// Running when closeLanded files the Remnant and holds it. Any other parent (a Chart,
-// a closed Checkpoint, another strategy) keeps the per-child Signal.
+// A child refused ExitLanded under an open Workspace Checkpoint, or an open Chart with an
+// open Landing, on gitlab whose Remnant isn't filed yet files no Signal and isn't closed: it
+// pauses, so it is Running when the filer makes it hold the Remnant. A Chart with no open
+// Landing (none filed, or all closed landed: or obsolete:) can get no Remnant from one, so
+// the child files its own Signal, as under a closed container or another strategy.
 func TestBackstopLandedBeforeRemnantPauses(t *testing.T) {
+	open := []bd.Bead{{ID: "l2", Kind: contract.KindLanding, Status: "open"}}
+	landed := []bd.Bead{{ID: "l1", Kind: contract.KindLanding, Status: "closed", CloseReason: "landed: abc"}}
+	obsolete := []bd.Bead{{ID: "l0", Kind: contract.KindLanding, Status: "closed", CloseReason: "obsolete: conflict"}}
 	for _, c := range []struct {
 		name     string
 		kind     contract.Kind
 		status   string
 		strategy string
+		landings []bd.Bead
 		pauses   bool
 	}{
-		{"open gitlab checkpoint", contract.KindCheckpoint, "open", git.LandStrategyGitlab, true},
-		{"chart member", contract.KindChart, "open", git.LandStrategyGitlab, false},
-		{"closed checkpoint", contract.KindCheckpoint, "closed", git.LandStrategyGitlab, false},
-		{"local strategy", contract.KindCheckpoint, "open", git.LandStrategyLocal, false},
+		{"open gitlab checkpoint", contract.KindCheckpoint, "open", git.LandStrategyGitlab, nil, true},
+		{"open gitlab chart, open landing", contract.KindChart, "open", git.LandStrategyGitlab, open, true},
+		{"open gitlab chart, no landing", contract.KindChart, "open", git.LandStrategyGitlab, nil, false},
+		{"open gitlab chart, obsolete landing", contract.KindChart, "open", git.LandStrategyGitlab, obsolete, false},
+		{"chart whose landing closed landed", contract.KindChart, "open", git.LandStrategyGitlab, landed, false},
+		{"closed chart", contract.KindChart, "closed", git.LandStrategyGitlab, nil, false},
+		{"local chart", contract.KindChart, "open", git.LandStrategyLocal, nil, false},
+		{"closed checkpoint", contract.KindCheckpoint, "closed", git.LandStrategyGitlab, nil, false},
+		{"local strategy", contract.KindCheckpoint, "open", git.LandStrategyLocal, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 3, false, "in_progress", c.status, "")
+			g := backstopGraph(t, &did, 3, false, "in_progress", c.status, "")
 			landStrategy = func() (string, error) { return c.strategy, nil }
-			origS, origCm := showBead, commentBead
-			t.Cleanup(func() { showBead, commentBead = origS, origCm })
-			commentBead = func(id, text string) error { did = append(did, "comment "+id+" "+text); return nil }
-			showBead = func(id string) (bd.Bead, error) {
-				if id == "ws-cp" {
-					return bd.Bead{ID: id, Kind: c.kind, Status: c.status, CloseReason: "landed"}, nil
-				}
-				return bd.Bead{ID: id, Status: "in_progress", Parent: "ws-cp"}, nil
+			g.Mutate("ws-cp", func(b *bd.Bead) { b.Kind, b.CloseReason = c.kind, "landed" })
+			for _, l := range c.landings {
+				l.Parent = "ws-cp"
+				g.Seed(l)
 			}
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-			stranded, kept := Backstop(b, "/wt", false, func() {}, io.Discard)
-			signalled := slices.Contains(did, "signal mc-b")
-			if c.pauses != (stranded && !signalled && slices.Contains(did, "pause mc-b integrate-conflict")) || !kept || c.pauses == signalled {
-				t.Errorf("stranded, kept = %v, %v; did %q; want pause %v", stranded, kept, did, c.pauses)
+			stranded, kept := Backstop(b, "/wt", false, func() {}, io.Discard, liveHold())
+			signalled := len(g.CreatedByRun()) == 1
+			isPaused := labelled(g, "mc-b", "paused:"+bd.PausedIntegrateConflict)
+			if c.pauses != (stranded && !signalled && isPaused) || !kept || c.pauses == signalled {
+				t.Errorf("stranded, kept = %v, %v; signalled %v, paused %v; want pause %v", stranded, kept, signalled, isPaused, c.pauses)
 			}
-			if got := slices.Contains(did, "comment mc-b "+remnantPendingNote); got != c.pauses {
-				t.Errorf("hold comment = %v, want %v; did %q", got, c.pauses, did)
+			cs, _ := bd.Comments("mc-b")
+			if got := slices.ContainsFunc(cs, func(c bd.Comment) bool { return c.Text == remnantPendingNote }); got != c.pauses {
+				t.Errorf("hold comment = %v, want %v", got, c.pauses)
 			}
 		})
 	}
+}
+
+// A defog child of a landed Chart with an open Remnant joins it: carried by the Remnant,
+// lines appended, no Signal, effort/<id> kept.
+func TestBackstopLandedChartChildCarriesToRemnant(t *testing.T) {
+	eventlogtest.Capture(t)
+	var did []string
+	g := backstopGraph(t, &did, 3, false, "in_progress", "open", "")
+	g.Seed(
+		bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "closed", CloseReason: "landed"},
+		bd.Bead{ID: "mc-rem", Kind: contract.KindRemnant, Status: "open", Parent: "ws-chart"},
+	)
+	g.Mutate("mc-b", func(b *bd.Bead) { b.Kind, b.Parent = contract.KindGrilling, "ws-chart" })
+	swapSeam(t, &headIn, func(string) (string, error) { return "h1", nil })
+	b := bd.Bead{ID: "mc-b", Kind: contract.KindGrilling, Title: "G", Parent: "ws-chart"}
+	if stranded, kept := Backstop(b, "/wt", false, func() {}, io.Discard, liveHold()); stranded || !kept {
+		t.Errorf("stranded, kept = %v, %v", stranded, kept)
+	}
+	if got := g.Bead("mc-b"); got.CloseReason != "obsolete: container landed; carried by mc-rem" || len(g.CreatedByRun()) != 0 {
+		t.Errorf("mc-b %q, created %v: want the carried close and no Signal", got.CloseReason, g.CreatedByRun())
+	}
+	if body := g.Bead("mc-rem").Description; !strings.Contains(body, "Child: mc-b") {
+		t.Errorf("remnant body %q: want a Child: line", body)
+	}
+}
+
+// behindFixture stubs the git half of a confirmed Behind mainline: report: the Checkpoint tip,
+// whether mainline is its ancestor, and a zero trailer count.
+func behindFixture(t *testing.T, did *[]string, status string, tipErr, ancErr error, ancestor bool) *bdtest.Fake {
+	t.Helper()
+	g := backstopGraph(t, did, 0, false, status, "open", "")
+	swapSeam(t, &trailerCount, func(git.Repo, string, string) (int, error) { return 0, nil })
+	swapSeam(t, &containerTip, func(_ git.Repo, container string) (string, error) {
+		if container != "checkpoint/ws-cp" {
+			t.Errorf("tip of %q", container)
+		}
+		return "tip", tipErr
+	})
+	swapSeam(t, &containsCommit, func(git.Repo, string, string) (bool, error) { return ancestor, ancErr })
+	return g
 }
 
 // A Build reporting "Behind mainline:" whose integrate left no trailer pauses
@@ -512,34 +637,36 @@ func TestBackstopPausesBehindMainline(t *testing.T) {
 		ancestor bool
 		tipErr   error
 		ancErr   error
-		want     []string
 		cause    string
 	}{
-		{"confirmed", "no helper", false, nil, nil, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}, bd.PausedBehindMainline},
-		{"mainline already in tip", "no helper", true, nil, nil, []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}, bd.PausedNotBuilt},
-		{"check errors", "no helper", false, errors.New("git down"), nil, []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}, bd.PausedNotBuilt},
-		{"ancestry read errors", "no helper", false, nil, errors.New("exit 128"), []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}, bd.PausedNotBuilt},
-		{"not built newer", "", false, nil, nil, []string{"integrate", "teardown", "pause mc-b not-built", "reopen mc-b"}, bd.PausedNotBuilt},
+		{"confirmed", "no helper", false, nil, nil, bd.PausedBehindMainline},
+		{"mainline already in tip", "no helper", true, nil, nil, bd.PausedNotBuilt},
+		{"check errors", "no helper", false, errors.New("git down"), nil, bd.PausedNotBuilt},
+		{"ancestry read errors", "no helper", false, nil, errors.New("exit 128"), bd.PausedNotBuilt},
+		{"not built newer", "", false, nil, nil, bd.PausedNotBuilt},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 0, false, "closed", "open", "")
-			origR, origT, origA := behindReport, containerTip, containsCommit
-			t.Cleanup(func() { behindReport, containerTip, containsCommit = origR, origT, origA })
-			trailerCount = func(git.Repo, string, string) (int, error) { return 0, nil }
-			behindReport = func(string) string { return c.report }
-			containerTip = func(_ git.Repo, container string) (string, error) {
-				if container != "checkpoint/ws-cp" {
-					t.Errorf("tip of %q", container)
-				}
-				return "tip", c.tipErr
+			g := behindFixture(t, &did, "closed", c.tipErr, c.ancErr, c.ancestor)
+			if c.report != "" {
+				g.AddComment("mc-b", "Behind mainline: "+c.report)
+			} else {
+				g.AddComment("mc-b", "Behind mainline: older")
+				g.AddComment("mc-b", "Not built: newer")
 			}
-			containsCommit = func(git.Repo, string, string) (bool, error) { return c.ancestor, c.ancErr }
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-			stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
-			if !stranded || !kept || !slices.Equal(did, c.want) {
-				t.Errorf("stranded, kept = %v, %v; did %q, want %q", stranded, kept, did, c.want)
+			stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+			if !stranded || !kept || !slices.Equal(did, []string{"integrate", "teardown"}) {
+				t.Errorf("stranded, kept = %v, %v; did %q", stranded, kept, did)
+			}
+			for _, cause := range []string{bd.PausedBehindMainline, bd.PausedNotBuilt} {
+				if got := labelled(g, "mc-b", "paused:"+cause); got != (cause == c.cause) {
+					t.Errorf("paused:%s = %v, want %v", cause, got, cause == c.cause)
+				}
+			}
+			if g.Bead("mc-b").Status != "open" {
+				t.Errorf("status = %q, want reopened", g.Bead("mc-b").Status)
 			}
 			for _, e := range *evs {
 				if e.Name != "effort.paused" {
@@ -553,49 +680,53 @@ func TestBackstopPausesBehindMainline(t *testing.T) {
 	}
 }
 
+// conflict is a Conflict child of ws-cp.
+func conflict(id, status, variant string) bd.Bead {
+	return bd.Bead{ID: id, Kind: contract.KindConflict, Status: status, Parent: "ws-cp", Description: "variant: " + variant}
+}
+
 // A confirmed Behind mainline: report with a requested rebase, rebase-conflict or
 // number-clash Conflict open on the Checkpoint edges the Build behind it and
 // reopens it unpaused; another variant or a closed Conflict leaves the pause.
 func TestBackstopWaitsOnStandingRewrite(t *testing.T) {
-	conflict := func(id, status, variant string) bd.Bead {
-		return bd.Bead{ID: id, Kind: contract.KindConflict, Status: status, Description: "variant: " + variant}
-	}
 	for _, c := range []struct {
 		name string
 		kids []bd.Bead
-		want []string
+		edge bool
 	}{
-		{"requested", []bd.Bead{conflict("mc-r", "open", "requested")}, []string{"integrate", "teardown", "edge mc-b mc-r", "reopen mc-b"}},
-		{"rebase-conflict", []bd.Bead{conflict("mc-r", "in_progress", "rebase-conflict")}, []string{"integrate", "teardown", "edge mc-b mc-r", "reopen mc-b"}},
-		{"number-clash", []bd.Bead{conflict("mc-r", "open", "number-clash")}, []string{"integrate", "teardown", "edge mc-b mc-r", "reopen mc-b"}},
-		{"other variant", []bd.Bead{conflict("mc-r", "open", "replay")}, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}},
-		{"land conflict", []bd.Bead{{ID: "mc-r", Kind: contract.KindConflict, Status: "open"}}, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}},
-		{"closed", []bd.Bead{conflict("mc-r", "closed", "requested")}, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}},
-		{"none", nil, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}},
+		{"requested", []bd.Bead{conflict("mc-r", "open", "requested")}, true},
+		{"rebase-conflict", []bd.Bead{conflict("mc-r", "in_progress", "rebase-conflict")}, true},
+		{"number-clash", []bd.Bead{conflict("mc-r", "open", "number-clash")}, true},
+		{"other variant", []bd.Bead{conflict("mc-r", "open", "replay")}, false},
+		{"land conflict", []bd.Bead{{ID: "mc-r", Kind: contract.KindConflict, Status: "open", Parent: "ws-cp"}}, false},
+		{"closed", []bd.Bead{conflict("mc-r", "closed", "requested")}, false},
+		{"none", nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 0, false, "closed", "open", "")
-			origR, origT, origA, origK, origE := behindReport, containerTip, containsCommit, conflictKids, addBlocker
-			t.Cleanup(func() {
-				behindReport, containerTip, containsCommit, conflictKids, addBlocker = origR, origT, origA, origK, origE
-			})
-			trailerCount = func(git.Repo, string, string) (int, error) { return 0, nil }
-			behindReport = func(string) string { return "no helper" }
-			containerTip = func(git.Repo, string) (string, error) { return "tip", nil }
-			containsCommit = func(git.Repo, string, string) (bool, error) { return false, nil }
-			conflictKids = func(id string, k contract.Kind) ([]bd.Bead, error) {
-				if id != "ws-cp" || k != contract.KindConflict {
-					t.Errorf("children of %q kind %v", id, k)
-				}
-				return c.kids, nil
-			}
-			addBlocker = func(blocked, blocker string) error { did = append(did, "edge "+blocked+" "+blocker); return nil }
+			g := behindFixture(t, &did, "closed", nil, nil, false)
+			g.AddComment("mc-b", "Behind mainline: no helper")
+			g.Seed(c.kids...)
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-			stranded, kept := Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
-			if !stranded || !kept || !slices.Equal(did, c.want) {
-				t.Errorf("stranded, kept = %v, %v; did %q, want %q", stranded, kept, did, c.want)
+			stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+			if !stranded || !kept || !slices.Equal(did, []string{"integrate", "teardown"}) {
+				t.Errorf("stranded, kept = %v, %v; did %q", stranded, kept, did)
+			}
+			got := g.Bead("mc-b")
+			if edged := slices.Contains(got.BlockedBy, "mc-r"); edged != c.edge {
+				t.Errorf("blocked by mc-r = %v, want %v", edged, c.edge)
+			}
+			if p := labelled(g, "mc-b", "paused:"+bd.PausedBehindMainline); p == c.edge {
+				t.Errorf("paused:behind-mainline = %v, want %v", p, !c.edge)
+			}
+			if got.Status != "open" {
+				t.Errorf("status = %q, want reopened", got.Status)
+			}
+			if c.edge {
+				if e, r := g.CallIndex(func(c string) bool { return c == "AddEdge mc-b,mc-r" }), g.CallIndex(func(c string) bool { return c == "Reopen mc-b" }); e < 0 || r < e {
+					t.Errorf("edge call at %d, reopen at %d: the edge must precede the release", e, r)
+				}
 			}
 			// ADR 0029: no new event name; the wait rides effort.paused with the rewrite as blocker.
 			for _, e := range *evs {
@@ -603,7 +734,7 @@ func TestBackstopWaitsOnStandingRewrite(t *testing.T) {
 					t.Errorf("logged new event name %q", e.Name)
 				}
 			}
-			if strings.HasPrefix(c.want[2], "edge") {
+			if c.edge {
 				found := false
 				for _, e := range *evs {
 					found = found || e.Name == "effort.paused" && e.Attrs["cause"] == bd.PausedBehindMainline && e.Attrs["blocker"] == "mc-r"
@@ -619,23 +750,15 @@ func TestBackstopWaitsOnStandingRewrite(t *testing.T) {
 // A failed edge write must not release the Build: it falls back to the behind-mainline pause.
 func TestBackstopPausesWhenRewriteEdgeFails(t *testing.T) {
 	var did []string
-	stubBackstop(t, &did, 0, false, "closed", "open", "")
-	origR, origT, origA, origK, origE := behindReport, containerTip, containsCommit, conflictKids, addBlocker
-	t.Cleanup(func() {
-		behindReport, containerTip, containsCommit, conflictKids, addBlocker = origR, origT, origA, origK, origE
-	})
-	trailerCount = func(git.Repo, string, string) (int, error) { return 0, nil }
-	behindReport = func(string) string { return "no helper" }
-	containerTip = func(git.Repo, string) (string, error) { return "tip", nil }
-	containsCommit = func(git.Repo, string, string) (bool, error) { return false, nil }
-	conflictKids = func(string, contract.Kind) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "mc-r", Kind: contract.KindConflict, Status: "open", Description: "variant: requested"}}, nil
-	}
-	addBlocker = func(string, string) error { return errors.New("dolt down") }
+	g := behindFixture(t, &did, "closed", nil, nil, false)
+	g.AddComment("mc-b", "Behind mainline: no helper")
+	g.Seed(conflict("mc-r", "open", "requested"))
+	g.FailOn("AddEdge", "*", errors.New("dolt down"))
 	b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp"}
-	Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
-	if want := []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b"}; !slices.Equal(did, want) {
-		t.Errorf("did %q, want %q", did, want)
+	Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+	got := g.Bead("mc-b")
+	if slices.Contains(got.BlockedBy, "mc-r") || !got.HasLabel("paused:"+bd.PausedBehindMainline) || got.Status != "open" {
+		t.Errorf("mc-b %q labels %v blocked by %v: want the behind-mainline pause, reopened, no edge", got.Status, got.Labels, got.BlockedBy)
 	}
 }
 
@@ -643,14 +766,16 @@ func TestBackstopPausesWhenRewriteEdgeFails(t *testing.T) {
 func TestBackstopLiftsBehindMainline(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	var did []string
-	stubBackstop(t, &did, 0, false, "closed", "open", "")
-	origU := unpause
-	t.Cleanup(func() { unpause = origU })
-	unpause = func(id, cause string) error { did = append(did, "unpause "+id+" "+cause); return nil }
-	b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp", Labels: []string{"paused:" + bd.PausedBehindMainline}}
-	Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
-	if want := []string{"integrate", "teardown", "unpause mc-b behind-mainline", "delete effort/mc-b"}; !slices.Equal(did, want) {
+	g := backstopGraph(t, &did, 0, false, "closed", "open", "")
+	g.Mutate("mc-b", func(b *bd.Bead) { b.Labels = []string{"paused:" + bd.PausedBehindMainline} })
+	b := g.Bead("mc-b")
+	b.Kind = contract.KindBuild
+	Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+	if want := []string{"integrate", "teardown", "delete effort/mc-b"}; !slices.Equal(did, want) {
 		t.Errorf("did %q, want %q", did, want)
+	}
+	if labelled(g, "mc-b", "paused:"+bd.PausedBehindMainline) {
+		t.Error("paused:behind-mainline not lifted")
 	}
 	resumed := false
 	for _, e := range *evs {
@@ -667,31 +792,28 @@ func TestBackstopLiftsStaleNotBuiltOnBehindMainline(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		kids []bd.Bead
-		want []string
+		edge bool
 	}{
-		{"pause", nil, []string{"integrate", "teardown", "pause mc-b behind-mainline", "reopen mc-b", "unpause mc-b not-built"}},
-		{"edge", []bd.Bead{{ID: "mc-r", Kind: contract.KindConflict, Status: "open", Description: "variant: requested"}},
-			[]string{"integrate", "teardown", "edge mc-b mc-r", "reopen mc-b", "unpause mc-b not-built"}},
+		{"pause", nil, false},
+		{"edge", []bd.Bead{conflict("mc-r", "open", "requested")}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			var did []string
-			stubBackstop(t, &did, 0, false, "closed", "open", "")
-			origR, origT, origA, origK, origE, origU := behindReport, containerTip, containsCommit, conflictKids, addBlocker, unpause
-			t.Cleanup(func() {
-				behindReport, containerTip, containsCommit, conflictKids, addBlocker, unpause = origR, origT, origA, origK, origE, origU
-			})
-			trailerCount = func(git.Repo, string, string) (int, error) { return 0, nil }
-			behindReport = func(string) string { return "no helper" }
-			containerTip = func(git.Repo, string) (string, error) { return "tip", nil }
-			containsCommit = func(git.Repo, string, string) (bool, error) { return false, nil }
-			conflictKids = func(string, contract.Kind) ([]bd.Bead, error) { return c.kids, nil }
-			addBlocker = func(blocked, blocker string) error { did = append(did, "edge "+blocked+" "+blocker); return nil }
-			unpause = func(id, cause string) error { did = append(did, "unpause "+id+" "+cause); return nil }
-			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp", Labels: []string{"paused:" + bd.PausedNotBuilt}}
-			Backstop(b, "/wt", false, func() { did = append(did, "teardown") }, io.Discard)
-			if !slices.Equal(did, c.want) {
-				t.Errorf("did %q, want %q", did, c.want)
+			g := behindFixture(t, &did, "closed", nil, nil, false)
+			g.AddComment("mc-b", "Not built: first")
+			g.AddComment("mc-b", "Behind mainline: no helper")
+			g.Seed(c.kids...)
+			g.Mutate("mc-b", func(b *bd.Bead) { b.Labels = []string{"paused:" + bd.PausedNotBuilt} })
+			b := g.Bead("mc-b")
+			b.Kind = contract.KindBuild
+			Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+			got := g.Bead("mc-b")
+			if edged := slices.Contains(got.BlockedBy, "mc-r"); edged != c.edge || got.HasLabel("paused:"+bd.PausedBehindMainline) == c.edge || got.Status != "open" {
+				t.Errorf("mc-b %q labels %v blocked by %v: want edge %v", got.Status, got.Labels, got.BlockedBy, c.edge)
+			}
+			if got.HasLabel("paused:" + bd.PausedNotBuilt) {
+				t.Error("stale paused:not-built not lifted")
 			}
 			resumed := false
 			for _, e := range *evs {
@@ -701,5 +823,98 @@ func TestBackstopLiftsStaleNotBuiltOnBehindMainline(t *testing.T) {
 				t.Error("no effort.resumed not-built")
 			}
 		})
+	}
+}
+
+// An exit-0 integrate of a Critique whose close claims a fix (completed, or accepted: with its
+// newest Rationale: note) and whose Critique: <id> trailer is missing from its Checkpoint (or whose
+// count failed) is not built, like a Build: pause not-built, reopen, keep effort/<id>. The session's
+// own verdict closes, a sweep and a still-open Critique are left alone.
+func TestBackstopPausesNotBuiltCritique(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		sweep  string
+		status string
+		count  int
+		err    error
+		paused bool
+	}{
+		{"completed, no trailer", bd.CompletedReason, "", "closed", 0, nil, true},
+		{"rationale-accepted, no trailer", "accepted: Rationale body", "", "closed", 0, nil, true},
+		{"completed, trailer present", bd.CompletedReason, "", "closed", 1, nil, false},
+		{"completed, count fails", bd.CompletedReason, "", "closed", 0, errors.New("git down"), true},
+		{"rejected", "rejected: not needed", "", "closed", 0, nil, false},
+		{"deferred", "deferred: elsewhere", "", "closed", 0, nil, false},
+		{"accepted without the rationale", "accepted: already fixed", "", "closed", 0, nil, false},
+		{"pivoted", "pivoted: mc-p", "", "closed", 0, nil, false},
+		{"swept during integrate", bd.CompletedReason, "during", "closed", 0, nil, false},
+		{"still open", bd.CompletedReason, "", "in_progress", 0, nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			evs := eventlogtest.Capture(t)
+			var did []string
+			g := backstopGraph(t, &did, 0, false, c.status, "open", c.sweep)
+			g.Mutate("mc-b", func(b *bd.Bead) { b.Kind, b.CloseReason = contract.KindCritique, c.reason })
+			g.AddComment("mc-b", "Rationale: Rationale body")
+			g.AddComment("mc-b", "Not built: no repo")
+			trailerCount = func(_ git.Repo, parent, trailer string) (int, error) {
+				if parent != "ws-cp" || trailer != git.TrailerFor("critique", "mc-b") {
+					t.Errorf("counted %q %q", parent, trailer)
+				}
+				return c.count, c.err
+			}
+			b := bd.Bead{ID: "mc-b", Kind: contract.KindCritique, Parent: "ws-cp"}
+			stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+			want := []string{"integrate", "teardown", "delete effort/mc-b"}
+			if c.paused {
+				want = []string{"integrate", "teardown"}
+			}
+			if stranded != c.paused || kept != c.paused || !slices.Equal(did, want) {
+				t.Errorf("stranded, kept = %v, %v; did %q, want %q", stranded, kept, did, want)
+			}
+			if got := labelled(g, "mc-b", "paused:"+bd.PausedNotBuilt); got != c.paused {
+				t.Errorf("paused:not-built = %v, want %v", got, c.paused)
+			}
+			if c.paused && g.Bead("mc-b").Status != "open" {
+				t.Errorf("status = %q, want reopened", g.Bead("mc-b").Status)
+			}
+			var ev map[string]any
+			for _, e := range *evs {
+				if e.Name == "effort.paused" {
+					ev = e.Attrs
+				}
+			}
+			if (ev != nil) != c.paused {
+				t.Fatalf("events %v", eventlogtest.Names(*evs))
+			}
+			if c.paused && (ev["cause"] != bd.PausedNotBuilt || ev["branch"] != "effort/mc-b" || ev["note"] != "no repo") {
+				t.Errorf("attrs %v", ev)
+			}
+		})
+	}
+}
+
+// A paused:not-built Critique re-run and closed completed is lifted once its trailer is counted.
+func TestBackstopLiftsNotBuiltCritique(t *testing.T) {
+	evs := eventlogtest.Capture(t)
+	var did []string
+	g := backstopGraph(t, &did, 0, false, "closed", "open", "")
+	label := "paused:" + bd.PausedNotBuilt
+	g.Mutate("mc-b", func(b *bd.Bead) {
+		b.Kind, b.CloseReason, b.Labels = contract.KindCritique, bd.CompletedReason, []string{label}
+	})
+	b := g.Bead("mc-b")
+	stranded, kept := Backstop(b, "/wt", false, tearing(&did), io.Discard, liveHold())
+	if stranded || kept || labelled(g, "mc-b", label) {
+		t.Errorf("stranded, kept = %v, %v; did %q", stranded, kept, did)
+	}
+	resumed := false
+	for _, e := range *evs {
+		resumed = resumed || e.Name == "effort.resumed" && e.Attrs["cause"] == bd.PausedNotBuilt
+	}
+	if !resumed {
+		t.Error("effort.resumed not logged")
 	}
 }

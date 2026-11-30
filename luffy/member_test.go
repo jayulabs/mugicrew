@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 )
 
 // memberFixture seeds the Initiative and its members; sigBody is ws-sig's description.
-func memberFixture(t *testing.T, sigBody string) {
+func memberFixture(t *testing.T, sigBody string) *bdtest.Fake {
 	t.Helper()
 	ini := bd.Bead{ID: "ws-ini", Kind: contract.KindInitiative, Status: "open", Title: "Big effort",
 		Description: "## Done when\n\nEverything ships.\n\n## Phases\n\n1. first (under way)\n2. second\n\n## Notes\n\nnote\n"}
@@ -21,8 +22,7 @@ func memberFixture(t *testing.T, sigBody string) {
 		{ID: "ws-z", Kind: contract.KindSpec, Status: "closed", Title: "closed sib", Parent: "ws-ini"},
 		{ID: "ws-other", Kind: contract.KindSignal, Status: "open", Title: "elsewhere", Parent: "ws-x"},
 	}
-	stubRequire(t, false, "ws-ini")
-	swap(t, &listAll, func() ([]bd.Bead, error) { return all, nil })
+	return stubRequire(t, false, "ws-ini", all...)
 }
 
 func TestLaunchMemberSectionForInitiativeParentedSignal(t *testing.T) {
@@ -58,15 +58,15 @@ func TestLaunchLooseSignalHasNoMemberSection(t *testing.T) {
 }
 
 func TestLaunchMemberSectionDroppedOnFailingRead(t *testing.T) {
-	memberFixture(t, "")
-	swap(t, &listAll, func() ([]bd.Bead, error) { return nil, errors.New("boom") })
+	f := memberFixture(t, "")
+	f.FailOn("List", "*", errors.New("boom"))
 	if strings.Contains(launchPrompt(t), "Member of an Initiative") {
 		t.Error("a failing read drops the section, not the launch")
 	}
 }
 
 func TestLaunchMemberSectionBelongOffer(t *testing.T) {
-	memberFixture(t, "")
+	f := memberFixture(t, "")
 	off := launchPrompt(t)
 	off = off[strings.Index(off, "## Member of an Initiative"):]
 	if !strings.Contains(off, "mugicrew initiative release ws-sig") || strings.Contains(off, "initiative adopt") {
@@ -74,15 +74,17 @@ func TestLaunchMemberSectionBelongOffer(t *testing.T) {
 	}
 
 	other := bd.Bead{ID: "ws-ini2", Kind: contract.KindInitiative, Status: "open", Title: "Other", Description: "## Done when\n\nOther done.\n"}
-	all, _ := listAll()
-	stubRequire(t, true, "ws-ini")
-	swap(t, &listAll, func() ([]bd.Bead, error) { return append(all, other), nil })
+	setRequire(t, f, true, "ws-ini")
+	f.Seed(other)
 	on := launchPrompt(t)
 	rest := on[strings.Index(on, "## Member of an Initiative"):]
-	for _, want := range []string{"mugicrew initiative adopt ws-sig <initiativeID>", "ws-ini2 — Other", "Other done.", "REJECT"} {
+	for _, want := range []string{"mugicrew initiative adopt ws-sig <initiativeID>", "ws-ini2 — Other", "Other done.", "REJECT", "mugicrew triage member ws-sig"} {
 		if !strings.Contains(rest, want) {
 			t.Errorf("missing %q:\n%s", want, rest)
 		}
+	}
+	if strings.Contains(rest, "against that Initiative's body") {
+		t.Error("the move offer must send Luffy to triage member")
 	}
 	if strings.Contains(rest, "initiative release") {
 		t.Error("release must not be offered under the setting")
@@ -101,27 +103,24 @@ func TestMemberSectionExcludesReroute(t *testing.T) {
 }
 
 // orderedFixture: ws-sig is ordered against container ws-ctr, a Checkpoint that is a
-// direct Initiative child, named on Phases line 1.
-func orderedFixture(t *testing.T, body string, edges func(string) (blockedBy, blocks []bd.Bead, err error)) {
+// direct Initiative child, named on Phases line 1. after lists the beads ws-sig is blocked
+// by, before the beads blocked by ws-sig (blocks edges, both ways).
+func orderedFixture(t *testing.T, body string, after, before []string) *bdtest.Fake {
 	t.Helper()
-	memberFixture(t, body)
-	all, _ := listAll()
-	all = append(all,
-		bd.Bead{ID: "ws-ctr", Kind: contract.KindCheckpoint, Status: "open", Title: "cause container", Parent: "ws-ini"})
-	swap(t, &listAll, func() ([]bd.Bead, error) { return all, nil })
-	ini := all[0]
-	ini.Description = "## Done when\n\nEverything ships.\n\n## Phases\n\n1. cause container [api] (under way)\n2. second\n"
-	all[0] = ini
-	swap(t, &orderEdges, edges)
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindSignal, Parent: "ws-ini", Description: body}, nil
+	f := memberFixture(t, body)
+	f.Seed(bd.Bead{ID: "ws-ctr", Kind: contract.KindCheckpoint, Status: "open", Title: "cause container", Parent: "ws-ini"})
+	f.Mutate("ws-ini", func(b *bd.Bead) {
+		b.Description = "## Done when\n\nEverything ships.\n\n## Phases\n\n1. cause container [api] (under way)\n2. second\n"
 	})
+	f.Mutate("ws-sig", func(b *bd.Bead) { b.BlockedBy = after })
+	for _, id := range before {
+		f.Mutate(id, func(b *bd.Bead) { b.BlockedBy = append(b.BlockedBy, "ws-sig") })
+	}
+	return f
 }
 
 func TestMemberSectionOrderedFollowUp(t *testing.T) {
-	orderedFixture(t, "Order: follow-up of cause container", func(string) ([]bd.Bead, []bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-ctr"}}, nil, nil
-	})
+	orderedFixture(t, "Order: follow-up of cause container", []string{"ws-ctr"}, nil)
 	got := launchPrompt(t)
 	for _, want := range []string{"Ordered: follow-up of cause container (phase: 1. cause container [api] (under way))",
 		"leave it blocked", "Never park it", "closed same-context sibling does not count"} {
@@ -132,9 +131,7 @@ func TestMemberSectionOrderedFollowUp(t *testing.T) {
 }
 
 func TestMemberSectionOrderedPrerequisite(t *testing.T) {
-	orderedFixture(t, "Order: prerequisite of cause container", func(string) ([]bd.Bead, []bd.Bead, error) {
-		return nil, []bd.Bead{{ID: "ws-ctr"}}, nil
-	})
+	orderedFixture(t, "Order: prerequisite of cause container", nil, []string{"ws-ctr"})
 	got := launchPrompt(t)
 	for _, want := range []string{"Ordered: prerequisite of cause container (phase: 1. cause container [api] (under way))",
 		"<title> [<context>, prerequisite of cause container]", "exception to ADR 0252 §3"} {
@@ -145,12 +142,11 @@ func TestMemberSectionOrderedPrerequisite(t *testing.T) {
 }
 
 func TestMemberSectionUnorderedByteIdentical(t *testing.T) {
-	memberFixture(t, "")
-	swap(t, &orderEdges, func(string) ([]bd.Bead, []bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-a"}}, []bd.Bead{{ID: "ws-b"}}, nil // edges to non-containers
-	})
-	all, _ := listAll()
-	want := memberSection("ws-sig", all[0], []bd.Bead{all[3], all[2]}, false, nil)
+	f := memberFixture(t, "")
+	// edges to non-containers
+	f.Mutate("ws-sig", func(b *bd.Bead) { b.BlockedBy = []string{"ws-a"} })
+	f.Mutate("ws-b", func(b *bd.Bead) { b.BlockedBy = []string{"ws-sig"} })
+	want := memberSection("ws-sig", f.Bead("ws-ini"), []bd.Bead{f.Bead("ws-a"), f.Bead("ws-b")}, false, nil)
 	if got := launchPrompt(t); !strings.Contains(got, want) || strings.Contains(got, "Ordered:") {
 		t.Errorf("an unordered member's section must be unchanged:\n%s", got)
 	}
@@ -159,12 +155,8 @@ func TestMemberSectionUnorderedByteIdentical(t *testing.T) {
 // An unclosed member Errand is its own container (FR23): an offshoot ordered against
 // it still renders the Ordered: line, and the phase falls back when none names it.
 func TestMemberSectionOrderedAgainstMemberErrand(t *testing.T) {
-	orderedFixture(t, "Order: follow-up of member errand", func(string) ([]bd.Bead, []bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-errand"}}, nil, nil
-	})
-	all, _ := listAll()
-	all = append(all, bd.Bead{ID: "ws-errand", Kind: contract.KindErrand, Status: "closed", Title: "member errand", Parent: "ws-ini"})
-	swap(t, &listAll, func() ([]bd.Bead, error) { return all, nil })
+	f := orderedFixture(t, "Order: follow-up of member errand", []string{"ws-errand"}, nil)
+	f.Seed(bd.Bead{ID: "ws-errand", Kind: contract.KindErrand, Status: "closed", Title: "member errand", Parent: "ws-ini"})
 	got := launchPrompt(t)
 	for _, want := range []string{"Ordered: follow-up of member errand (phase: not named on Phases)", "Never park it"} {
 		if !strings.Contains(got, want) {

@@ -1447,3 +1447,27 @@ func TestLaunchRemnantWithoutLandedCheckpointErrors(t *testing.T) {
 		t.Error("Launch of an unrelated Remnant must error")
 	}
 }
+
+// A Chart's Remnant is Nami's: Zoro's launch refuses one rather than walking it as a Checkpoint's.
+func TestLaunchRemnantOfAChartIsRefused(t *testing.T) {
+	f := bdtest.New(t, bd.Bead{ID: "ws-rm", Kind: contract.KindRemnant, Status: "open", Parent: "ws-ch"},
+		bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open", Container: true})
+	_ = f
+	if _, err := (Zoro{}).Launch(stubCtx{&recordingHarness{}}, contract.Bead{ID: "ws-rm", Kind: contract.KindRemnant}); err == nil {
+		t.Error("Zoro must not launch a Chart's Remnant")
+	}
+}
+
+// Under push a nested Checkpoint's cut fetches the child first, helper-free; the
+// gitlab seam is never used.
+func TestCheckpointBaseNestedFetchesUnderPush(t *testing.T) {
+	swap(t, &landStrategy, func() (string, error) { return git.LandStrategyPush, nil })
+	bdtest.New(t)
+	swap(t, &repoOf, func(bd.Bead) git.Repo { return "kid" })
+	swap(t, &repoFetch, func(git.Repo) (string, error) { t.Fatal("gitlab fetch under push"); return "", nil })
+	fetched := 0
+	swap(t, &repoPush, func(git.Repo) (string, error) { fetched++; return "tip", nil })
+	if got, err := checkpointBase(bd.Bead{ID: "k-s", Description: "body\nAnchor: pinsha\n"}); err != nil || got != "pinsha" || fetched != 1 {
+		t.Errorf("checkpointBase = %q, %v, fetched %d; want pinsha, 1", got, err, fetched)
+	}
+}

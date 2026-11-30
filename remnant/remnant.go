@@ -6,12 +6,12 @@ package remnant
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/strand"
 )
 
 // Seams are the graph and git reads and writes of an exit, a field set so tests fake them.
@@ -33,6 +33,7 @@ type Seams struct {
 	DeleteBranch  func(name string) error
 	Kept          func(b bd.Bead) (string, error)
 	HasRespin     func(remnant string) (bool, error)
+	Stranded      func(tip, head string) (git.StrandedWork, error)
 }
 
 // Real is the Seams over bd and the cwd's repo.
@@ -60,8 +61,15 @@ var Real = Seams{
 	DeleteBranch: git.DeleteBranch,
 	Kept:         KeptLiner(git.Head),
 	HasRespin: func(r string) (bool, error) {
-		_, ok, err := bd.SuccessorOf(r, contract.KindCheckpoint)
+		_, ok, err := respinOf(r)
 		return ok, err
+	},
+	Stranded: func(tip, head string) (git.StrandedWork, error) {
+		var kinds []string
+		for _, k := range contract.Kinds {
+			kinds = append(kinds, string(k))
+		}
+		return git.Repo("").StrandedWork(tip, head, git.Mainline(), kinds)
 	},
 }
 
@@ -73,38 +81,6 @@ type Result struct {
 	Signal  string   // offshoot: the Signal's id
 }
 
-// StrandedChildren is the landed container's open children bar the Landings, MR
-// Watches and Approvals awaiting undraft (closeLanded closes those itself).
-func StrandedChildren(open func(string) ([]bd.Bead, error), cpID string) ([]bd.Bead, error) {
-	kids, err := open(cpID)
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(kids, func(k bd.Bead) bool {
-		return k.Kind == contract.KindLanding || k.Kind == contract.KindMRWatch || (k.Kind == contract.KindApproval && bd.AwaitingUndraft(k))
-	}), nil
-}
-
-// draftMark ends a Child: line whose child was an unpublished Draft (status deferred)
-// when it was swept; respin skips such a child (FR 45).
-const draftMark = " [draft]"
-
-// ChildLine is the Remnant body's one line for a stranded child.
-func ChildLine(k bd.Bead, reason string) string {
-	l := bd.FormatChildLine(fmt.Sprintf("%s %s %s — %s", k.ID, k.Kind, k.Title, reason))
-	if k.Status == "deferred" {
-		l += draftMark
-	}
-	return l
-}
-
-// Running reports whether a child is being worked, so it is the Remnant's blocker, not
-// its to sweep. A paused child counts: dispatch unclaims it when its effort ends, but
-// its effort/<id> is kept and must be listed and adopted, not swept as unstarted.
-func Running(k bd.Bead) bool {
-	return k.Status == "in_progress" || k.Assignee != "" || bd.Paused(k)
-}
-
 // take refuses unless id is an open Remnant with no open blocker, then sweeps the
 // landed Checkpoint's still-unstarted children onto it. A child running (or paused)
 // since the Remnant was filed gains the hold fileRemnant gives its early starters, as does a
@@ -112,6 +88,12 @@ func Running(k bd.Bead) bool {
 // closes. It returns the Remnant as
 // re-read after the sweep, and the landed Checkpoint.
 func take(s Seams, id string) (rem, landed bd.Bead, swept []string, err error) {
+	return takeFor(s, id, true)
+}
+
+// takeFor is take, recording a landed Chart's stranded work on the Remnant only when
+// record: a respin re-files the work, so it writes no stranded lines.
+func takeFor(s Seams, id string, record bool) (rem, landed bd.Bead, swept []string, err error) {
 	if rem, err = s.Show(id); err != nil {
 		return
 	}
@@ -133,12 +115,22 @@ func take(s Seams, id string) (rem, landed bd.Bead, swept []string, err error) {
 		return
 	}
 	if !ok {
-		return rem, landed, nil, fmt.Errorf("Remnant %s is related to no Checkpoint", rem.Title)
+		return rem, landed, nil, fmt.Errorf("Remnant %s is related to no landed Checkpoint or Chart", rem.Title)
 	}
 	if landed, err = s.Show(cpID); err != nil {
 		return
 	}
-	kids, err := StrandedChildren(s.OpenChildren, cpID)
+	if landed.Kind == contract.KindChart {
+		// An open blocker freezes the whole Chart, and its Remnant with it (ADR 0434 point 5).
+		var frozen []bd.Bead
+		if frozen, err = s.OpenBlockers(landed.ID); err != nil {
+			return
+		}
+		if len(frozen) > 0 {
+			return rem, landed, nil, fmt.Errorf("Remnant %s is frozen: its Chart %s is blocked by %s", rem.Title, landed.Title, frozen[0].Title)
+		}
+	}
+	kids, err := StrandedChildren(s.OpenChildren, landed)
 	if err != nil {
 		return
 	}
@@ -173,8 +165,61 @@ func take(s Seams, id string) (rem, landed bd.Bead, swept []string, err error) {
 	if held != nil {
 		return rem, landed, swept, fmt.Errorf("Remnant %s is blocked by %s", rem.Title, held.Title)
 	}
+	if record && landed.Kind == contract.KindChart {
+		if err = recordStranded(s, rem, landed); err != nil {
+			return
+		}
+	}
 	rem, err = s.Show(id)
 	return
+}
+
+// recordStranded reads a landed Chart's stranded range once and appends to the Remnant one
+// line per stranded bead and one per stranded path, or one line recording the list as
+// unknown when the Tip commit is gone, so a missing range never reads as nothing stranded.
+// Each line is appended only when absent, so a re-run adds nothing. It runs before any ref
+// is deleted (ADR 0434 point 4). On a branch rewritten after its pin the stranded work is the
+// head's commits on neither the Tip nor mainline that carry no trailer the Tip's history carries.
+func recordStranded(s Seams, rem, landed bd.Bead) error {
+	rb := bd.ParseRemnantBody(rem.Description)
+	tip, head := rb.LandedTip(), strandedHead(rb)
+	if tip == "" || tip == "unknown" {
+		return s.AppendLines(rem.ID, bd.FormatStrandedUnknown("the landed squash carries no Tip:"))
+	}
+	if head == "" {
+		return nil // the branch head was the Tip, or the branch was gone: nothing past it
+	}
+	w, err := s.Stranded(tip, head)
+	if err != nil {
+		return err
+	}
+	if !w.Known {
+		return s.AppendLines(rem.ID, bd.FormatStrandedUnknown("the Tip or head commit is gone, so the stranded range cannot be read"))
+	}
+	var lines []string
+	for _, b := range w.Beads {
+		title := ""
+		if bead, err := s.Show(b.ID); err == nil {
+			title = bead.Title
+		}
+		lines = append(lines, bd.FormatStrandedBead(b.ID, b.Kind, title))
+	}
+	for _, p := range w.Paths {
+		lines = append(lines, bd.FormatStrandedPath(p))
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return s.AppendLines(rem.ID, lines...)
+}
+
+// strandedHead is the branch head the Remnant's Stranded: line names: the end of its
+// Tip..head range, or the old head of a rewritten branch's range-diff form.
+func strandedHead(rb bd.RemnantBody) string {
+	if _, h, ok := strings.Cut(rb.StrandedRange(), ".."); ok {
+		return h
+	}
+	return rb.StrandedHead()
 }
 
 // closeErrands closes each carried before-land Errand still unclosed.
@@ -205,7 +250,7 @@ func refuseRespin(s Seams, id string) error {
 		return err
 	}
 	if ok {
-		return fmt.Errorf("Remnant %s holds a respin Checkpoint a crashed respin left; run mugicrew remnant %s respin to finish it", id, id)
+		return fmt.Errorf("Remnant %s holds a respin Draft a crashed respin left; run mugicrew remnant %s respin to finish it", id, id)
 	}
 	return nil
 }
@@ -222,7 +267,7 @@ func Drop(s Seams, id string) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	refs := append([]string{git.BranchName(string(contract.KindCheckpoint), landed.ID)}, bd.ParseRemnantBody(rem.Description).KeptBranches()...)
+	refs := append([]string{git.BranchName(string(landed.Kind), landed.ID)}, bd.ParseRemnantBody(rem.Description).KeptBranches()...)
 	for _, ref := range refs {
 		ok, err := s.HasBranch(ref)
 		if err != nil {
@@ -296,6 +341,15 @@ func offshootBody(s Seams, rem, landed bd.Bead, renumbers []bd.Bead) (string, er
 			b.WriteString(bd.FormatKept(k.Value) + "\n")
 		}
 	}
+	for _, l := range rb.StrandedBeads() {
+		b.WriteString("Stranded bead: " + l + "\n")
+	}
+	for _, p := range rb.StrandedPaths() {
+		b.WriteString("Stranded path: " + p + "\n")
+	}
+	if u := rb.StrandedUnknown(); u != "" {
+		b.WriteString("Stranded list unknown: " + u + "\n")
+	}
 	for _, c := range renumbers {
 		fmt.Fprintf(&b, "Renumber Checkpoint: %s\n", c.Title)
 		// A landed Renumber's moves are read off its squash; one still open has only
@@ -333,72 +387,16 @@ func landedMoves(moves func(sha string) ([]string, error), renumber bd.Bead) ([]
 	return m, true, err
 }
 
-// KeptLine is b's "Kept: effort/<id> <cut>..<head>" Remnant line, from its cut ref so
-// it matches what Integrate would replay. An effort cut before the cut ref existed
-// still lists its branch as "Kept: effort/<id> <head> (no cut ref)", so drop and offshoot
-// see it and respin falls back to a cherry-pick note; "" only when the branch is gone
-// too. head reads a ref's sha.
-func KeptLine(head func(ref string) (string, error), b bd.Bead) (string, error) {
-	branch := git.EffortBranch(b.ID)
-	cut, err := head(git.CutRef(b.ID))
-	noCut := git.MissingRef(err)
-	if err != nil && !noCut {
-		return "", err
-	}
-	tip, err := head("refs/heads/" + branch)
-	if noCut && git.MissingRef(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if noCut {
-		return bd.FormatKeptNoCutLine(branch, tip), nil
-	}
-	return bd.FormatKeptLine(branch, cut, tip), nil
-}
+// The stranded-work helpers live in package strand, below nami, so Nami's reconcile can
+// file a Chart's Remnant without importing this package (which imports nami).
+const draftMark = strand.DraftMark
 
-// KeptLiner is KeptLine bound to a head reader, for the seams that each carry one.
-func KeptLiner(head func(ref string) (string, error)) func(bd.Bead) (string, error) {
-	return func(b bd.Bead) (string, error) { return KeptLine(head, b) }
-}
-
-// ChildLines is the lines to append for a stranded child: its Kept: line first when kept
-// yields one, then its Child: line.
-func ChildLines(k bd.Bead, reason string, kept func(bd.Bead) (string, error)) ([]string, error) {
-	lines := []string{ChildLine(k, reason)}
-	kl, err := kept(k)
-	if err != nil {
-		return nil, err
-	}
-	if kl != "" {
-		lines = append([]string{kl}, lines...)
-	}
-	return lines, nil
-}
-
-// SweepUnstarted lists each not-running kid on the Remnant, its Kept: line first when
-// it holds a kept effort branch (kept reads it), and then force-closes them all
-// obsolete: container landed; carried by <remnant>, returning their ids. Listing
-// comes first, so a crash re-lists nothing new.
-func SweepUnstarted(appendLines func(id string, lines ...string) error, forceCloseAll func(ids []string, reason string) error, kept func(bd.Bead) (string, error), remnantID string, kids []bd.Bead) ([]string, error) {
-	reason := bd.CarriedByReason(remnantID)
-	var swept []string
-	for _, k := range kids {
-		if Running(k) {
-			continue
-		}
-		lines, err := ChildLines(k, reason, kept)
-		if err != nil {
-			return swept, err
-		}
-		if err := appendLines(remnantID, lines...); err != nil {
-			return swept, err
-		}
-		swept = append(swept, k.ID)
-	}
-	if len(swept) == 0 {
-		return nil, nil
-	}
-	return swept, forceCloseAll(swept, reason)
-}
+var (
+	StrandedChildren = strand.StrandedChildren
+	ChildLine        = strand.ChildLine
+	Running          = strand.Running
+	KeptLine         = strand.KeptLine
+	KeptLiner        = strand.KeptLiner
+	ChildLines       = strand.ChildLines
+	SweepUnstarted   = strand.SweepUnstarted
+)

@@ -45,10 +45,6 @@ const slowInterval = 30 * time.Second
 // The seams, vars so tests run without a live bd, tmux, git or loop.
 var (
 	execCommand   = exec.Command
-	listAll       = bd.ListAll
-	listByID      = bd.ListByID
-	defaultIDs    = bd.DefaultIDs
-	listOpen      = bd.OpenSet
 	stampModes    = loop.StampModeSnapshots
 	readSessions  = session.Sessions
 	recordClient  = session.RecordClient
@@ -56,15 +52,12 @@ var (
 	probeLiveness = liveness.Alive
 	readOrphans   = loop.Orphans
 	readRefs      = bd.RefsAcross
-	readReady     = bd.ReadyAll
 	readLanded    = func(trailers []string) (map[string]string, error) {
 		return git.LandedAcross(trailers, cfglayer.Repos("."))
 	}
 	readContains  = func(cp bd.Bead, tip, sha string) (bool, error) { return contexts.RepoOf(cp).Contains(tip, sha) }
 	switchSession = session.SwitchTo
 	watchRun      = session.Watch
-	pauseBead     = bd.Pause
-	unpauseBead   = bd.Unpause
 	newestLog     = eventlog.ReadNewest
 	olderLog      = eventlog.ReadOlder
 	tailLog       = eventlog.ReadFrom
@@ -75,21 +68,13 @@ var (
 	finishSession = session.Finish
 	dropOrphan    = session.DropOrphan
 	treeDirty     = git.Dirty
-	hitlClaim     = bd.Claim
-	hitlUnclaim   = bd.Unclaim
 	abortEffort   = dispatch.Abort
 	assessRecover = chopper.Assess
 	recoverBead   = chopper.Recover
 	// run-now (enter): the same entry points the loop calls (FR59).
-	readyFrontier   = bd.Ready
-	claimBead       = dispatch.Claim
-	inProgressBeads = bd.InProgress
-	pausedBeads     = bd.PausedList
-	showBead        = bd.Show
-	openBeads       = bd.OpenList
-	newPressView    = loop.NewLiveView // the press's live View, built once per press
-	holdForeign     = bd.HoldForeign
-	readLoop        = func() (looplock.Status, error) {
+	claimBead    = dispatch.Claim
+	newPressView = loop.NewLiveView // the press's live View, built once per press
+	readLoop     = func() (looplock.Status, error) {
 		common, err := git.CommonDir()
 		if err != nil {
 			return looplock.Status{}, err
@@ -100,9 +85,6 @@ var (
 		}
 		return looplock.Read(path)
 	}
-	// refuseLegacy is the dispatch guard: the loop's start check, run before a HITL
-	// launch, a run-now dispatch or a loop start acts (ADR 0355).
-	refuseLegacy = func() error { return bd.RefuseLegacyTasks("") }
 	// loopVerb runs `<self> loop <args>`; the TUI never owns the loop, so a
 	// TUI-started loop outlives it (ADR 0051 §2, ADR 0053 §2).
 	loopVerb = func(args ...string) (string, error) {
@@ -176,7 +158,7 @@ var spinFrames = spinner.MiniDot.Frames
 const spinInterval = 100 * time.Millisecond
 
 func spinTick() tea.Cmd {
-	return tea.Tick(spinInterval, func(time.Time) tea.Msg { return spinMsg{} })
+	return timerCmd(spinInterval, func(time.Time) tea.Msg { return spinMsg{} })
 }
 
 // runDoneMsg is a run-now host's exit, already worded (runStatus).
@@ -292,7 +274,7 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 	return func() tea.Msg {
 		started := time.Now()
 		stampModes() // every refresh: isHITL reads only this snapshot (Spec D4)
-		open, err := listOpen()
+		open, err := bd.OpenSet()
 		if err != nil {
 			return errMsg{err}
 		}
@@ -315,7 +297,7 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 			var need []string // ids to fetch: the default set plus claimed beads neither open nor default
 			def := map[string]bool{}
 			if claimsAll { // s any / s closed with no words: the one view that needs every closed bead
-				all, err := listAll()
+				all, err := bd.ListAll()
 				if err != nil {
 					return errMsg{err}
 				}
@@ -324,7 +306,7 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 					def[b.ID] = true
 				}
 			} else {
-				ids, err := defaultIDs()
+				ids, err := bd.DefaultIDs()
 				if err != nil {
 					return errMsg{err}
 				}
@@ -348,7 +330,7 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 			var got []bd.Bead
 			if len(need) > 0 {
 				var err error
-				if got, err = listByID(need); err != nil {
+				if got, err = bd.ListByID(need); err != nil {
 					return errMsg{err}
 				}
 			}
@@ -399,7 +381,7 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 			lp = looplock.Status{State: looplock.Off} // ponytail: an unreadable lock shows off; o's CLI error says why
 		}
 		var frontier []bd.Bead
-		if frontier, err = readReady(); err != nil {
+		if frontier, err = bd.Ready(); err != nil {
 			return errMsg{err}
 		}
 		var inProgress []bd.Bead
@@ -551,7 +533,7 @@ func readBehindBeads(beads []bd.Bead) map[string]bd.Bead {
 		if len(ids) == 0 {
 			return true
 		}
-		got, err := listByID(ids)
+		got, err := bd.ListByID(ids)
 		if err != nil {
 			return false
 		}
@@ -604,7 +586,7 @@ func readAncestors(beads []bd.Bead) (map[string]bd.Bead, error) {
 	if len(need) == 0 {
 		return nil, nil
 	}
-	got, err := listByID(need)
+	got, err := bd.ListByID(need)
 	if err != nil {
 		return nil, err
 	}
@@ -821,7 +803,7 @@ func barStates(beads []bd.Bead, sessions map[string]session.Info) (closed map[st
 const launchHoldMax = 30 * time.Second
 
 func tick() tea.Cmd {
-	return tea.Tick(refreshInterval, func(time.Time) tea.Msg { return tickMsg{} })
+	return timerCmd(refreshInterval, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
 // fold applies a non-key message to the shell; ok is false for one it does not own.

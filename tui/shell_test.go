@@ -22,18 +22,17 @@ import (
 	"jayulabs.org/mugicrew/loop"
 )
 
-var mirrorBeads []bd.Bead
-
 func send(t *testing.T, m Model, msg tea.Msg) (Model, tea.Cmd) {
 	t.Helper()
-	mirrorBeads = m.beads // the default bd stub mirrors the model, so a Graph-entry reload keeps a fixture
+	beads := m.beads // send mirrors the model into the test's graph, so a Graph-entry reload keeps a fixture
 	if l, ok := msg.(loadedMsg); ok {
-		mirrorBeads = l.beads
+		beads = l.beads
 		if l.frontier == nil { // a fixture that names no frontier gets bd ready's reading of its beads
 			l.frontier = fixtureReady(l.beads)
 			msg = l
 		}
 	}
+	mirror(t, beads)
 	next, cmd := m.Update(msg)
 	return next.(Model), cmd
 }
@@ -429,9 +428,10 @@ func checkCoverage(t *testing.T, name string, m Model, checkOwn bool, own ...str
 			bound[k] = true
 		}
 	}
+	frame := m.View() // m does not change in the loop: render it once
 	for _, k := range candidateKeys() {
 		next, cmd := send(t, m, k)
-		handled := cmd != nil || next.View() != m.View()
+		handled := cmd != nil || next.View() != frame
 		if k.String() == "y" && !handled { // the shell yank key is a no-op on a row with no bead
 			delete(bound, "y")
 			continue

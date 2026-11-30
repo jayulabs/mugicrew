@@ -194,3 +194,14 @@ func TestModeOfApprovalUnderGitlabIsAFKUnlessMarked(t *testing.T) {
 		})
 	}
 }
+
+func TestRemnantOwnerFollowsTheLandedContainer(t *testing.T) {
+	if got := RemnantOwner(contract.KindChart); got != "nami" {
+		t.Errorf("chart Remnant owner = %q, want nami", got)
+	}
+	for _, k := range []contract.Kind{contract.KindCheckpoint, ""} {
+		if got := RemnantOwner(k); got != "zoro" {
+			t.Errorf("%q Remnant owner = %q, want zoro", k, got)
+		}
+	}
+}

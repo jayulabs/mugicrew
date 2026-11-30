@@ -2,13 +2,13 @@ package main
 
 import (
 	"bytes"
-	"os/exec"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 )
 
 var relabelArgv = []string{"/bin/mugicrew", "errand", "relabel"} // doctorWS stubs doctorExe
@@ -23,7 +23,7 @@ func TestDoctorLegacyTasksOKAtZero(t *testing.T) {
 
 func TestDoctorLegacyTasksWarnsWithCountAndSafeFix(t *testing.T) {
 	doctorWS(t)
-	doctorLegacyTasks = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "a"}, {ID: "b"}}, nil }
+	bdtest.New(t, bd.Bead{ID: "a", Status: "open", Labels: []string{"kind:task"}}, bd.Bead{ID: "b", Status: "closed", Labels: []string{"kind:task"}}, bd.Bead{ID: "c", Status: "open", Labels: []string{"kind:errand"}})
 	out, code := doctorRun(t)
 	if code != 0 {
 		t.Errorf("a warn exited %d", code)
@@ -37,12 +37,11 @@ func TestDoctorLegacyTasksWarnsWithCountAndSafeFix(t *testing.T) {
 
 func TestDoctorFixRelabelsOnceThenOK(t *testing.T) {
 	ran, _ := fixWS(t, "acme.atlassian.net")
-	left := 3
-	doctorLegacyTasks = func(string) ([]bd.Bead, error) { return make([]bd.Bead, left), nil }
+	f := bdtest.New(t, bd.Bead{ID: "a", Status: "open", Labels: []string{"kind:task"}})
 	doctorExec = func(argv []string) (string, error) {
 		*ran = append(*ran, argv)
-		left = 0
-		return "relabelled 3", nil
+		f.Mutate("a", func(b *bd.Bead) { b.Labels = []string{"kind:errand"} })
+		return "relabelled 1", nil
 	}
 	out, _ := fixRun(t)
 	if !reflect.DeepEqual(*ran, [][]string{relabelArgv}) {
@@ -58,88 +57,62 @@ func TestDoctorFixRelabelsOnceThenOK(t *testing.T) {
 }
 
 func TestRunErrandRelabel(t *testing.T) {
-	old := relabelLegacyTasks
-	t.Cleanup(func() { relabelLegacyTasks = old })
-	relabelLegacyTasks = func(string) (int, error) { return 2, nil }
+	f := bdtest.New(t, bd.Bead{ID: "a", Status: "open", Labels: []string{"kind:task"}}, bd.Bead{ID: "b", Status: "closed", Labels: []string{"kind:task", "kind:errand"}})
 	var b bytes.Buffer
 	if err := runErrandRelabel(nil, &b); err != nil || !strings.Contains(b.String(), "relabelled 2") {
 		t.Errorf("err %v out %q", err, b.String())
+	}
+	for _, id := range []string{"a", "b"} {
+		if got := f.Bead(id).Labels; !reflect.DeepEqual(got, []string{"kind:errand"}) {
+			t.Errorf("%s labels %v", id, got)
+		}
 	}
 	if err := runErrandRelabel([]string{"x"}, &b); err == nil {
 		t.Error("extra argument accepted")
 	}
 }
 
-// Against real bd on a scratch graph: the relabel keeps closed_at, the claim and the
-// comments, in every status.
-func TestRelabelLegacyTasksRealBd(t *testing.T) {
-	if _, err := exec.LookPath("bd"); err != nil {
-		t.Skip("no bd")
-	}
-	dir := t.TempDir()
-	t.Setenv("BEADS_DIR", dir+"/.beads")
-	bdRun := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("bd", args...)
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("bd %v: %v %s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v %s", err, out)
-	}
-	bdRun("init", "--prefix", "sc", "--non-interactive")
-	if got := bdRun("config", "get", "issue_prefix"); got != "sc" {
-		t.Fatalf("prefix %q: not the scratch graph", got)
-	}
-	open := bdRun("create", "t open", "-l", "kind:task", "-d", "x", "--silent")
-	prog := bdRun("create", "t prog", "-l", "kind:task", "-d", "x", "--silent")
-	closed := bdRun("create", "t closed", "-l", "kind:task", "-d", "x", "--silent")
-	both := bdRun("create", "t both", "-l", "kind:task,kind:errand", "-d", "x", "--silent")
-	bdRun("update", prog, "--claim")
-	bdRun("close", closed, "--reason", "done")
-	closedAt := func() string {
-		bs, err := bd.ListByID([]string{closed})
-		if err != nil || len(bs) != 1 {
-			t.Fatalf("read closed: %v %v", bs, err)
-		}
-		return bdRun("show", closed, "--json")
-	}
-	before := closedAt()
-	time.Sleep(1100 * time.Millisecond) // closed_at has second resolution
-	n, err := bd.RelabelLegacyTasks(dir)
-	if err != nil || n != 4 {
+func TestRelabelLegacyTasksOnFake(t *testing.T) {
+	f := bdtest.New(t,
+		bd.Bead{ID: "only", Status: "open", Labels: []string{"kind:task"}},
+		bd.Bead{ID: "both", Status: "in_progress", Assignee: "bdtest", Labels: []string{"kind:task", "kind:errand"}},
+		bd.Bead{ID: "other", Status: "open", Labels: []string{"kind:spec"}},
+	)
+	n, err := bd.RelabelLegacyTasks()
+	if err != nil || n != 2 {
 		t.Fatalf("relabel = %d, %v", n, err)
 	}
-	for _, id := range []string{open, prog, closed, both} {
-		bs, err := bd.ListByID([]string{id})
-		if err != nil || len(bs) != 1 || !bs[0].HasLabel("kind:errand") || bs[0].HasLabel("kind:task") {
-			t.Errorf("%s: %v %v", id, bs, err)
-		}
-		if cs := bdRun("comments", id); !strings.Contains(cs, "No comments") {
-			t.Errorf("%s gained a comment: %s", id, cs)
+	for _, id := range []string{"only", "both"} {
+		if got := f.Bead(id).Labels; !reflect.DeepEqual(got, []string{"kind:errand"}) {
+			t.Errorf("%s labels %v", id, got)
 		}
 	}
-	if bs, _ := bd.ListByID([]string{prog}); bs[0].Assignee == "" {
-		t.Error("in-progress bead lost its assignee")
+	if got := f.Bead("both").Assignee; got != "bdtest" {
+		t.Errorf("claim lost: %q", got)
 	}
-	if after := closedAt(); !strings.Contains(after, closedAtOf(before)) {
-		t.Errorf("closed_at moved: %s -> %s", closedAtOf(before), after)
+	if got := f.Bead("other").Labels; !reflect.DeepEqual(got, []string{"kind:spec"}) {
+		t.Errorf("other touched: %v", got)
 	}
-	if n, err := bd.RelabelLegacyTasks(dir); err != nil || n != 0 {
+	if n, err := bd.RelabelLegacyTasks(); err != nil || n != 0 {
 		t.Errorf("second run = %d, %v", n, err)
 	}
 }
 
-// closedAtOf pulls the closed_at line's value out of bd show --json.
-func closedAtOf(js string) string {
-	i := strings.Index(js, `"closed_at": "`)
-	if i < 0 {
-		return "MISSING"
+// An interrupted run leaves both labels; the next run finishes it.
+func TestRelabelLegacyTasksResumesAfterInterruption(t *testing.T) {
+	f := bdtest.New(t, bd.Bead{ID: "a", Status: "open", Labels: []string{"kind:task"}})
+	f.FailOn("RemoveLabel", "a", errors.New("boom"))
+	if _, err := bd.RelabelLegacyTasks(); err == nil {
+		t.Fatal("no error")
 	}
-	rest := js[i+len(`"closed_at": "`):]
-	return rest[:strings.Index(rest, `"`)]
+	if got := f.Bead("a").Labels; len(got) != 2 {
+		t.Fatalf("labels %v, want both", got)
+	}
+	f.Heal("RemoveLabel", "a")
+	if n, err := bd.RelabelLegacyTasks(); err != nil || n != 1 {
+		t.Fatalf("resume = %d, %v", n, err)
+	}
+	if got := f.Bead("a").Labels; !reflect.DeepEqual(got, []string{"kind:errand"}) {
+		t.Errorf("labels %v", got)
+	}
 }

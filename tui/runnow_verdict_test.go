@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,10 +49,7 @@ func (v pressView) Blockers(b bd.Bead) ([]loop.Blocker, error) {
 // its status; a runnable verdict falls through to the "no crewmate" refusal.
 func pressNow(t *testing.T, b bd.Bead, ready []bd.Bead, view loop.View, force bool) string {
 	t.Helper()
-	seam(t, &readyFrontier, func() ([]bd.Bead, error) { return ready, nil })
-	seam(t, &openBeads, func() ([]bd.Bead, error) { return nil, nil })
-	seam(t, &inProgressBeads, func() ([]bd.Bead, error) { return nil, nil })
-	seam(t, &pausedBeads, func() ([]bd.Bead, error) { return nil, nil })
+	graph(t).Seed(ready...)
 	seam(t, &newPressView, func(func() *git.EffortSet, ...[]bd.Bead) loop.View { return view })
 	status, crew, _ := claimRunNow(nil, b, nil, force)
 	if crew != nil {
@@ -104,7 +102,6 @@ func TestPressRefusesWithTheVerdictsCause(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			seam(t, &holdForeign, func(bd.Bead, *git.ForeignLanding) error { return foreign })
 			if got := pressNow(t, c.b, c.ready, c.view, c.force); !strings.Contains(got, c.say) {
 				t.Errorf("status = %q, want it to contain %q", got, c.say)
 			}
@@ -116,16 +113,34 @@ func TestPressFilesTheForeignHoldAndFailsOnItsError(t *testing.T) {
 	cp := bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open"}
 	foreign := &git.ForeignLanding{Sha: "f00d"}
 	view := pressView{landed: map[string]loop.Trailer{"cp": {Foreign: foreign}}}
-	var filed bd.Bead
-	seam(t, &holdForeign, func(b bd.Bead, f *git.ForeignLanding) error { filed = b; return f })
 	pressNow(t, cp, []bd.Bead{cp}, view, false)
-	if filed.ID != "cp" {
-		t.Errorf("hold filed for %q, want cp", filed.ID)
+	var held []bd.Bead
+	for _, b := range graph(t).CreatedByRun() {
+		if b.Kind == contract.KindErrand && strings.Contains(b.Description, "f00d") {
+			held = append(held, b)
+		}
 	}
-	seam(t, &holdForeign, func(bd.Bead, *git.ForeignLanding) error { return errors.New("bd down") })
+	if len(held) != 1 {
+		t.Fatalf("hold Errands on the graph = %+v, want one naming the foreign sha", held)
+	}
+	if got := bdBlockers(t, "cp"); !slices.Contains(got, held[0].ID) {
+		t.Errorf("cp is blocked by %v, want the hold %s", got, held[0].ID)
+	}
+	graph(t).FailOn("Create", "*", errors.New("bd down"))
+	graph(t).Replace(cp)
 	if got := pressNow(t, cp, []bd.Bead{cp}, view, false); !strings.Contains(got, "bd down") {
 		t.Errorf("status = %q, want the filing error", got)
 	}
+}
+
+// bdBlockers is the ids that block id on the test's graph.
+func bdBlockers(t *testing.T, id string) []string {
+	t.Helper()
+	b, err := bd.Show(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.BlockedBy
 }
 
 // The press stamps the setting from config before judging, so the AFK-Approval mode is
@@ -208,10 +223,8 @@ func TestRunNowPoolSkipsOrphans(t *testing.T) {
 	for i := range loop.Pool(".") {
 		busy = append(busy, bd.Bead{ID: fmt.Sprintf("busy%d", i), Kind: contract.KindBuild, Status: "in_progress"})
 	}
-	seam(t, &readyFrontier, func() ([]bd.Bead, error) { return []bd.Bead{b}, nil })
-	seam(t, &openBeads, func() ([]bd.Bead, error) { return nil, nil })
-	seam(t, &inProgressBeads, func() ([]bd.Bead, error) { return busy, nil })
-	seam(t, &pausedBeads, func() ([]bd.Bead, error) { return nil, nil })
+	graph(t).Seed(b)
+	graph(t).Seed(busy...)
 	seam(t, &newPressView, func(func() *git.EffortSet, ...[]bd.Bead) loop.View { return pressView{} })
 	seam(t, &claimBead, func(bd.Bead) (*liveness.Hold, error) { return nil, errors.New("claim reached") })
 	crews := map[string]contract.Crewmate{"nami": nil}

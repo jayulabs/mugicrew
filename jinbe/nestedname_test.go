@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
@@ -13,23 +14,27 @@ import (
 // A nested hold names the MR by its project in title and body while the idempotency key
 // stays "Merged MR: !N"; a Workspace one is unchanged.
 func TestHoldTrailerlessNamesNestedMR(t *testing.T) {
-	o := bd.SpawnBlockingErrand
-	t.Cleanup(func() { bd.SpawnBlockingErrand = o })
 	defer git.SetGraphID("g1")()
-	oClash := postLandClashes
-	t.Cleanup(func() { postLandClashes = oClash })
-	postLandClashes = func(string, string) ([]git.PostLandClash, error) { return nil, nil }
-	var key, title, body string
-	bd.SpawnBlockingErrand = func(_, k, ti, b, _ string) (string, bool, error) { key, title, body = k, ti, b; return "t", true, nil }
-	holdTrailerless(bd.Bead{ID: "cp", Title: "C"}, "", "", mrNaming{noun: "merge request", label: "MR"}, "Spec: x", 7, "abc")
-	if wantTitle := "C: merge request !7 merged without its trailer"; title != wantTitle ||
-		!strings.HasPrefix(body, "MR !7 for cp was merged at abc, but no \"Spec: x\" trailer reached mainline.\n") {
-		t.Errorf("workspace hold reworded: title %q body %q", title, body)
+	hold := func(path string) bd.Bead {
+		t.Helper()
+		seedJinbe(t, &jinbeSeamRec{}, bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Title: "C", Status: "in_progress"})
+		postLandClashes = func(string, string) ([]git.PostLandClash, error) { return nil, nil }
+		holdTrailerless(bd.Bead{ID: "cp", Title: "C"}, bd.UnderClaim("cp"), "", "", mrNaming{path: path, noun: "merge request", label: "MR"}, "Spec: x", 7, "abc")
+		holds := holdsOn(t, "cp")
+		if len(holds) != 1 {
+			t.Fatalf("path %q: holds %v, want one", path, holds)
+		}
+		return holds[0]
+	}
+	h := hold("")
+	if wantTitle := "C: merge request !7 merged without its trailer"; h.Title != wantTitle ||
+		!strings.HasPrefix(h.Description, "MR !7 for cp was merged at abc, but no \"Spec: x\" trailer reached mainline.\n") {
+		t.Errorf("workspace hold reworded: title %q body %q", h.Title, h.Description)
 	}
 	for path, want := range map[string]string{"grp/proj": "grp/proj!7", "": " !7"} {
-		holdTrailerless(bd.Bead{ID: "cp", Title: "C"}, "", "", mrNaming{path: path, noun: "merge request", label: "MR"}, "Spec: x", 7, "abc")
-		if key != "Merged MR: !7\n" || !strings.Contains(title, want) || !strings.Contains(body, want) {
-			t.Errorf("path %q: key %q title %q body %q", path, key, title, body)
+		h := hold(path)
+		if !strings.Contains(h.Description, "Merged MR: !7\n") || !strings.Contains(h.Title, want) || !strings.Contains(h.Description, want) {
+			t.Errorf("path %q: title %q body %q", path, h.Title, h.Description)
 		}
 	}
 }
@@ -55,24 +60,35 @@ func TestPipelineFailureNamesNestedMR(t *testing.T) {
 		} {
 			t.Run(c.name+"/"+path, func(t *testing.T) {
 				r := &jinbeSeamRec{head: "cafef00d", jobs: c.jobs, targetSHA: "base9"}
-				stubJinbeSeams(t, r)
 				var title, body string
-				bd.SpawnBlockingErrand = func(_, _, ti, b, _ string) (string, bool, error) { title, body = ti, b; return "t", true, nil }
-				l := openLanding("cafef00d")
-				l.Description += "\nMR: !7\nRetried: pipeline 42\n"
+				var g *bdtest.Fake
+				if c.name == "revert" { // the Rollback leg files its Errand on a seeded graph
+					stubJinbeGitSeams(t, r)
+					g = bdtest.New(t, bdtest.Claimed(bd.Bead{ID: "ws-rb", Kind: contract.KindRollback, Title: "Ship", Description: "Retried: pipeline 42\n"}))
+				} else {
+					l := openLanding("cafef00d")
+					l.Description += "\nMR: !7\nRetried: pipeline 42\n"
+					g = seedLandingRig(t, r, l, bd.Bead{ID: "ws-cp", Kind: c.kind, Title: "Ship", Status: "in_progress"})
+				}
 				cp := bd.Bead{ID: "ws-cp", Kind: c.kind, Title: "Ship"}
 				var err error
 				if c.name == "revert" {
-					rb := bd.Bead{ID: "ws-rb", Title: "Ship", Description: "Retried: pipeline 42\n"}
+					rb := g.Bead("ws-rb")
 					err = revertPipelineFailed(&rb, rbLeg{mrPath: path}, 7, pl)
+					if rows, _ := g.Edges("ws-rb", bd.Down, "blocks"); err == nil && len(rows) == 1 {
+						title, body = rows[0].Title, rows[0].Description
+					}
 				} else {
-					_, err = pipelineFailed(l, cp, legs{mrPath: path}, pl)
+					_, err = pipelineFailed(g.Bead("ws-land"), cp, legs{mrPath: path}, pl)
+					if holds := holdsOn(t, "ws-cp"); err == nil && len(holds) == 1 {
+						title, body = holds[0].Title, holds[0].Description
+					}
 				}
 				if err != nil {
 					t.Fatal(err)
 				}
 				if c.name == "critique" {
-					s := r.spawned[0]
+					s := r.spawned()[0]
 					title, body = s.Title, s.Description
 				}
 				if c.name != "critique" {

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
@@ -175,8 +176,8 @@ func TestRepoOfReadsNoConfigForAnUnlabelledBead(t *testing.T) {
 }
 
 func TestStampCutStampsBeforeTheCutAndRetries(t *testing.T) {
-	oR, oS := repos, addStamp
-	t.Cleanup(func() { repos, addStamp = oR, oS })
+	oR := repos
+	t.Cleanup(func() { repos = oR })
 	root := repo(t, "", "")
 	os.MkdirAll(filepath.Join(root, "vendor/x/.git"), 0o755)
 	t.Chdir(root)
@@ -185,41 +186,32 @@ func TestStampCutStampsBeforeTheCutAndRetries(t *testing.T) {
 	if out, err := exec.Command("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i").CombinedOutput(); err != nil {
 		t.Fatalf("commit: %v: %s", err, out)
 	}
-	var got []string
-	fail := true
-	addStamp = func(id, dir string) error {
-		if fail {
-			return errors.New("bd down")
-		}
-		got = append(got, id+" "+dir)
-		return nil
-	}
-	oB := ShowBead
-	t.Cleanup(func() { ShowBead = oB })
-	ShowBead = func(string) (bd.Bead, error) { return bd.Bead{}, nil }
+	g := bdtest.New(t, bd.Bead{ID: "c1"})
+	g.FailOn("AddLabels", "c1", errors.New("bd down"))
 	src := bd.Bead{Labels: []string{"context:x"}}
 	if err := StampCut(src, "c1", child, "chart/c1"); err == nil {
 		t.Fatal("a failed stamp write must surface")
 	}
-	fail = false // the re-run: the branch was never cut, so it stamps again
-	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || len(got) != 1 || got[0] != "c1 vendor/x" {
-		t.Fatalf("re-run stamped %v, %v; want c1 vendor/x", got, err)
+	g.Heal("AddLabels", "c1") // the re-run: the branch was never cut, so it stamps again
+	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || bd.RepoStampOf(g.Bead("c1")) != "vendor/x" {
+		t.Fatalf("re-run left labels %v, %v; want repo:vendor/x", g.Bead("c1").Labels, err)
 	}
-	got = nil
-	ShowBead = func(string) (bd.Bead, error) { return bd.Bead{Labels: []string{"repo:vendor/x"}}, nil }
-	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || len(got) != 0 {
-		t.Errorf("stamped %v on an already-stamped target: %v", got, err)
+	// an already-stamped target writes nothing more
+	before := len(g.Calls())
+	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || slices.ContainsFunc(g.Calls()[before:], func(c string) bool { return strings.HasPrefix(c, "AddLabels") }) {
+		t.Errorf("stamped an already-stamped target: %v", err)
 	}
 	if _, err := child.CutBranch("chart/c1", "HEAD"); err != nil {
 		t.Fatal(err)
 	}
+	before = len(g.Calls())
 	for _, s := range []bd.Bead{{Labels: []string{"context:x", "repo:old"}}, {}, {Labels: []string{"context:y"}}} {
 		if err := StampCut(s, "c1", child, "chart/c2"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || len(got) != 0 {
-		t.Errorf("stamped %v on an existing branch (would record a drifted dir): %v", got, err)
+	if err := StampCut(src, "c1", child, "chart/c1"); err != nil || len(g.Calls()) != before {
+		t.Errorf("stamped on an existing branch (would record a drifted dir): %v", err)
 	}
 }
 
@@ -290,9 +282,7 @@ func TestSubtreeOnlyContextsResolveNoRoot(t *testing.T) {
 // nothing when no repo = is declared.
 func TestOwnerResolvesThroughTheContainer(t *testing.T) {
 	contextstest.Workspace(t)
-	old := ShowBead
-	t.Cleanup(func() { ShowBead = old })
-	ShowBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Labels: []string{contextstest.Label}}, nil }
+	g := bdtest.New(t, bd.Bead{ID: "cp", Labels: []string{contextstest.Label}})
 	if got := Owner(bd.Bead{ID: "leaf"}, "checkpoint/cp"); got.ID != "cp" {
 		t.Errorf("Owner = %q, want the container cp", got.ID)
 	}
@@ -300,8 +290,11 @@ func TestOwnerResolvesThroughTheContainer(t *testing.T) {
 		t.Errorf("no container: Owner = %q, want the leaf", got.ID)
 	}
 	t.Chdir(t.TempDir())
-	ShowBead = func(string) (bd.Bead, error) { t.Fatal("read a bead with no repo declared"); return bd.Bead{}, nil }
+	before := len(g.Calls())
 	Owner(bd.Bead{ID: "leaf"}, "checkpoint/cp")
+	if len(g.Calls()) != before {
+		t.Error("read a bead with no repo declared")
+	}
 }
 
 // A repo = dir that holds no .git of its own would make git -C walk up into the

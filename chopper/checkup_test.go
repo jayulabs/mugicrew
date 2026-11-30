@@ -2,11 +2,18 @@ package chopper
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/promptguard"
 	"jayulabs.org/mugicrew/session"
 )
@@ -91,8 +98,8 @@ func TestLaunchCheckupComposesEditableSession(t *testing.T) {
 			t.Errorf("prompt still carries %q", banned)
 		}
 	}
-	if n := len(p); n > 16<<10 {
-		t.Errorf("prompt is %d bytes, over the 16 KiB HITL budget", n)
+	if n := len(p); n > promptguard.StaticPromptBudget {
+		t.Errorf("prompt is %d bytes, over the static prompt budget", n)
 	}
 }
 
@@ -175,6 +182,7 @@ func TestCloseCheckup(t *testing.T) {
 		{"a failed close lifts nothing", ck, nil, errors.New("boom"), "close ck repaired: x"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			gittest.InScratchRepo(t) // CloseCheckup takes the real land lock
 			x, calls := closing(c.held, c.closeErr)
 			err := CloseCheckup(x, c.ck, "repaired: x")
 			if (err != nil) != (c.closeErr != nil) {
@@ -184,5 +192,88 @@ func TestCloseCheckup(t *testing.T) {
 				t.Errorf("calls = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// landHeld reports whether some other open file holds the land lock right now.
+func landHeld(t *testing.T) bool {
+	t.Helper()
+	dir, err := git.CommonDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "mugicrew", "land.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return false // never created: nobody holds it
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	return false
+}
+
+// insideLockOnly is bd.OpenCheckupOn that sees the graph only while the land lock is held,
+// so a find made outside the lock misses a competing Checkup the one inside finds.
+func insideLockOnly(t *testing.T) func(string) (bd.Bead, bool, error) {
+	return func(target string) (bd.Bead, bool, error) {
+		if !landHeld(t) {
+			return bd.Bead{}, false, nil
+		}
+		return bd.OpenCheckupOn(target)
+	}
+}
+
+func TestFileCheckupFindsUnderTheLandLock(t *testing.T) {
+	gittest.InScratchRepo(t)
+	target := bd.Bead{ID: "tk", Title: "An errand", Kind: contract.KindErrand, Status: "open"}
+	g := bdtest.New(t, target, bd.Bead{ID: "rival", Kind: contract.KindCheckup, Status: "open", Related: []string{"tk"}})
+	id, err := FileCheckup(CheckupFiling{
+		Refusal: func(bd.Bead) error { return nil },
+		OpenOn:  insideLockOnly(t),
+		New:     bd.NewCheckupUnder,
+		Fence:   bd.Pause,
+	}, target, "odd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != "rival" || len(g.CreatedByRun()) != 0 {
+		t.Errorf("id %q, created %v: want the rival honoured and no second Checkup", id, g.CreatedByRun())
+	}
+	if !bd.PausedBy(g.Bead("tk"), bd.PausedCheckup) {
+		t.Error("target not fenced")
+	}
+}
+
+func TestFileCheckupCreatesUnderTheLandToken(t *testing.T) {
+	gittest.InScratchRepo(t)
+	target := bd.Bead{ID: "tk", Title: "An errand", Kind: contract.KindErrand, Status: "open"}
+	g := bdtest.New(t, target)
+	id, err := FileCheckup(CheckupFiling{
+		Refusal: func(bd.Bead) error { return nil },
+		OpenOn:  bd.OpenCheckupOn,
+		New:     bd.NewCheckupUnder, // the fake refuses a dead or foreign token
+		Fence:   bd.Pause,
+	}, target, "odd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck := g.Bead(id)
+	if ck.Kind != contract.KindCheckup || !slices.Contains(ck.Related, "tk") || !bd.PausedBy(g.Bead("tk"), bd.PausedCheckup) {
+		t.Errorf("checkup %+v, target %+v", ck, g.Bead("tk"))
+	}
+}
+
+func TestCloseCheckupChecksUnderTheLandLock(t *testing.T) {
+	gittest.InScratchRepo(t)
+	target := bd.Bead{ID: "tk", Title: "An errand", Kind: contract.KindErrand, Status: "open", Labels: []string{"paused:" + bd.PausedCheckup}}
+	mine := bd.Bead{ID: "mine", Kind: contract.KindCheckup, Status: "open", Related: []string{"tk"}}
+	g := bdtest.New(t, target, mine, bd.Bead{ID: "rival", Kind: contract.KindCheckup, Status: "open", Related: []string{"tk"}})
+	err := CloseCheckup(CheckupClosing{Close: bd.Close, OpenOn: insideLockOnly(t), Unpause: bd.Unpause}, mine, ReasonDropped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Bead("mine").Open() || !bd.PausedBy(g.Bead("tk"), bd.PausedCheckup) {
+		t.Errorf("mine open %v, fence kept %v: want closed and the rival's fence kept", g.Bead("mine").Open(), bd.PausedBy(g.Bead("tk"), bd.PausedCheckup))
 	}
 }

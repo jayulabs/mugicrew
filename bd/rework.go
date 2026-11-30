@@ -120,8 +120,9 @@ func ReworkApproval(approval string, critiques, grillings, research []string) ([
 			stray = append(stray, d.ID)
 		}
 	}
+	claim := UnderClaim(approval)
 	if len(stray) > 0 {
-		if _, err := run(append(append([]string{"delete"}, stray...), "--force")...); err != nil {
+		if err := core.Delete(stray, claim); err != nil {
 			return nil, err
 		}
 	}
@@ -134,7 +135,7 @@ func ReworkApproval(approval string, critiques, grillings, research []string) ([
 			}
 			continue
 		}
-		s := Successor{Kind: it.kind, Title: it.title, Description: it.body, DraftedBy: approval, DiscoveredFrom: approval}
+		s := Successor{Kind: it.kind, Title: it.title, Description: it.body, DraftedBy: approval, DiscoveredFrom: approval, Serializer: claim}
 		if ids[i], err = SpawnChild(ap.Parent, s); err != nil {
 			return nil, err
 		}
@@ -142,7 +143,7 @@ func ReworkApproval(approval string, critiques, grillings, research []string) ([
 	if isChart && in[ap.Parent].HasLabel(contract.LabelDefogged) {
 		// Ahead of the publish: the open Approval keeps the Chart undrained, so a
 		// crash between the two leaves a re-run to adopt and finish.
-		if _, err := run("label", "remove", ap.Parent, contract.LabelDefogged); err != nil {
+		if err := core.RemoveLabel([]string{ap.Parent}, contract.LabelDefogged); err != nil {
 			return nil, err
 		}
 	}

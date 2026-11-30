@@ -14,8 +14,6 @@ import (
 	"jayulabs.org/mugicrew/bd"
 )
 
-var searchClosed = bd.SearchClosed
-
 // searchMsg is a closed word search's result: the hits, their ancestors and those
 // ancestors' children. It carries the generation that started it.
 type searchMsg struct {
@@ -66,7 +64,7 @@ func (m Model) searchSync() (Model, tea.Cmd) {
 // children, so a closed hit's context rows count exactly (ADR 0143 §1).
 func searchCmd(gen int, words string, loaded map[string]bd.Bead) tea.Cmd {
 	return func() tea.Msg {
-		hits, err := searchClosed(words)
+		hits, err := bd.SearchClosed(words)
 		if err != nil {
 			return searchMsg{gen: gen, err: err}
 		}
@@ -87,7 +85,7 @@ func searchCmd(gen int, words string, loaded map[string]bd.Bead) tea.Cmd {
 				}
 			}
 			if len(fetch) > 0 {
-				got, err := listByID(fetch)
+				got, err := bd.ListByID(fetch)
 				if err != nil {
 					return searchMsg{gen: gen, err: err}
 				}
@@ -99,7 +97,7 @@ func searchCmd(gen int, words string, loaded map[string]bd.Bead) tea.Cmd {
 			need = parentsOf(next, ancestors)
 		}
 		for _, id := range slices.Sorted(maps.Keys(ancestors)) {
-			kids, err := listChildren(id)
+			kids, err := bd.ListChildren(id)
 			if err != nil {
 				return searchMsg{gen: gen, err: err}
 			}

@@ -16,11 +16,9 @@ import (
 	"jayulabs.org/mugicrew/session"
 )
 
-// Seams over the hold clearing step's bd reads and close and the tmux session table.
+// Seams over the tmux session table and the Forge pipeline read.
 var (
-	holdTargets     = bd.Blocking
 	holdSessions    = session.Sessions
-	holdClose       = bd.ForceClose
 	holdGetPipeline = forge.GetPipeline
 )
 
@@ -28,8 +26,8 @@ var (
 const pipelineSuccess = "success"
 
 // holdKeyRe is a recognised Hold Errand key line: Closed MR: !N, Merged MR: !N,
-// Pipeline: <id> or Foreign: <sha> (ADR 0393).
-var holdKeyRe = regexp.MustCompile(`^(Closed MR: !|Merged MR: !|Pipeline: |Foreign: )(\S+)$`)
+// Pipeline: <id>, Foreign: <sha> or Push refused: <remote> (ADR 0393, ADR 0456 §3).
+var holdKeyRe = regexp.MustCompile(`^(Closed MR: !|Merged MR: !|Pipeline: |Foreign: |Push refused: )(\S+)$`)
 
 // holdKey is a parsed key line: its variant prefix and number (the MR iid or pipeline id;
 // 0 for a Foreign sha or a non-numeric id), the line itself verbatim.
@@ -43,7 +41,15 @@ const (
 	keyMergedMR = "Merged MR: !"
 	keyPipeline = "Pipeline: "
 	keyForeign  = "Foreign: "
+
+	// keyPushRefused is the hold a push the remote refused files (ADR 0456 §3). Its check
+	// is guide-only: nothing probes the remote, and the human's close clears it.
+	keyPushRefused = "Push refused: "
 )
+
+// noLandedRead is whether the hold's check reads no landed trailer: a Foreign hold and a
+// Push refused one (guide-only).
+func (k holdKey) noLandedRead() bool { return k.variant == keyForeign || k.variant == keyPushRefused }
 
 // holdKeyLine is body's first fact line that is a recognised key line.
 func holdKeyLine(body string) (holdKey, bool) {
@@ -53,7 +59,7 @@ func holdKeyLine(body string) (holdKey, bool) {
 			continue
 		}
 		k := holdKey{line: ln, variant: m[1]}
-		if k.variant != keyForeign {
+		if !k.noLandedRead() {
 			k.n, _ = strconv.Atoi(m[2])
 		}
 		if k.variant == keyClosedMR || k.variant == keyMergedMR {
@@ -69,7 +75,7 @@ func holdKeyLine(body string) (holdKey, bool) {
 // holdBlocked is the one bead errand blocks, read from bd (which finds a closed one a
 // tick's open list lacks). ok is false for zero or several targets.
 func holdBlocked(errand bd.Bead) (bd.Bead, bool, error) {
-	found, err := holdTargets(errand.ID)
+	found, err := bd.Blocking(errand.ID)
 	if err != nil || len(found) != 1 {
 		return bd.Bead{}, false, err
 	}
@@ -98,11 +104,11 @@ type holdRollback struct {
 }
 
 func resolveHoldRollback(rb bd.Bead) (holdRollback, error) {
-	target, found, err := rollbackTarget(rb.ID)
+	target, found, err := bd.RollbackTarget(rb.ID)
 	if err != nil || !found {
 		return holdRollback{repoBead: rb}, err
 	}
-	cp, err := showBead(target)
+	cp, err := bd.Show(target)
 	if err != nil {
 		return holdRollback{}, err
 	}
@@ -114,7 +120,7 @@ func resolveHoldRollback(rb bd.Bead) (holdRollback, error) {
 // repo stamp resolves the Forge project; ok is false for a hold with no landed read:
 // a Foreign hold, a Chart Pipeline hold, a Rollback-blocking Closed MR hold.
 func holdLandedTrailer(key holdKey, blocked bd.Bead, rb holdRollback) (trailer string, repoBead bd.Bead, ok bool) {
-	if key.variant == keyForeign {
+	if key.noLandedRead() {
 		return "", bd.Bead{}, false
 	}
 	switch blocked.Kind {
@@ -261,7 +267,7 @@ func checkHold(e bd.Bead, key holdKey) (holdDecision, bool) {
 		return holdDecision{e, blocked, reason}, true
 	}
 	var rb holdRollback
-	if blocked.Kind == contract.KindRollback && key.variant != keyClosedMR && key.variant != keyForeign {
+	if blocked.Kind == contract.KindRollback && key.variant != keyClosedMR && !key.noLandedRead() {
 		if rb, err = resolveHoldRollback(blocked); err != nil {
 			holdReadFailed(e, err)
 			return holdDecision{}, false
@@ -289,6 +295,13 @@ func checkHold(e bd.Bead, key holdKey) (holdDecision, bool) {
 // or fail. It runs no session, claims nothing and never fails the tick: an error is
 // logged and the hold retried next period. A hold whose guide session is live, or whose
 // liveness cannot be read, is never closed.
+//
+// Write posture: its one bd write is a close, in the commutative class of ADR 0070
+// (mugicrew-one-bd-write-rule) §1, so it names no Serializer (ADR 0380
+// (mugicrew-the-bd-core-types-its-write-class…) §1) and holds no claim. Its only guard
+// against a racing guide session is the liveness re-read before each close. If a guide
+// session and this step both close one Hold Errand it ends closed with a terminal reason
+// either way, and that is accepted.
 func ClearHolds(open []bd.Bead, due func(id string) bool, checked func(id string)) {
 	var decided []holdDecision
 	for _, e := range open {
@@ -324,7 +337,7 @@ func ClearHolds(open []bd.Bead, due func(id string) bool, checked func(id string
 		if table[d.errand.ID].State == session.Alive {
 			continue
 		}
-		if err := holdClose(d.errand.ID, d.reason); err != nil {
+		if err := bd.ForceClose(d.errand.ID, d.reason); err != nil {
 			slog.Warn("hold.close_failed", append(eventlog.BeadAttrs(d.errand), "blocked", d.blocked.ID, "err", err.Error())...)
 			continue
 		}

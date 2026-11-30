@@ -1,17 +1,32 @@
 // beadKinds(glossaryMd) → [{ term, markdown }]: the bead-kind entries of
 // GLOSSARY.md's "## Bead kinds" section, in file order, stripped for people.
-// The strip rule is crewdocs/vocabulary_test.go's stripEntry (drop "(ADR NNNN, …)"
-// parentheticals with their leading space; drop a History line with its
-// continuation lines), plus whole "See ADR …" sentences. A residual ADR citation
-// is an error naming its entry: reword GLOSSARY.md, never loosen the rule.
+// The strip rule is crewdocs/vocabulary_test.go's stripEntry, widened to the
+// crew's two citation forms, plus whole "See ADR …" sentences:
+//   - parentheticals of ADR items, with their leading space: the old
+//     "(ADR NNNN, ADR NNNN)" and the crew's "(ADR NNNN (slug) §n)", items
+//     joined by ", ", " and " or ", and ";
+//   - "See ADR …" sentences, and "; see ADR …" / ", see ADR …" clauses, which
+//     may span lines; the "; " or ", " introducing a clause goes with it, the
+//     sentence keeping its period (a "(see ADR …)" parenthetical is neither,
+//     so it stays and fails the residual check);
+//   - a History line with its continuation lines.
+// A residual ADR citation is an error naming its entry: reword GLOSSARY.md,
+// never loosen the rule.
 
 const SECTION = /^## Bead kinds\s*$/;
 const ENTRY_HEAD = /^- \*\*([^*]+)\*\* — /;
 const KIND_BULLET = /^\s+- (?:_|\*)(?:Owner|Structure):?(?:_|\*)/;
 const HISTORY_BULLET = /^(\s*)(?:- )?(?:_|\*)History:?(?:_|\*)/;
-const ADR_CITE = / \(ADR \d{4}(?:, ADR \d{4})*\)/g;
-// A "See ADR …" sentence ends at a period followed by space or end of line (it may span lines), so "§1.2." is stripped whole.
-const SEE_ADR = / *See ADR[\s\S]*?\.(?=\s|$)/g;
+// One citation item: ADR NNNN, optionally " (slug)" and optionally " §1.2".
+const ADR_ITEM = String.raw`ADR\s+\d{4}(?:\s+\([^()]*\))?(?:\s+§[\d.]*\d)?`;
+// A parenthetical of items; the leading space (or a line break and its indent) goes with it.
+const ADR_CITE = new RegExp(String.raw`(?: |\n[ \t]*)\(${ADR_ITEM}(?:(?:,\s+and\s+|,\s+|\s+and\s+)${ADR_ITEM})*\)`, 'g');
+// A "see ADR …" sentence ends at a period followed by whitespace or end of text (it may span lines), so "§1.2." is stripped whole.
+// After "; " or ", " the separator goes and the period stays; otherwise the sentence goes with its leading spaces.
+const SEE_ADR_TAIL = String.raw`ADR[\s\S]*?\.(?=\s|$)`;
+const SEE_ADR_CLAUSE = new RegExp(String.raw`[;,]\s+[Ss]ee ${SEE_ADR_TAIL}`, 'g');
+// Bare sentences take a capital "See" only: a lowercase "(see ADR …)" parenthetical is not a sentence, so it stays and fails the residual check.
+const SEE_ADR = new RegExp(String.raw` *See ${SEE_ADR_TAIL}`, 'g');
 const RESIDUAL = /ADR\s+\d{4}/;
 const EMPTY_BULLET = /^\s+- (?:_|\*)[A-Za-z]+:?(?:_|\*)\s*$/;
 
@@ -66,13 +81,14 @@ function stripHistory(lines) {
 
 export function stripEntry(term, lines) {
   let s = stripHistory(lines).join('\n');
-  s = s.replace(ADR_CITE, '').replace(SEE_ADR, '');
+  s = s.replace(ADR_CITE, '').replace(SEE_ADR_CLAUSE, '.').replace(SEE_ADR, '');
   s = s
     .split('\n')
     .filter((l) => !EMPTY_BULLET.test(l))
     .join('\n')
     .replace(/[ \t]+$/gm, '')
-    .replace(/\n{3,}/g, '\n\n');
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
   const m = RESIDUAL.exec(s);
   if (m) {
     const line = s.slice(0, m.index).split('\n').length - 1;

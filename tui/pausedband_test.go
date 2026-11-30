@@ -26,7 +26,7 @@ func pausedCases() []pausedCase {
 		{id: "blk", mut: []func(*bd.Bead){own, blockedBy("ready")}},
 		{id: "live", mut: []func(*bd.Bead){own}, sess: session.Info{State: session.Alive}},
 		{id: "wait", mut: []func(*bd.Bead){own}, sess: session.Info{State: session.Alive, Waiting: session.WaitTurn}, want: "wait"},
-		{id: "exit", mut: []func(*bd.Bead){own}, sess: session.Info{State: session.Exited}},
+		{id: "exit", mut: []func(*bd.Bead){own}, sess: session.Info{State: session.Exited}, want: "dead"},
 	}
 	for _, c := range []string{"failing", "abandoned", "foreign-hold", "integrate-conflict", "profile", "context", "recovering"} {
 		cs = append(cs, pausedCase{id: "c-" + c, mut: []func(*bd.Bead){labeled("paused:" + c)}, want: "paused"})
@@ -39,11 +39,13 @@ func pausedCases() []pausedCase {
 // while "both" (own + inherited) is in.
 func checkBands(t *testing.T, got []string, cs []pausedCase) {
 	t.Helper()
-	var wait, ready, paused []string
+	var wait, dead, ready, paused []string
 	for _, c := range cs {
 		switch c.want {
 		case "wait":
 			wait = append(wait, c.id)
+		case "dead":
+			dead = append(dead, c.id)
 		case "ready":
 			ready = append(ready, c.id)
 		case "paused":
@@ -51,12 +53,14 @@ func checkBands(t *testing.T, got []string, cs []pausedCase) {
 		}
 	}
 	paused = append(paused, "both") // own + inherited is in
-	n := len(wait) + len(ready)
+	n := len(wait) + len(dead) + len(ready)
+	d := len(wait) + len(dead)
 	if len(got) != n+len(paused) ||
 		!slices.Equal(slices.Sorted(slices.Values(got[:len(wait)])), wait) ||
-		!slices.Equal(slices.Sorted(slices.Values(got[len(wait):n])), ready) ||
+		!slices.Equal(slices.Sorted(slices.Values(got[len(wait):d])), dead) ||
+		!slices.Equal(slices.Sorted(slices.Values(got[d:n])), ready) ||
 		!slices.Equal(slices.Sorted(slices.Values(got[n:])), slices.Sorted(slices.Values(paused))) {
-		t.Errorf("actionable = %v, want %v ++ %v ++ %v", got, wait, ready, paused)
+		t.Errorf("actionable = %v, want %v ++ %v ++ %v ++ %v", got, wait, dead, ready, paused)
 	}
 }
 
@@ -274,10 +278,10 @@ func TestExecActionablePausedBuilds(t *testing.T) {
 	for _, r := range g.actionable() {
 		got = append(got, r.b.ID)
 	}
-	if want := []string{"cp2", "own", "both", "nb", "land", "fl", "ab", "ic", "tk"}; !slices.Equal(got, want) {
+	if want := []string{"ex", "cp2", "own", "both", "nb", "land", "fl", "ab", "ic", "tk"}; !slices.Equal(got, want) {
 		t.Errorf("actionable = %v, want %v", got, want)
 	}
-	if g.execList(nil)[0].title != "Actionable (9)" {
+	if g.execList(nil)[0].title != "Actionable (10)" {
 		t.Errorf("header = %q", g.execList(nil)[0].title)
 	}
 	if g.execBadge() != 0 {
@@ -397,11 +401,11 @@ func TestDefogActionablePausedHomeTab(t *testing.T) {
 			t.Errorf("land carries chart %q, want dc", r.chart.ID)
 		}
 	}
-	if want := []string{"act:ndk", "act:land", "act:mrw", "act:fr", "act:pc"}; !slices.Equal(got, want) {
+	if want := []string{"act:ex", "act:ndk", "act:land", "act:mrw", "act:fr", "act:pc"}; !slices.Equal(got, want) {
 		t.Fatalf("Actionable = %v, want %v", got, want)
 	}
-	if tab.actN() != 5 || tab.g.defogBadge() != 0 {
-		t.Errorf("actN = %d, amber = %d, want 5, 0", tab.actN(), tab.g.defogBadge())
+	if tab.actN() != 6 || tab.g.defogBadge() != 0 {
+		t.Errorf("actN = %d, amber = %d, want 6, 0", tab.actN(), tab.g.defogBadge())
 	}
 	for _, k := range []string{"enter", "d", "p"} {
 		_, c := send(t, defogAt(t, m, "act:land"), runeKey(k))
@@ -483,10 +487,10 @@ func TestExecActionablePausedHomeTab(t *testing.T) {
 			t.Errorf("orph carries cp %q, want none", r.cp.ID)
 		}
 	}
-	if want := []string{"act:m", "act:sp", "act:orph", "act:pc"}; !slices.Equal(got, want) {
+	if want := []string{"act:ex", "act:m", "act:sp", "act:orph", "act:pc"}; !slices.Equal(got, want) {
 		t.Fatalf("Actionable = %v, want %v", got, want)
 	}
-	if g.execList(nil)[0].title != "Actionable (4)" || g.execBadge() != 0 {
+	if g.execList(nil)[0].title != "Actionable (5)" || g.execBadge() != 0 {
 		t.Errorf("header = %q, amber = %d", g.execList(nil)[0].title, g.execBadge())
 	}
 	for _, k := range []string{"enter", "d", "p"} {

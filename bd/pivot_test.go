@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,6 +152,12 @@ type loopCore struct {
 	Core
 	beads map[string]Bead
 	found []Bead
+	made  *[]CreateSpec
+}
+
+func (c loopCore) Create(spec CreateSpec) (string, error) {
+	*c.made = append(*c.made, spec)
+	return "new", nil
 }
 
 func (c loopCore) Show(id string) (Bead, error) {
@@ -169,14 +176,13 @@ func (c loopCore) Edges(string, Dir, string) ([]EdgeRow, error) {
 	return rows, nil
 }
 
-func useLoopCore(t *testing.T, c loopCore) *[][]string {
+func useLoopCore(t *testing.T, c loopCore) *[]CreateSpec {
 	t.Helper()
-	ocore, orun := core, run
-	t.Cleanup(func() { core, run = ocore, orun })
+	ocore := core
+	t.Cleanup(func() { core = ocore })
+	c.made = new([]CreateSpec)
 	core = c
-	var creates [][]string
-	run = func(args ...string) (string, error) { creates = append(creates, args); return "new", nil }
-	return &creates
+	return c.made
 }
 
 // A loop offshoot is born in the cause's open Initiative, or unparented with the verb's
@@ -209,20 +215,21 @@ func TestLoopOffshootPlacementArgv(t *testing.T) {
 				if err != nil || !created || id != "new" || len(*creates) != 1 {
 					t.Fatalf("spawn = %q, %v, %v with %d creates", id, created, err, len(*creates))
 				}
-				argv := (*creates)[0]
-				if p := argAfter(argv, "--parent"); p != tc.parent {
-					t.Errorf("--parent = %q, want %q", p, tc.parent)
+				spec := (*creates)[0]
+				if spec.Parent != tc.parent {
+					t.Errorf("Parent = %q, want %q", spec.Parent, tc.parent)
 				}
-				if d := argAfter(argv, "--deps"); d != "discovered-from:"+tc.cause {
-					t.Errorf("--deps = %q, want only discovered-from", d)
+				if len(spec.Deps) != 1 || spec.Deps[0] != (Edge{Type: "discovered-from", To: tc.cause}) || len(spec.Incoming) != 0 {
+					t.Errorf("Deps = %v, want only discovered-from", spec.Deps)
 				}
-				for _, bad := range []string{"--status", "drafted-by"} {
-					if strings.Contains(strings.Join(argv, " "), bad) {
-						t.Errorf("argv %v carries %s", argv, bad)
-					}
+				if spec.Deferred || slices.ContainsFunc(spec.Labels, func(l string) bool { return strings.HasPrefix(l, "drafted-by") }) {
+					t.Errorf("spec %+v is a Draft", spec)
 				}
-				if d := argAfter(argv, "--description"); d != "Body\n\nOrder: none\n"+tc.line {
-					t.Errorf("body = %q", d)
+				if !slices.Equal(spec.Labels, []string{"kind:signal"}) || spec.Type != "task" || !spec.NoInherit || spec.Serializer != nil {
+					t.Errorf("spec %+v", spec)
+				}
+				if spec.Description != "Body\n\nOrder: none\n"+tc.line {
+					t.Errorf("body = %q", spec.Description)
 				}
 			})
 		}

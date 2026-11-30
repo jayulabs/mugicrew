@@ -417,3 +417,35 @@ func TestPathEqualToContextDirGivesTheCheckpointChangingTheRepo(t *testing.T) {
 		t.Errorf("verdict %q %q, want only cc-1", res.Verdict, res.Checkpoint)
 	}
 }
+
+func TestPushReadsTrackingRefHelperFreeAndFallsBackWithWarning(t *testing.T) {
+	r := synthetic(t)
+	remote := t.TempDir()
+	sh(t, remote, "clone", "-q", "--bare", string(r), ".")
+	clone := t.TempDir()
+	sh(t, clone, "clone", "-q", string(r), ".")
+	sh(t, clone, "checkout", "-q", "main")
+	write(t, clone, "src/pushed.py", "pushed_by_a_device = 1\n")
+	commit(t, string(clone), "another Device landed")
+	sh(t, clone, "push", "-q", remote, "main")
+	sh(t, string(r), "remote", "add", "origin", remote)
+	oldMain := exec.Command("git", "-C", string(r), "rev-parse", "main")
+	before, _ := oldMain.Output()
+
+	d := deps(r, "mc-a")
+	d.Strategy = func() (string, error) { return git.LandStrategyPush, nil }
+	res := run(t, d, []string{"pushed_by_a_device"}, nil)
+	if res.Verdict != "main" || len(res.Warnings) != 0 {
+		t.Errorf("verdict %q warnings %v, want main from the fetched tracking ref", res.Verdict, res.Warnings)
+	}
+	after, _ := exec.Command("git", "-C", string(r), "rev-parse", "main").Output()
+	if string(before) != string(after) {
+		t.Error("local main moved under push")
+	}
+
+	sh(t, string(r), "remote", "set-url", "origin", filepath.Join(remote, "gone"))
+	res = run(t, d, []string{"prod_citation_count_idx"}, nil)
+	if res.Verdict != "only" || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "origin") {
+		t.Errorf("verdict %q warnings %v, want local read with a warning naming the remote", res.Verdict, res.Warnings)
+	}
+}

@@ -3,6 +3,11 @@
 Status: Accepted
 Date: 2026-10-08
 
+Amended by: ADR 0447 (mugicrew-pending-background-work-holds-waiting-back…): §4's
+"every Stop sets turn" no longer holds for a Stop that leaves background_tasks or
+session_crons pending, which unsets the bit and records a grace deadline; §6's
+fresh-pane unmarking also unsets that deadline.
+
 Narrows the earlier triage ruling "no harness hooks". Builds on ADR 0036 §1
 and §4 and ADR 0037. Decided in grilling.
 

@@ -3,24 +3,21 @@ package jinbe
 import (
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/forge"
+	"jayulabs.org/mugicrew/git"
 )
 
 const ledger = "11 file fix-a — real\n12 skip — nit\n13 fold ws-old — dup\n14 file fix-b,fix-c — two\n"
 
-// awardedBodies are the body writes that set Awarded:.
-func awardedBodies(r *jinbeSeamRec) []string {
-	var out []string
-	for _, b := range r.bodies {
-		if strings.Contains(b, "Awarded:") {
-			out = append(out, b)
-		}
-	}
-	return out
+// awardedReview is whether the closed Forge Review's body carries an Awarded: line, read back
+// from the graph.
+func awardedReview(g *bdtest.Fake, id string) string {
+	v, _ := git.ParseLine(g.Bead(id).Description, "Awarded:")
+	return v
 }
 
 func ledgered(id, notes string) bd.Bead {
@@ -29,16 +26,24 @@ func ledgered(id, notes string) bd.Bead {
 	return b
 }
 
-func TestAwardsGoOnlyToFileAndFoldNotes(t *testing.T) {
-	r := &jinbeSeamRec{}
-	if err := forgeTick(t, r, 4, ledgered("ws-fr1", ledger)); err != nil {
+// awardTick runs one Landing tick over ledgered review ws-fr1 and returns the graph.
+func awardTick(t *testing.T, r *jinbeSeamRec, b bd.Bead) *bdtest.Fake {
+	t.Helper()
+	g := forgeTickGraph(t, r, 4, b)
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatal(err)
 	}
+	return g
+}
+
+func TestAwardsGoOnlyToFileAndFoldNotes(t *testing.T) {
+	r := &jinbeSeamRec{}
+	g := awardTick(t, r, ledgered("ws-fr1", ledger))
 	if want := []string{"11 eyes", "13 eyes", "14 eyes"}; !reflect.DeepEqual(r.awards, want) {
 		t.Errorf("awards %v, want %v (never the skip note 12)", r.awards, want)
 	}
-	if len(awardedBodies(r)) != 1 || !strings.Contains(awardedBodies(r)[0], "Awarded: 3\n") {
-		t.Errorf("bodies %q, want Awarded: 3 set once every award succeeded", r.bodies)
+	if got := awardedReview(g, "ws-fr1"); got != "3" {
+		t.Errorf("Awarded: %q, want 3 set once every award succeeded", got)
 	}
 }
 
@@ -53,25 +58,21 @@ func TestAwardedStopsReawarding(t *testing.T) {
 
 func TestAwardAlreadyThereCountsAsDone(t *testing.T) {
 	r := &jinbeSeamRec{awardErrs: map[int]error{11: forge.ErrNotFound}}
-	if err := forgeTick(t, r, 4, ledgered("ws-fr1", ledger)); err != nil {
-		t.Fatal(err)
-	}
-	if len(awardedBodies(r)) != 1 || !strings.Contains(awardedBodies(r)[0], "Awarded: 3\n") {
-		t.Errorf("bodies %q, want Awarded set despite the 404", r.bodies)
+	g := awardTick(t, r, ledgered("ws-fr1", ledger))
+	if got := awardedReview(g, "ws-fr1"); got != "3" {
+		t.Errorf("Awarded: %q, want it set despite the 404", got)
 	}
 }
 
 func TestAwardFailureRetriesWithoutAwarded(t *testing.T) {
 	r := &jinbeSeamRec{awardErrs: map[int]error{13: errors.New("boom")}}
-	if err := forgeTick(t, r, 4, ledgered("ws-fr1", ledger)); err != nil {
-		t.Fatal(err)
+	g := awardTick(t, r, ledgered("ws-fr1", ledger))
+	if got := awardedReview(g, "ws-fr1"); got != "" {
+		t.Errorf("Awarded: %q, want none after a failure", got)
 	}
-	if len(awardedBodies(r)) != 0 {
-		t.Errorf("bodies %q, want no Awarded: after a failure", r.bodies)
-	}
-	r2 := &jinbeSeamRec{}
-	if err := forgeTick(t, r2, 4, ledgered("ws-fr1", ledger)); err != nil || len(awardedBodies(r2)) != 1 {
-		t.Errorf("retry: err %v bodies %q, want it to complete", err, r2.bodies)
+	g2 := awardTick(t, &jinbeSeamRec{}, ledgered("ws-fr1", ledger))
+	if got := awardedReview(g2, "ws-fr1"); got != "3" {
+		t.Errorf("retry: Awarded: %q, want it to complete", got)
 	}
 }
 
@@ -85,10 +86,11 @@ func TestAwardNotGatedByTheNotesCount(t *testing.T) {
 
 func TestAwardRateLimitIsHeldNotRetriedPerNote(t *testing.T) {
 	r := &jinbeSeamRec{awardErrs: map[int]error{11: forge.ErrRateLimited}}
-	if err := forgeTick(t, r, 4, ledgered("ws-fr1", ledger)); err != nil {
+	g := forgeTickGraph(t, r, 4, ledgered("ws-fr1", ledger))
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Errorf("err %v, want the 429 held by the Landing's arm", err)
 	}
-	if len(awardedBodies(r)) != 0 || len(r.awards) != 1 {
-		t.Errorf("awards %v bodies %q, want the first award tried and no more", r.awards, r.bodies)
+	if got := awardedReview(g, "ws-fr1"); got != "" || len(r.awards) != 1 {
+		t.Errorf("awards %v Awarded: %q, want the first award tried and no more", r.awards, got)
 	}
 }

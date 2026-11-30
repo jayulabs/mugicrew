@@ -2,7 +2,6 @@ package luffy
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"slices"
@@ -10,34 +9,39 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
 
-// raiseGraph scripts what the probe reads: the Errand, its held rows, and the host's
-// children. Every write seam fails the test, since the probe writes nothing.
+// raiseGraph is the reroute graph with the Errand seeded and holding the host: the
+// Errand blocks the host Checkpoint, which is how the probe finds it.
 type raiseGraph struct {
 	*rerouteGraph
-	up []bd.Bead
 }
 
-func stubRaiseSeams(t *testing.T, errand bd.Bead) *raiseGraph {
+func stubRaiseSeams(t *testing.T, errand bd.Bead) *raiseGraph { return newRaiseGraph(t, t, errand) }
+
+// newRaiseGraph is stubRaiseSeams with ft the TB the fake reports violations to.
+func newRaiseGraph(t *testing.T, ft testing.TB, errand bd.Bead) *raiseGraph {
 	t.Helper()
-	g := &raiseGraph{rerouteGraph: stubRerouteSeams(t)}
-	g.beads[errand.ID] = errand
-	swap(t, &heldUp, func(string) ([]bd.Bead, error) { return g.up, nil })
-	swap(t, &createDraft, func(string, bd.Successor, ...string) (string, error) {
-		t.Error("the probe wrote a Draft")
-		return "", errors.New("write")
+	g := &raiseGraph{rerouteGraph: newRerouteGraph(t, ft, true)}
+	if errand.Open() {
+		errand = bdtest.Claimed(errand)
+	}
+	g.seed(errand)
+	g.hold(errand.ID, hostID)
+	t.Cleanup(func() {
+		if len(g.carries()) != 0 {
+			t.Error("the probe carried")
+		}
 	})
-	swap(t, &setMetadata, func(string, string, any) error { t.Error("the probe wrote metadata"); return nil })
-	swap(t, &clearMetadata, func(string, string) error { t.Error("the probe cleared metadata"); return nil })
-	swap(t, &carryTargets, func(string, string, string) ([]string, []bd.CarrySkip, error) {
-		t.Error("the probe carried")
-		return nil, nil, nil
-	})
-	g.up = []bd.Bead{g.beads[hostID]}
 	return g
+}
+
+// hold makes the Errand block cp, as a hold Errand does.
+func (g *raiseGraph) hold(errand, cp string) {
+	g.f.Mutate(cp, func(b *bd.Bead) { b.BlockedBy = append(b.BlockedBy, errand) })
 }
 
 var openErrand = bd.Bead{ID: "ws-errand", Kind: contract.KindErrand, Status: "in_progress", Title: "walk"}
@@ -57,9 +61,7 @@ func TestProbeRaiseNamesCheckpointSpecAndBranch(t *testing.T) {
 
 func TestProbeRaiseNamesChildRepo(t *testing.T) {
 	g := stubRaiseSeams(t, openErrand)
-	h := g.beads[hostID]
-	h.Labels = []string{"context:api"}
-	g.beads[hostID], g.up = h, []bd.Bead{h}
+	g.f.Mutate(hostID, func(b *bd.Bead) { b.Labels = []string{"context:api"} })
 	swap(t, &repoOf, func(bd.Bead) git.Repo { return "/ws/api" })
 	var out strings.Builder
 	if err := ProbeRaise(openErrand.ID, &out); err != nil {
@@ -72,8 +74,8 @@ func TestProbeRaiseNamesChildRepo(t *testing.T) {
 
 func TestProbeRaiseWarnsOfMRAndNotesSurgery(t *testing.T) {
 	g := stubRaiseSeams(t, openErrand)
-	g.kids["mr-watch"] = []bd.Bead{{ID: "ws-w", Kind: contract.KindMRWatch, Status: "open"}}
-	g.kids["surgery"] = []bd.Bead{{ID: "ws-sg", Kind: contract.KindSurgery, Status: "open", Title: "by hand"}}
+	g.kid(bd.Bead{ID: "ws-w", Kind: contract.KindMRWatch, Status: "open"})
+	g.kid(bd.Bead{ID: "ws-sg", Kind: contract.KindSurgery, Status: "open", Title: "by hand"})
 	var out strings.Builder
 	if err := ProbeRaise(openErrand.ID, &out); err != nil {
 		t.Fatal(err)
@@ -85,7 +87,7 @@ func TestProbeRaiseWarnsOfMRAndNotesSurgery(t *testing.T) {
 	}
 }
 
-// Every refusal writes nothing (the stubs fail the test on a write) and names the
+// Every refusal writes nothing (the probe's carry stub fails the test) and names the
 // offshoot-Signal fallback.
 func TestProbeRaiseRefusals(t *testing.T) {
 	for name, c := range map[string]struct {
@@ -95,13 +97,13 @@ func TestProbeRaiseRefusals(t *testing.T) {
 	}{
 		"not an Errand": {bd.Bead{ID: "ws-errand", Kind: contract.KindSignal, Status: "open"}, func(*raiseGraph) {}, "not an Errand"},
 		"closed":        {bd.Bead{ID: "ws-errand", Kind: contract.KindErrand, Status: "closed"}, func(*raiseGraph) {}, "not open"},
-		"none":          {openErrand, func(g *raiseGraph) { g.up = nil }, "no open, unlanded Checkpoint"},
+		"none":          {openErrand, func(g *raiseGraph) { g.f.Mutate(hostID, func(b *bd.Bead) { b.BlockedBy = nil }) }, "no open, unlanded Checkpoint"},
 		"several": {openErrand, func(g *raiseGraph) {
-			g.beads["ws-cp2"] = bd.Bead{ID: "ws-cp2", Kind: contract.KindCheckpoint, Status: "open"}
-			g.up = append(g.up, g.beads["ws-cp2"])
+			g.seed(bd.Bead{ID: "ws-cp2", Kind: contract.KindCheckpoint, Status: "open"})
+			g.hold(openErrand.ID, "ws-cp2")
 		}, "ws-cp, ws-cp2"},
-		"no spec": {openErrand, func(g *raiseGraph) { g.hasSpec = false }, "no Spec"},
-		"landing": {openErrand, func(g *raiseGraph) { g.kids["landing"] = []bd.Bead{{ID: "ws-l", Status: "open"}} }, "landing"},
+		"no spec": {openErrand, func(g *raiseGraph) { g.noSpec() }, "no Spec"},
+		"landing": {openErrand, func(g *raiseGraph) { g.kid(bd.Bead{ID: "ws-l", Kind: contract.KindLanding, Status: "open"}) }, "landing"},
 		"landed":  {openErrand, func(g *raiseGraph) { g.landed = true }, "no open, unlanded Checkpoint"},
 	} {
 		g := stubRaiseSeams(t, c.errand)
@@ -114,68 +116,81 @@ func TestProbeRaiseRefusals(t *testing.T) {
 		if out.Len() != 0 {
 			t.Errorf("%s: printed %q on a refusal", name, out.String())
 		}
-	}
-}
-
-// stubRaiseWriteSeams is stubRaiseSeams with the write seams recording, as the reroute's
-// stubs do: Drafts carry no caused-by edge, only what the verb gave.
-func stubRaiseWriteSeams(t *testing.T) *raiseGraph {
-	t.Helper()
-	g := stubRaiseSeams(t, openErrand)
-	swap(t, &createRaiseDraft, func(s bd.Successor, deps ...string) (string, error) {
-		id := fmt.Sprintf("ws-d%d", len(g.created)+1)
-		g.created = append(g.created, s)
-		g.deps = append(g.deps, deps)
-		var meta bd.Meta
-		if s.Metadata != "" {
-			_ = json.Unmarshal([]byte(s.Metadata), &meta)
+		if n := len(g.spawned()); n != 0 {
+			t.Errorf("%s: filed %d beads", name, n)
 		}
-		g.drafts = append(g.drafts, bd.Bead{ID: id, Kind: s.Kind, Status: "deferred", Title: s.Title, Parent: s.Parent, DiscoveredFrom: discoveredIDs(deps), Metadata: meta})
-		return id, nil
-	})
-	swap(t, &setMetadata, func(id, key string, v any) error { g.meta[id+"/"+key] = v; return nil })
-	swap(t, &clearMetadata, func(id, key string) error { g.cleared = append(g.cleared, id+"/"+key); return nil })
-	return g
+	}
 }
 
 func TestRaiseFromErrandLoneCritique(t *testing.T) {
-	g := stubRaiseWriteSeams(t)
+	g := stubRaiseSeams(t, openErrand)
+	g.f.Mutate(openErrand.ID, func(b *bd.Bead) {
+		b.Priority = 0
+		b.Metadata = bd.Meta{RaiseMergesMeta: json.RawMessage(`[{"pivot":"ws-old"}]`), "keep": json.RawMessage(`"me"`)}
+	})
 	if err := RaiseFromErrand(openErrand.ID, RaiseRequest{Critiques: []string{"# fix it\nbody"}}); err != nil {
 		t.Fatalf("RaiseFromErrand: %v", err)
 	}
-	if len(g.created) != 1 {
-		t.Fatalf("created %d Drafts, want 1", len(g.created))
+	if n := len(g.spawned()); n != 1 {
+		t.Fatalf("created %d Drafts, want 1", n)
 	}
-	c := g.created[0]
-	if c.Kind != contract.KindCritique || c.DraftedBy != openErrand.ID || c.Parent != hostID || c.Title != "fix it" {
-		t.Errorf("Critique = %+v, want a Critique drafted-by the Errand, parented to the host", c)
+	c := g.draft(t, "# fix it\nbody")
+	if c.Kind != contract.KindCritique || c.Status != "deferred" || !c.HasLabel(contract.DraftedBy(openErrand.ID)) || !c.HasLabel("kind:critique") ||
+		c.Parent != hostID || c.Title != "fix it" || c.CausedBy != "" || c.Priority != 2 {
+		t.Errorf("Critique = %+v, want a deferred Critique drafted-by the Errand, parented to the host, at bd's default priority", c)
 	}
-	if !slices.Equal(g.deps[0], []string{"discovered-from:ws-errand"}) {
-		t.Errorf("deps = %v, want only discovered-from the Errand", g.deps[0])
+	if !slices.Equal(c.DiscoveredFrom, []string{"ws-errand"}) {
+		t.Errorf("discovered-from = %v, want only the Errand", c.DiscoveredFrom)
 	}
-	if !slices.Equal(g.cleared, []string{"ws-errand/raise_merges"}) {
-		t.Errorf("cleared = %v, want leftover merges cleared", g.cleared)
+	meta := g.f.Bead(openErrand.ID).Metadata
+	if _, left := meta[RaiseMergesMeta]; left || string(meta["keep"]) != `"me"` {
+		t.Errorf("errand metadata = %v, want leftover merges cleared and other keys kept", meta)
+	}
+}
+
+// With the Errand's claim unheld the fake refuses the raise_merges write and, with
+// nothing to clear, the Draft create: nothing is filed.
+func TestRaiseFromErrandUnheldClaimIsRefused(t *testing.T) {
+	for name, merges := range map[string][]RaiseMerge{"metadata write": {{Pivot: "ws-old", Evidence: "e"}}, "draft create": nil} {
+		ft := &faultT{TB: t}
+		g := newRaiseGraph(t, ft, openErrand)
+		g.f.Mutate(openErrand.ID, func(b *bd.Bead) { b.Assignee = "someone-else" }) // the claim is lost
+		g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
+		err := RaiseFromErrand(openErrand.ID, RaiseRequest{Critiques: []string{"c"}, Merges: merges})
+		if err == nil || len(ft.errs) == 0 {
+			t.Errorf("%s: err = %v, violations = %v, want the fake to refuse the write", name, err, ft.errs)
+		}
+		if n := len(g.spawned()); n != 0 {
+			t.Errorf("%s: filed %d Drafts, want none", name, n)
+		}
+		if _, has := g.f.Bead(openErrand.ID).Metadata[RaiseMergesMeta]; has {
+			t.Errorf("%s: raise_merges written without the claim", name)
+		}
 	}
 }
 
 func TestRaiseFromErrandPivotWithAskCritique(t *testing.T) {
 	evs := eventlogtest.Capture(t)
-	g := stubRaiseWriteSeams(t)
+	g := stubRaiseSeams(t, openErrand)
 	if err := RaiseFromErrand(openErrand.ID, RaiseRequest{Pivots: []string{"FR: 3\nwrong"}, Critiques: []string{"ask"}}); err != nil {
 		t.Fatalf("RaiseFromErrand: %v", err)
 	}
-	p, c := g.created[0], g.created[1]
-	if p.Kind != contract.KindPivot || p.DraftedBy != "ws-errand" || p.Metadata != `{"raise_checkpoint":"ws-cp"}` || p.Parent != "" {
+	p, c := g.draft(t, "FR: 3\nwrong"), g.draft(t, "ask")
+	if p.Kind != contract.KindPivot || !p.HasLabel(contract.DraftedBy("ws-errand")) || string(p.Metadata[RaiseCheckpointMeta]) != `"ws-cp"` || p.Parent != "" || p.Status != "deferred" || p.Priority != 2 {
 		t.Errorf("pivot = %+v", p)
 	}
-	if !slices.Equal(g.deps[0], []string{"discovered-from:ws-errand"}) {
-		t.Errorf("pivot deps = %v", g.deps[0])
+	if !slices.Equal(p.DiscoveredFrom, []string{"ws-errand"}) {
+		t.Errorf("pivot discovered-from = %v", p.DiscoveredFrom)
 	}
-	if c.Kind != contract.KindCritique || c.Parent != hostID || !slices.Equal(g.deps[1], []string{"discovered-from:ws-errand", "discovered-from:ws-d1"}) {
-		t.Errorf("Ask Critique = %+v deps %v, want parented and discovered-from the Errand and the pivot", c, g.deps[1])
+	if c.Kind != contract.KindCritique || c.Parent != hostID || !slices.Equal(c.DiscoveredFrom, []string{"ws-errand", p.ID}) {
+		t.Errorf("Ask Critique = %+v, want parented and discovered-from the Errand and the pivot", c)
 	}
 	// the publish finds the raise by these Drafts alone
-	pivots, critiques := RaiseDrafts(openErrand, g.drafts)
+	drafts, err := bd.Drafts(openErrand.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pivots, critiques := RaiseDrafts(g.f.Bead(openErrand.ID), drafts)
 	if hosts, err := RaiseHosts(pivots, critiques); err != nil || !slices.Equal(hosts, []string{hostID}) {
 		t.Errorf("RaiseHosts = %v, %v, want the host", hosts, err)
 	}
@@ -189,25 +204,28 @@ func TestRaiseFromErrandPivotWithAskCritique(t *testing.T) {
 		t.Fatalf("events = %+v, want one errand.raise", *evs)
 	}
 	a := rec[0].Attrs
-	if a["checkpoint"] != hostID || fmt.Sprint(a["pivots"]) != "[ws-d1]" || fmt.Sprint(a["critiques"]) != "[ws-d2]" || fmt.Sprint(a["merges"]) != "[]" {
+	if a["checkpoint"] != hostID || fmt.Sprint(a["pivots"]) != "["+p.ID+"]" || fmt.Sprint(a["critiques"]) != "["+c.ID+"]" || fmt.Sprint(a["merges"]) != "[]" {
 		t.Errorf("attrs = %+v", a)
 	}
 }
 
 func TestRaiseFromErrandMergeRecordsMergeAndAsk(t *testing.T) {
 	evs := eventlogtest.Capture(t)
-	g := stubRaiseWriteSeams(t)
-	old := bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
-	g.beads[old.ID], g.gated = old, []bd.Bead{old}
+	g := stubRaiseSeams(t, openErrand)
+	g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
+	g.f.Mutate(openErrand.ID, func(b *bd.Bead) { b.Metadata = bd.Meta{"keep": json.RawMessage(`"me"`)} })
 	m := RaiseMerge{Pivot: "ws-old", Evidence: "same FR"}
 	if err := RaiseFromErrand(openErrand.ID, RaiseRequest{Critiques: []string{"ask"}, Merges: []RaiseMerge{m}}); err != nil {
 		t.Fatalf("RaiseFromErrand: %v", err)
 	}
-	if len(g.created) != 1 || !slices.Equal(g.deps[0], []string{"discovered-from:ws-errand", "discovered-from:ws-old"}) {
-		t.Errorf("created %d, deps %v, want one Ask Critique discovered-from the merge target", len(g.created), g.deps)
+	if n := len(g.spawned()); n != 1 || !slices.Equal(g.draft(t, "ask").DiscoveredFrom, []string{"ws-errand", "ws-old"}) {
+		t.Errorf("created %d, Ask discovered-from %v, want one Ask Critique discovered-from the Errand and the merge target", n, g.draft(t, "ask").DiscoveredFrom)
 	}
-	if got, _ := g.meta["ws-errand/raise_merges"].([]RaiseMerge); len(got) != 1 || got[0] != m {
-		t.Errorf("raise_merges = %v, want the merge recorded", g.meta)
+	if got := g.merges(t, openErrand.ID); len(got) != 1 || got[0] != m {
+		t.Errorf("raise_merges = %v, want the merge recorded", g.f.Bead(openErrand.ID).Metadata)
+	}
+	if string(g.f.Bead(openErrand.ID).Metadata["keep"]) != `"me"` {
+		t.Errorf("errand metadata = %v, want other keys kept", g.f.Bead(openErrand.ID).Metadata)
 	}
 	for _, e := range *evs {
 		if e.Name == "errand.raise" && fmt.Sprint(e.Attrs["merges"]) == "[ws-old]" {
@@ -219,26 +237,28 @@ func TestRaiseFromErrandMergeRecordsMergeAndAsk(t *testing.T) {
 
 func TestRaiseFromErrandRefusalsWriteNothing(t *testing.T) {
 	old := bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
-	draftPivot := bd.Bead{ID: "ws-dp", Kind: contract.KindPivot, Status: "deferred", Labels: []string{"drafted-by:ws-x"}}
+	draftPivot := bdtest.Draft("ws-x", bd.Bead{ID: "ws-dp", Kind: contract.KindPivot})
 	for name, c := range map[string]struct {
 		req   RaiseRequest
 		setup func(*raiseGraph)
 		want  string
 	}{
-		"no flags":       {RaiseRequest{}, nil, "nothing to raise"},
-		"pivot only":     {RaiseRequest{Pivots: []string{"p"}}, nil, "needs a --critique"},
-		"merge only":     {RaiseRequest{Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, nil, "needs a --critique"},
-		"two pivots":     {RaiseRequest{Pivots: []string{"a", "b"}, Critiques: []string{"c"}}, nil, "not several"},
-		"pivot + merge":  {RaiseRequest{Pivots: []string{"a"}, Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, nil, "not several"},
-		"two critiques":  {RaiseRequest{Critiques: []string{"a", "b"}}, nil, "one --critique"},
-		"empty body":     {RaiseRequest{Critiques: []string{" \n"}}, nil, "empty"},
-		"merge a draft":  {RaiseRequest{Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-dp", Evidence: "e"}}}, func(g *raiseGraph) { g.beads["ws-dp"] = draftPivot; g.gated = []bd.Bead{draftPivot} }, "not an open, published pivot"},
-		"merge ungated":  {RaiseRequest{Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, func(g *raiseGraph) { g.beads["ws-old"] = old }, "not an open, published pivot"},
-		"existing raise": {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) { g.drafts = []bd.Bead{{ID: "ws-dc", Kind: contract.KindCritique, Parent: hostID}} }, "drop the session"},
-		"landing":        {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) { g.kids["landing"] = []bd.Bead{{ID: "ws-l", Status: "open"}} }, "landing"},
-		"none held":      {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) { g.up = nil }, "offshoot Signal"},
+		"no flags":      {RaiseRequest{}, nil, "nothing to raise"},
+		"pivot only":    {RaiseRequest{Pivots: []string{"p"}}, nil, "needs a --critique"},
+		"merge only":    {RaiseRequest{Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, nil, "needs a --critique"},
+		"two pivots":    {RaiseRequest{Pivots: []string{"a", "b"}, Critiques: []string{"c"}}, nil, "not several"},
+		"pivot + merge": {RaiseRequest{Pivots: []string{"a"}, Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, nil, "not several"},
+		"two critiques": {RaiseRequest{Critiques: []string{"a", "b"}}, nil, "one --critique"},
+		"empty body":    {RaiseRequest{Critiques: []string{" \n"}}, nil, "empty"},
+		"merge a draft": {RaiseRequest{Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-dp", Evidence: "e"}}}, func(g *raiseGraph) { g.gate(draftPivot) }, "not an open, published pivot"},
+		"merge ungated": {RaiseRequest{Critiques: []string{"c"}, Merges: []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}}, func(g *raiseGraph) { g.seed(old) }, "not an open, published pivot"},
+		"existing raise": {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) {
+			g.seed(bdtest.Draft("ws-errand", bd.Bead{ID: "ws-dc", Kind: contract.KindCritique, Parent: hostID}))
+		}, "drop the session"},
+		"landing":   {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) { g.kid(bd.Bead{ID: "ws-l", Kind: contract.KindLanding, Status: "open"}) }, "landing"},
+		"none held": {RaiseRequest{Critiques: []string{"c"}}, func(g *raiseGraph) { g.f.Mutate(hostID, func(b *bd.Bead) { b.BlockedBy = nil }) }, "offshoot Signal"},
 	} {
-		g := stubRaiseWriteSeams(t)
+		g := stubRaiseSeams(t, openErrand)
 		if c.setup != nil {
 			c.setup(g)
 		}
@@ -246,18 +266,17 @@ func TestRaiseFromErrandRefusalsWriteNothing(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
-		if len(g.created) != 0 || len(g.meta) != 0 || len(g.cleared) != 0 {
-			t.Errorf("%s: wrote created=%d meta=%v cleared=%v, want nothing", name, len(g.created), g.meta, g.cleared)
+		if _, has := g.f.Bead(openErrand.ID).Metadata[RaiseMergesMeta]; has || len(g.spawned()) != 0 {
+			t.Errorf("%s: wrote spawned=%d metadata=%v, want nothing", name, len(g.spawned()), g.f.Bead(openErrand.ID).Metadata)
 		}
 	}
 }
 
 func TestProbeRaiseReportsExistingDrafts(t *testing.T) {
 	g := stubRaiseSeams(t, openErrand)
-	g.drafts = []bd.Bead{
-		{ID: "ws-dp", Kind: contract.KindPivot, Title: "FR: 3", Metadata: bd.Meta{RaiseCheckpointMeta: []byte(`"ws-cp"`)}},
-		{ID: "ws-dc", Kind: contract.KindCritique, Title: "ask", Parent: hostID},
-	}
+	g.seed(
+		bdtest.Draft("ws-errand", bd.Bead{ID: "ws-dp", Kind: contract.KindPivot, Title: "FR: 3", Metadata: bd.Meta{RaiseCheckpointMeta: []byte(`"ws-cp"`)}}),
+		bdtest.Draft("ws-errand", bd.Bead{ID: "ws-dc", Kind: contract.KindCritique, Title: "ask", Parent: hostID}))
 	var out strings.Builder
 	if err := ProbeRaise(openErrand.ID, &out); err != nil {
 		t.Fatalf("ProbeRaise: %v", err)

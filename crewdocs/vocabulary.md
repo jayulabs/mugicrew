@@ -44,13 +44,15 @@
 - **Landing** — one bead per attempt to land a container's branch on mainline,
   pinned (`Commit: <sha>`) to the base it will land. Its outcomes: _landed_
   closes it `landed: <sha>`; _conflict_ closes it `obsolete: conflict` and files
-  the container's conflict bead; _pending_ leaves it open; _branch advanced_
+  the container's conflict bead; _pending_ leaves it open (an unmerged Merge
+  Request, or a push land whose remote gave no answer); _branch advanced_
   closes it `obsolete: branch advanced without landing`;
-  _build failed_ closes it `obsolete: build failed` and files a Critique on the
-  Checkpoint; _pipeline failed_ closes it `obsolete: pipeline failed` and files
+  _build failed_ closes it `obsolete: build failed` and files a Critique on a
+  Checkpoint, or a gate-failed chart-conflict on a Chart; _pipeline failed_ closes it `obsolete: pipeline failed` and files
   a Critique on a Checkpoint, or a hold Errand on a Chart; _merge request
   closed_ closes it `obsolete: merge request closed` and holds the container on
-  an Errand.
+  an Errand; _push refused_ closes it `obsolete: push refused` and holds the
+  container on an Errand.
   _Avoid:_ the act of landing, which is **Land**.
   - _Structure:_ leaf (member of a Checkpoint or a Chart; at most one open per
     container); AFK, Mechanical, no session

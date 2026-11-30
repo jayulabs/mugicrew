@@ -18,7 +18,7 @@ func stubDrops(t *testing.T) (killed, drafted *[]string) {
 	t.Cleanup(func() { killTmux, dropDrafts = ok, od })
 	killed, drafted = &[]string{}, &[]string{}
 	killTmux = func(n string) error { *killed = append(*killed, n); return nil }
-	dropDrafts = func(b bd.Bead, _ ...any) error { *drafted = append(*drafted, b.ID); return nil }
+	dropDrafts = func(b bd.Bead, _ bd.Serializer, _ ...any) error { *drafted = append(*drafted, b.ID); return nil }
 	return
 }
 
@@ -47,12 +47,7 @@ func TestCleanupRemovesTreesBranchesAndDraftsInOrder(t *testing.T) {
 	w.git(t, w.ws, "update-ref", "refs/mugicrew/cut/b1", "checkpoint/cp")
 	p := w.tree(t, w.ws, "b1", "effort/b1")
 	w.sessions["b1"] = session.Info{Session: "b1", Worktree: p, State: session.Exited}
-	draftsOf = func(id string) ([]string, error) {
-		if id == "b1" {
-			return []string{"d1"}, nil
-		}
-		return nil, nil
-	}
+	w.draft("b1", "d1")
 	evs := eventlogtest.Capture(t)
 	set := []bd.Bead{build("b1"), {ID: "cp", Kind: "checkpoint", Status: "open"}}
 	inv := take(t, Opts{}, set...)
@@ -131,7 +126,7 @@ func TestCleanupReportsAFailureAndGoesOn(t *testing.T) {
 	p := w.tree(t, w.ws, "b1", "effort/b1")
 	w.sessions["b1"] = session.Info{Session: "b1", Worktree: p, State: session.Exited}
 	killTmux = func(string) error { *killed = append(*killed, "x"); return os.ErrPermission }
-	draftsOf = func(string) ([]string, error) { return []string{"d1"}, nil }
+	w.draft("b1", "d1")
 	evs := eventlogtest.Capture(t)
 	set := []bd.Bead{build("b1")}
 	inv := take(t, Opts{}, set...)
@@ -155,7 +150,7 @@ func TestCleanupReportsAFailureAndGoesOn(t *testing.T) {
 
 // Withdraw runs cleanup after the close and returns its outcome on the Result.
 func TestWithdrawCleansUpAfterClose(t *testing.T) {
-	graph(t, fixture()...)
+	seeded(t, fixture()...)
 	ok := dropDrafts
 	t.Cleanup(func() { dropDrafts = ok })
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) {

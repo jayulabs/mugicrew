@@ -186,15 +186,10 @@ func (e *RefusedError) Error() string {
 	return sb.String()
 }
 
-// seams, vars so the tests stub the graph.
+// seams, vars so the tests stub the non-bead ones.
 var (
-	listAll      = bd.ListAll
-	forceClose   = bd.ForceCloseAll
-	acquire      = liveness.Acquire
-	casClaim     = bd.Claim
-	unclaim      = bd.Unclaim
-	releaseChain = bd.ReleaseChain
-	required     = bd.RequireInitiativesOn
+	acquire  = liveness.Acquire
+	required = bd.RequireInitiativesOn
 
 	strategyName = git.LandStrategyName
 	repoDirOf    = contexts.RepoDirOf
@@ -206,7 +201,7 @@ var (
 // withdraw (a chain head or an Errand) otherwise. A target that is no unclosed chain head, Errand or Initiative is a
 // plain error, not a Refusal.
 func PlanOf(target string, o Opts) (Plan, error) {
-	all, err := listAll()
+	all, err := bd.ListAll()
 	if err != nil {
 		return Plan{}, err
 	}
@@ -349,7 +344,7 @@ func Cancel(initiative string, o Opts) (Result, error) {
 }
 
 func run(target string, want Kind, o Opts) (Result, error) {
-	all, err := listAll()
+	all, err := bd.ListAll()
 	if err != nil {
 		return Result{}, failed(want, bd.Bead{ID: target}, "read", err, nil, nil)
 	}
@@ -383,7 +378,7 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		p.Refusals = []Refusal{{Kind: InFlight, Beads: []string{blocked}, Fix: fix}}
 		return Result{}, refuse(p)
 	}
-	all, err = listAll()
+	all, err = bd.ListAll()
 	if err != nil {
 		f.drop()
 		return Result{}, failed(want, t, "fence", err, nil, nil)
@@ -417,7 +412,7 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		return Result{}, &DiscardRequiredError{Verb: string(p.Kind), Target: target, Inventory: inv}
 	}
 	for i, h := range p.Released {
-		if err := releaseChain(h); err != nil {
+		if err := bd.ReleaseChainUnder(h, bd.AcceptedRace("0466", "3: withdraw release")); err != nil {
 			f.drop()
 			return Result{Released: p.Released[:i]}, failed(p.Kind, t, "release "+h, err, nil, p.Released[:i])
 		}
@@ -443,7 +438,7 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		errands = append(errands, w.Bead.ID)
 	}
 	if len(errands) > 0 {
-		if err := forceClose(errands, "withdrawn: "+target); err != nil {
+		if err := bd.ForceCloseAll(errands, "withdrawn: "+target); err != nil {
 			f.dropAfterClose()
 			return Result{}, failed(p.Kind, t, "close", err, ids, nil)
 		}
@@ -453,13 +448,13 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		rest = rest[:len(rest)-1] // the Initiative is the set's last bead
 	}
 	if len(rest) > 0 || last == "" {
-		if err := forceClose(rest, reason); err != nil {
+		if err := bd.ForceCloseAll(rest, reason); err != nil {
 			f.dropAfterClose()
 			return Result{Released: p.Released}, failed(p.Kind, t, "close", err, ids, p.Released)
 		}
 	}
 	if last != "" {
-		if err := forceClose([]string{target}, last); err != nil {
+		if err := bd.ForceCloseAll([]string{target}, last); err != nil {
 			f.dropAfterClose()
 			return Result{Released: p.Released}, failed(p.Kind, t, "close", err, ids, p.Released)
 		}
@@ -561,7 +556,7 @@ func fence(set []bd.Bead) (f *held, blocked string, err error) {
 		if b.Status != "open" || !isHITL(b) {
 			continue
 		}
-		if err := casClaim(b.ID); err != nil {
+		if err := bd.Claim(b.ID); err != nil {
 			if errors.Is(err, bd.ErrClaimedSince) || errors.As(err, new(*bd.HeldError)) {
 				return f, b.ID, nil
 			}
@@ -586,7 +581,7 @@ func (f *held) drop() { f.dropExcept(nil) }
 // atomic and bd unclaim resets a bead to open, so a CAS'd bead a re-read finds
 // closed stays closed. A re-read that fails unclaims them all.
 func (f *held) dropAfterClose() {
-	now, err := listAll()
+	now, err := bd.ListAll()
 	if err != nil {
 		f.drop()
 		return
@@ -605,7 +600,7 @@ func (f *held) dropExcept(skip []string) {
 		if slices.Contains(skip, id) {
 			continue
 		}
-		_ = unclaim(id) // best effort: a bead that did not revert is a bd fault to surface by hand
+		_ = bd.Unclaim(id) // best effort: a bead that did not revert is a bd fault to surface by hand
 	}
 	f.release()
 }
@@ -620,7 +615,7 @@ func isHITL(b bd.Bead) bool {
 func failed(k Kind, t bd.Bead, step string, err error, tried, released []string) error {
 	attrs := append(eventlog.BeadAttrs(t), "step", step, "err", err.Error())
 	if tried != nil {
-		now, _ := listAll()
+		now, _ := bd.ListAll()
 		done := []string{}
 		for _, b := range now {
 			if !b.Unclosed() && slices.Contains(tried, b.ID) {

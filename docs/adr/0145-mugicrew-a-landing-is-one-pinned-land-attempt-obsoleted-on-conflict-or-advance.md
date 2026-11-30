@@ -3,6 +3,7 @@
 Status: Accepted (amended by ADR 0185)
 Date: 2026-10-12
 Amended by ADR 0388 (a-chart-lands-through-an-approval-carrying-a-chart-packet) (§1: a Chart's gate respawns an Approval, not a Landing, when the branch advances).
+Amended by ADR 0456 (push-is-a-third-land-strategy…) (adds the Landing outcome _push refused_: `obsolete: push refused`, holding the container on a `Push refused: <remote>` Errand).
 
 Chart mc-9kvd (Landing bead kind with pluggable landing strategies). Settles
 grilling mc-9kvd.3 on the Landing's lifecycle beyond the happy path. It builds on

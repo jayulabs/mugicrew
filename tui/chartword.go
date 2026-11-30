@@ -10,11 +10,11 @@ import (
 	"jayulabs.org/mugicrew/session"
 )
 
-// chartWord is c's Chart status word (ADR 0204 §1): the I/O-free 17-rank waterfall over
+// chartWord is c's Chart status word (ADR 0204 §1): the I/O-free 18-rank waterfall over
 // its children, shaped like rollup. Every rule is evaluated; the first match drives and the
-// rest are Also. Ranks 1–17 and the qualifiers are here.
+// rest are Also. Ranks 1–18 and the qualifiers are here.
 func (g graphData) chartWord(c *bd.Bead) rollupResult {
-	var landedL, pauseL, openL, conflictL *bd.Bead // each rule's driver bead
+	var landedL, remnantL, pauseL, openL, conflictL *bd.Bead // each rule's driver bead
 	var surveyL, hitlL, afkL, draftL *bd.Bead
 	landings, obsolete := 0, false
 	var forgeKids []bd.Bead // the Chart's Forge Reviews: a qualifier, never AFK fog (ADR 0320 (a-forge-review-surfaces…))
@@ -83,6 +83,10 @@ func (g graphData) chartWord(c *bd.Bead) rollupResult {
 				if b.HasLabel("paused:" + bd.PausedFailing) {
 					pause = "land failed"
 				}
+			}
+		case contract.KindRemnant: // the Chart's own Remnant (ADR 0434): a child of the landed Chart
+			if b.Unclosed() && remnantL == nil {
+				remnantL = &g.beads[i]
 			}
 		case contract.KindChartConflict:
 			if b.Unclosed() && conflictL == nil {
@@ -161,8 +165,9 @@ func (g graphData) chartWord(c *bd.Bead) rollupResult {
 	case bd.Paused(*c):
 		own = "paused"
 	}
-	rules := []struct{ word, why string }{ // rank 1–16; "" is no match
+	rules := []struct{ word, why string }{ // rank 1–17; "" is no match
 		{boolWord(landedL != nil && g.liveOf(c) == alive, "speccing"), "Landing " + desc(landedL, "") + ": " + closeOf(landedL) + ", Spec session holds the Chart"},
+		{boolWord(landedL != nil && remnantL != nil, "remnant"), "Landing " + desc(landedL, "") + ": " + closeOf(landedL) + ", " + desc(remnantL, "") + " still open"},
 		{boolWord(landedL != nil, "landed"), "Landing " + desc(landedL, "") + ": " + closeOf(landedL)},
 		{pause, desc(pauseL, " with "+pausedLabel(pauseL))},
 		{boolWord(openL != nil, "landing"), desc(openL, "")},
@@ -190,7 +195,7 @@ func (g graphData) chartWord(c *bd.Bead) rollupResult {
 		}
 	}
 	if r.Word == "" {
-		r.Word, r.Rank, r.Why = "idle ⚠", 17, "no rule matched"
+		r.Word, r.Rank, r.Why = "idle ⚠", 18, "no rule matched"
 	}
 	// qualifiers, in order: round N, re-land, forge review, retrying
 	if landings >= 2 {
@@ -200,8 +205,10 @@ func (g graphData) chartWord(c *bd.Bead) rollupResult {
 		r.Qualifiers = append(r.Qualifiers, "re-land")
 	}
 	r.Qualifiers = append(r.Qualifiers, forgeReviewQualifier(forgeKids)...)
-	if r.Word == "landing" && landRetrying(g.landEv[openL.ID]) {
-		r.Qualifiers = append(r.Qualifiers, "retrying")
+	if r.Word == "landing" {
+		if q := landQualifier(openL, g.landEv[openL.ID]); q != "" {
+			r.Qualifiers = append(r.Qualifiers, q)
+		}
 	}
 	return r
 }

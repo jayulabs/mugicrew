@@ -34,6 +34,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -44,7 +45,6 @@ import (
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/claudecode"
-	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
@@ -89,7 +89,7 @@ func main() {
 	loop.ClearHolds = jinbe.ClearHolds
 	luffy.ApprovalMR = luffy.MRPort{Open: jinbe.OpenApprovalMR, Draft: jinbe.ApprovalMRDraft}
 	if len(os.Args) > 1 && os.Args[1] == "hitl-hook" { // hidden: a HITL pane's Claude Code hook (ADR 0099)
-		session.HitlHook(os.Stdin, autoExitAt) // first, before anything that can fail: it always exits 0
+		session.HitlHook(os.Stdin, autoExitAt, backgroundGraceAt) // first, before anything that can fail: it always exits 0
 		return
 	}
 	if len(os.Args) == 4 && os.Args[1] == "bead-detail" { // hidden: the F10 bead pane's detail text
@@ -165,6 +165,8 @@ func main() {
 		err = runLatchMR(args[2:], os.Stdout)
 	case args[0] == "triage" && len(args) >= 2 && args[1] == "locate":
 		err = runTriageLocate(args[2:], os.Stdout)
+	case args[0] == "triage" && len(args) >= 2 && args[1] == "member":
+		err = runTriageMember(args[2:], os.Stdout)
 	case args[0] == "sequence":
 		err = runSequence(args[1:], os.Stdout)
 	case args[0] == "probe":
@@ -255,13 +257,14 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] --title T --description D  file an Errand in the Initiative of the member it is ordered against
   mugicrew intake jira <KEY>                                file a Jira work item as a Signal
   mugicrew latch jira <KEY> --blocks <bead>...             hold beads until a Jira ticket is Done
-  mugicrew latch mr <ref> --blocks <bead>...               hold beads until a GitLab merge request is merged
+  mugicrew latch mr <ref> --blocks <bead>... [--until merged|deployed:<env>]  hold beads until a GitLab merge request is merged (default) or its commit is deployed to <env>
   mugicrew signal triage <id>                               triage a Signal in an interactive session
+  mugicrew triage member <signal>  print the member section (placement, park rules) for a Signal parented by an open Initiative
   mugicrew triage locate [--signal <id>] --token <t>... --path <p>... [--json]  say whether a Signal's code is only on one live Checkpoint
   mugicrew surgery new --title T [--problem P] [--checkpoint ID]  file a Surgery on a fresh Checkpoint, or join ID
   mugicrew surgery end <surgery-id>                         end a Surgery
   mugicrew probe mr (<ref> | --branch <b>) | pipeline <ref> (<id> | --main) | landed <id> | foreign [--context <c>]  print one word of MR or pipeline state, read-only
-  mugicrew backup push                                      push the Bead Graph's unpushed commits to its backup remote
+  mugicrew backup push [--force]                            push the Bead Graph's unpushed commits to its backup remote (--force: a human's forced push)
   mugicrew checkup <bead> [--problem "<one line>"]          repair a broken bead in a Chopper session
   mugicrew checkup close <checkup> --reason "<reason>"      close a Checkup and lift its target's fence
   mugicrew remnant <remnant> drop|offshoot|respin           take a Remnant's exit: delete its refs, file one offshoot Signal, or respin it as a new Checkpoint
@@ -284,7 +287,7 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew stats [<bead>] [--spine] [--since <dur|date>] [--by crewmate|model|profile|kind|day] [--kind <kind>] [--json]  show session cost and agent time
   mugicrew transcript [--no-follow] [--session <prefix> | --last] [--no-pager] <bead>  read every session a bead ran
   mugicrew init [--prefix <p>]                              bootstrap this clone's server-mode bd store (never commits)
-  mugicrew init workspace [--land-strategy local|gitlab] [--require-initiatives <bool>] [--external-ref <bool>] [--jira-site <host>] [--context name=[repo:|path:]dir]...  write the Workspace's shared settings to .mugicrew/config.toml in a linked worktree (never commits)
+  mugicrew init workspace [--land-strategy local|push|gitlab] [--require-initiatives <bool>] [--external-ref <bool>] [--jira-site <host>] [--context name=[repo:|path:]dir]...  write the Workspace's shared settings to .mugicrew/config.toml in a linked worktree (never commits)
   mugicrew doctor                                           check the environment and Workspace are ready (read-only)
   mugicrew doctor fix                                       apply doctor's safe fixes, then re-check
   mugicrew integrate                                        squash this effort branch onto its Checkpoint
@@ -306,6 +309,17 @@ func autoExitAt(sock string) time.Duration {
 		return loop.DefaultAutoExit
 	}
 	return loop.AutoExitSetting(root).D
+}
+
+// backgroundGraceAt is hitl-hook's background_grace setting (ADR 0447 §5), resolved
+// from the pane's socket exactly as autoExitAt is; an unresolvable root is
+// loop.DefaultBackgroundGrace.
+func backgroundGraceAt(sock string) time.Duration {
+	root, err := git.RepoRootAt(session.CommonDirOfSocket(sock))
+	if err != nil {
+		return loop.DefaultBackgroundGrace
+	}
+	return loop.BackgroundGraceSetting(root).D
 }
 
 // workspaceArgs strips a leading global -C <dir> (Spec FR2), before any
@@ -336,9 +350,6 @@ func workspaceArgs(args []string) ([]string, error) {
 	return args[2:], nil
 }
 
-// graphDir resolves the Bead Graph (bd where); a var so main's tests stub it.
-var graphDir = bd.GraphDir
-
 // requireGraph is the onboarding gate (Spec FR6): a user verb (bare TUI,
 // signal new/triage, surgery new/end, checkup, upgrade, integrate, chart append|drop, loop and its start/status/stop) resolves the Bead Graph from
 // the Workspace root and refuses when none resolves. On success the graph's
@@ -356,7 +367,7 @@ func requireGraph(args []string) error {
 		args[0] == "loop" && (len(args) == 1 || args[1] == watchArg || !strings.HasPrefix(args[1], "--") || os.Getenv("BEADS_DIR") == "") ||
 		args[0] == "signal" && len(args) >= 2 && (args[1] == "new" || args[1] == "triage" || args[1] == "offshoot") ||
 		args[0] == "errand" && len(args) >= 2 && (args[1] == "new" || args[1] == "relabel") ||
-		args[0] == "triage" && len(args) >= 2 && args[1] == "locate" ||
+		args[0] == "triage" && len(args) >= 2 && (args[1] == "locate" || args[1] == "member") ||
 		args[0] == "probe" || args[0] == "backup" || args[0] == "upgrade" ||
 		args[0] == "intake" && len(args) >= 2 && args[1] == "jira" ||
 		args[0] == "latch" && len(args) >= 2 && (args[1] == "jira" || args[1] == "mr") ||
@@ -369,7 +380,7 @@ func requireGraph(args []string) error {
 	if err != nil {
 		return err
 	}
-	dir, err := graphDir(root)
+	dir, err := bd.GraphDir(root)
 	if err != nil {
 		return err
 	}
@@ -392,7 +403,7 @@ func inheritGraph() {
 		return
 	}
 	if root, err := git.RepoRoot(); err == nil {
-		if dir, err := graphDir(root); err == nil {
+		if dir, err := bd.GraphDir(root); err == nil {
 			os.Setenv("BEADS_DIR", dir)
 		}
 	}
@@ -485,6 +496,21 @@ func runLandLineage(argv []string, w io.Writer) error {
 	sha, err := git.LandLineage(argv[0])
 	if err == nil {
 		fmt.Fprintln(w, sha)
+	}
+	return lineageFailure(err)
+}
+
+// lineageFailure adds to a push refusal or kill the remote's reason and git's stderr,
+// verbatim, which their Error text leaves out (ADR 0456 §2.5: the by-hand verb prints
+// the failure and exits non-zero). Any other error passes through.
+func lineageFailure(err error) error {
+	var pr *git.PushRefused
+	var pu *git.PushUnknown
+	switch {
+	case errors.As(err, &pr):
+		return fmt.Errorf("%w\nremote's reason: %s\n%s", err, pr.Reason, pr.Stderr)
+	case errors.As(err, &pu):
+		return fmt.Errorf("%w\n%s", err, pu.Stderr)
 	}
 	return err
 }
@@ -587,7 +613,9 @@ var launchTUI = session.LaunchTUI
 // human's terminal (spec §7.2). The Signal's registry owner, Luffy (ADR 0129),
 // formats the command via the harness; this verb runs it interactively — the
 // second Launch invoker alongside the TUI. The six outcomes happen inside the
-// session, not here.
+// session, not here. Like the TUI's HITL launch it claims the Signal before it
+// writes any bd state or starts anything, and settles the claim on every exit
+// (runInteractive); a held Signal is refused.
 func runSignalTriage(argv []string) error {
 	if len(argv) != 1 {
 		return errors.New("usage: mugicrew signal triage <id>")
@@ -622,15 +650,11 @@ func triage(p dispatch.Profiled, bead bd.Bead) error {
 	if !ok {
 		return fmt.Errorf("signal triage: expected an agent command, got %T", lc)
 	}
-	// Run the session in the tree its kind routes to: a Signal triage
-	// is a leaf, so this is repo-root cwd; the setup/teardown mirrors the TUI so an
-	// in-tree kind opened here would get its worktree too. Teardown is unconditional.
-	cwd, teardown, err := resolveCwd(bead)
-	if err != nil {
-		return err
-	}
-	defer teardown()
-	return runInteractive(ac, cwd, bead, profile)
+	// The session runs in the tree its kind routes to: a Signal triage is a leaf,
+	// so this is repo-root cwd; the setup/teardown mirrors the TUI so an in-tree
+	// kind opened here would get its worktree too. runInteractive resolves it after
+	// the claim and the leftover-Drafts delete; teardown is unconditional.
+	return runInteractive(ac, func() (string, func(), error) { return resolveCwd(bead) }, bead, profile)
 }
 
 // runInteractive execs a launch command in the human's TTY (their shell supplies
@@ -638,20 +662,40 @@ func triage(p dispatch.Profiled, bead bd.Bead) error {
 // verb (spec §7.2). Thin wiring over os/exec — the argv is composed and tested in
 // the harness; this only sets the cwd and hands the process the terminal. Like the
 // TUI launch, it brackets the session with hitl.launched / hitl.exited (Spec FR29)
-// — events go to the log file, never the TTY streams — and ends it
-// like hitl-run: a dead run's leftover Drafts are deleted before the launch, and a
-// clean exit publishes the session's Drafts (ADR 0059 §4, §6). A failed exit keeps
-// them; the next launch deletes them. The profile's env (ac.Env) goes on top of
-// ours, never into argv, and a named profile ("" = the built-in) is on hitl.*.
-func runInteractive(ac contract.AgentCommand, cwd string, b bd.Bead, profile string) error {
+// — events go to the log file, never the TTY streams — and ends it like hitl-run:
+// a dead run's leftover Drafts are deleted before the launch, and a clean exit
+// publishes the session's Drafts (ADR 0059 §4, §6). A failed exit keeps them; the
+// next launch deletes them. It claims the Signal first, as the TUI launch does
+// (bd.Claim, ADR 0052), so every Signal site the session reaches runs under its
+// claim: a held Signal (another actor's, or already in_progress under this one)
+// is refused with nothing deleted or launched. Every exit after the claim settles
+// it (settleTriage), a failed exit too: unlike hitl-run there is no pane to
+// resume, so a kept claim would only block the next launch. The profile's env
+// (ac.Env) goes on top of ours, never into argv, and a named profile ("" = the
+// built-in) is on hitl.*.
+func runInteractive(ac contract.AgentCommand, resolve func() (string, func(), error), b bd.Bead, profile string) (err error) {
 	if len(ac.Argv) == 0 {
 		return errors.New("launch command has empty argv")
 	}
-	// ponytail: deletes by creator, so a still-resumable tmux session on the same
-	// Signal loses its Drafts too; guard on session.Sessions() if both ever coexist.
-	if err := dropDrafts(b); err != nil {
+	if cerr := eventlog.RecordClaim(b, "claim.taken", bd.Claim(b.ID)); cerr != nil {
+		var held *bd.HeldError
+		switch {
+		case errors.As(cerr, &held):
+			return fmt.Errorf("%s is claimed by %s — not launched; drop its session, or run: bd unclaim %s --force once %s is gone", b.ID, held.Holder, b.ID, held.Holder)
+		case errors.Is(cerr, bd.ErrClaimedSince):
+			return fmt.Errorf("%s is already in_progress under this actor (a live TUI session, or a stranded claim) — not launched; drop its session, or run: bd unclaim %s", b.ID, b.ID)
+		}
+		return fmt.Errorf("claim: %w", cerr)
+	}
+	defer func() { err = errors.Join(err, settleTriage(b)) }()
+	if err := dropDrafts(b, bd.UnderClaim(b.ID)); err != nil {
 		return err
 	}
+	cwd, teardown, err := resolve()
+	if err != nil {
+		return err
+	}
+	defer teardown()
 	cmd := exec.Command(ac.Argv[0], ac.Argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -670,7 +714,7 @@ func runInteractive(ac contract.AgentCommand, cwd string, b bd.Bead, profile str
 	}
 	slog.Info("hitl.launched", attrs...)
 	readCost := claudecode.MeterCost(ac.SessionID)
-	err := interactiveExec(cmd)
+	err = interactiveExec(cmd)
 	metered := readCost()
 	cost, follow := session.Handoff(attrs, metered, spawnFollower)
 	if err == nil {
@@ -679,6 +723,23 @@ func runInteractive(ac contract.AgentCommand, cwd string, b bd.Bead, profile str
 	follow()
 	eventlog.RecordHitlExited(append(attrs, cost...), err)
 	return err
+}
+
+// settleTriage releases the claim runInteractive took, only while the Signal is
+// still in_progress: a Signal the publish (or the session) closed is left alone.
+// It reproduces hitl-run's Signal settle (session's settle also covers kinds that
+// don't apply here) and records claim.released. A Signal already out of
+// in_progress records nothing, so a claim.taken with no claim.released means
+// the publish (or the session) closed the Signal.
+func settleTriage(b bd.Bead) error {
+	cur, err := bd.Show(b.ID)
+	if err != nil {
+		return eventlog.RecordClaim(b, "claim.released", err)
+	}
+	if cur.Status != "in_progress" {
+		return nil
+	}
+	return eventlog.RecordClaim(b, "claim.released", bd.Unclaim(b.ID))
 }
 
 // spawnFollower is session.SpawnFollower; a var so tests spawn nothing.
@@ -915,7 +976,7 @@ func runLoopStart(path, common string, watch bool, w io.Writer) error {
 	}
 	// The child's loop.Run refuses too, but only after the parent has reported
 	// started; refuse here so the human sees it (ADR 0355).
-	if err := refuseLegacyTasks("."); err != nil {
+	if err := bd.RefuseLegacyTasks(""); err != nil {
 		return err
 	}
 	m, bin, err := launchBuild(path, common, watch)
@@ -943,9 +1004,6 @@ func runLoopStart(path, common string, watch bool, w io.Writer) error {
 	}
 	return fmt.Errorf("loop (pid %d) has not taken the lock after %s and may still be starting; see %s", pid, startWait, outPath)
 }
-
-// refuseLegacyTasks is loop start's legacy-bead check; a var so tests stub it.
-var refuseLegacyTasks = bd.RefuseLegacyTasks
 
 // cancelLoop sends the cancel signal to a stop-draining loop; a var so tests observe it.
 var cancelLoop = func(pid int) error { return syscall.Kill(pid, syscall.SIGUSR1) }
@@ -1828,20 +1886,12 @@ var readInitiatives = func() cfglayer.Initiatives {
 	return cfglayer.InitiativesSetting(root)
 }
 
-// Seams over the bd legs of the latch verb, swapped by the CLI tests.
-var (
-	showBead   = bd.Show
-	latchOf    = bd.LatchOf
-	newLatch   = bd.NewLatch
-	blocksEdge = bd.Blocks
-)
-
 // checkLatchTargets refuses a --blocks target that does not exist or is an
 // Initiative: blocking one would freeze every member Errand through bd's block
 // cascade, so the Latch belongs on the member actually waiting (Spec FR32).
 func checkLatchTargets(verb, typed string, blocks []string) error {
 	for _, id := range blocks {
-		b, err := showBead(id)
+		b, err := bd.Show(id)
 		if err != nil {
 			return fmt.Errorf("latch %s %s: no bead %s to block: %w", verb, typed, id, err)
 		}
@@ -1890,22 +1940,24 @@ func runLatchJira(argv []string, w io.Writer) error {
 		return nil
 	}
 	ref := bd.JiraLatchRefPrefix + it.Key
-	latch, found, err := latchOf(ref)
+	latch, found, err := bd.LatchOf(ref)
 	if err != nil {
 		return fmt.Errorf("latch jira %s: %w", typed, err)
 	}
 	id := latch.ID
-	if !found { // born blocking every target in the one create
+	if !found { // born blocking every target in the one create, under the land lock
 		body := fmt.Sprintf("Watches: jira %[1]s\nhttps://%[2]s/browse/%[1]s\n\n%[3]s", it.Key, site, it.Summary)
-		id, err = newLatch("Jira "+it.Key+" is done", body, ref, *draftedBy, blocks)
+		id, found, err = bd.NewLatch("Jira "+it.Key+" is done", body, ref, *draftedBy, blocks)
 		if err != nil {
 			return fmt.Errorf("latch jira %s: %w", typed, err)
 		}
-		fmt.Fprintln(w, id)
-		return nil
+		if !found { // filed with its edges
+			fmt.Fprintln(w, id)
+			return nil
+		}
 	}
 	for _, target := range blocks {
-		if err := blocksEdge(target, id); err != nil {
+		if err := bd.Blocks(target, id); err != nil {
 			return fmt.Errorf("latch jira %s: filed %s but could not make it block %s: %w", typed, id, target, err)
 		}
 	}
@@ -1916,22 +1968,52 @@ func runLatchJira(argv []string, w io.Writer) error {
 // getMR is forge.GetMR, indirected so the CLI tests fake the Forge read.
 var getMR = forge.GetMR
 
+// Seams over the Forge reads of a deploy-reach latch, swapped by the CLI tests.
+var (
+	environmentID  = forge.EnvironmentID
+	deployedSHA    = forge.DeployedSHA
+	landedCommit   = forge.LandedCommit
+	deployContains = forge.Contains
+)
+
+// parseLatchUntil reads --until: "" or "merged" is the default (env ""), and
+// "deployed:<env>" names a non-empty environment without whitespace.
+func parseLatchUntil(until, usage string) (env string, err error) {
+	if until == "" || until == "merged" {
+		return "", nil
+	}
+	env, ok := strings.CutPrefix(until, "deployed:")
+	if !ok || env == "" {
+		return "", errors.New(usage)
+	}
+	if strings.ContainsFunc(env, unicode.IsSpace) {
+		return "", fmt.Errorf("latch mr: --until environment %q contains whitespace; the Watches: line is one token per field", env)
+	}
+	return env, nil
+}
+
 // runLatchMR files (or reuses) the one latch for a GitLab merge request and makes
 // it block each --blocks bead, as runLatchJira does for a Jira key. The MR is read
-// once, here; Brook re-reads it from the Watches: line.
+// once, here; Brook re-reads it from the Watches: line. --until deployed:<env>
+// files a deploy-reach latch that waits for the MR's landed commit to reach <env>.
 func runLatchMR(argv []string, w io.Writer) error {
-	const usage = "usage: mugicrew latch mr <ref> --blocks <bead> [--blocks <bead>...] [--drafted-by <bead>]"
+	const usage = "usage: mugicrew latch mr <ref> --blocks <bead> [--blocks <bead>...] [--until merged|deployed:<env>] [--drafted-by <bead>]"
 	fs := flag.NewFlagSet("latch mr", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // main prints the error once
 	var blocks []string
 	fs.Func("blocks", "bead the latch blocks (repeatable)", func(v string) error { blocks = append(blocks, v); return nil })
 	draftedBy := fs.String("drafted-by", "", "file the latch as this bead's Draft")
+	until := fs.String("until", "", "merged (default) or deployed:<env>")
 	if len(argv) == 0 || strings.HasPrefix(argv[0], "-") {
 		return errors.New(usage)
 	}
 	typed := argv[0]
 	if err := fs.Parse(argv[1:]); err != nil || fs.NArg() != 0 || len(blocks) == 0 {
 		return errors.New(usage)
+	}
+	env, err := parseLatchUntil(*until, usage)
+	if err != nil {
+		return err
 	}
 	if err := checkLatchTargets("mr", typed, blocks); err != nil {
 		return err
@@ -1954,41 +2036,77 @@ func runLatchMR(argv []string, w io.Writer) error {
 		return fmt.Errorf("latch mr %s: %w; check the ref and 'glab auth status --hostname %s'", typed, err, proj.Host)
 	}
 	disp := fmt.Sprintf("%s!%d", proj.Path(), iid)
-	switch mr.State {
-	case forge.StateMerged:
-		fmt.Fprintf(w, "%s is already merged; no latch filed\n", disp)
-		return nil
-	case forge.StateOpened:
-	default:
-		return fmt.Errorf("latch mr %s: %s is %s, not merged; reopen it or block on another MR", typed, disp, mr.State)
-	}
 	canon := forge.MRCanonical(proj, iid)
 	ref := bd.MRLatchRefPrefix + canon
-	latch, found, err := latchOf(ref)
+	title := "MR " + disp + " is merged"
+	body := fmt.Sprintf("Watches: mr %s\n%s\n\n%s", canon, mr.WebURL, mr.Title)
+	switch {
+	case env != "":
+		if mr.State != forge.StateMerged && mr.State != forge.StateOpened {
+			return fmt.Errorf("latch mr %s: %s is %s, not merged; reopen it or block on another MR", typed, disp, mr.State)
+		}
+		envID, found, err := environmentID(proj, env)
+		if err != nil {
+			return fmt.Errorf("latch mr %s: read environment %q: %w", typed, env, err)
+		}
+		if !found {
+			return fmt.Errorf("latch mr %s: no environment %q in project %s", typed, env, proj.Path())
+		}
+		if mr.State == forge.StateMerged {
+			landed, unnamed, err := landedCommit(proj, mr)
+			if err != nil {
+				return fmt.Errorf("latch mr %s: read landed commit: %w", typed, err)
+			}
+			if unnamed != nil {
+				return fmt.Errorf("latch mr %s: %s", typed, unnamed.Note(disp))
+			}
+			deployed, err := deployedSHA(proj, envID)
+			if err != nil {
+				return fmt.Errorf("latch mr %s: read environment %q: %w", typed, env, err)
+			}
+			if deployed != "" {
+				in, err := deployContains(proj, landed, deployed)
+				if err != nil {
+					return fmt.Errorf("latch mr %s: read containment in %q: %w", typed, env, err)
+				}
+				if in {
+					fmt.Fprintf(w, "%s already in %s; no latch filed\n", disp, env)
+					return nil
+				}
+			}
+		}
+		ref += "@deployed:" + env
+		title = fmt.Sprintf("MR %s is in %s", disp, env)
+		body = fmt.Sprintf("Watches: mr %s deployed:%s\nEnvironment: %d\n%s\n\n%s", canon, env, envID, mr.WebURL, mr.Title)
+	case mr.State == forge.StateMerged:
+		fmt.Fprintf(w, "%s is already merged; no latch filed\n", disp)
+		return nil
+	case mr.State != forge.StateOpened:
+		return fmt.Errorf("latch mr %s: %s is %s, not merged; reopen it or block on another MR", typed, disp, mr.State)
+	}
+	latch, found, err := bd.LatchOf(ref)
 	if err != nil {
 		return fmt.Errorf("latch mr %s: %w", typed, err)
 	}
 	id := latch.ID
-	if !found { // born blocking every target in the one create
-		body := fmt.Sprintf("Watches: mr %s\n%s\n\n%s", canon, mr.WebURL, mr.Title)
-		id, err = newLatch("MR "+disp+" is merged", body, ref, *draftedBy, blocks)
+	if !found { // born blocking every target in the one create, under the land lock
+		id, found, err = bd.NewLatch(title, body, ref, *draftedBy, blocks)
 		if err != nil {
 			return fmt.Errorf("latch mr %s: %w", typed, err)
 		}
-		fmt.Fprintln(w, id)
-		return nil
+		if !found { // filed with its edges
+			fmt.Fprintln(w, id)
+			return nil
+		}
 	}
 	for _, target := range blocks {
-		if err := blocksEdge(target, id); err != nil {
+		if err := bd.Blocks(target, id); err != nil {
 			return fmt.Errorf("latch mr %s: filed %s but could not make it block %s: %w", typed, id, target, err)
 		}
 	}
 	fmt.Fprintln(w, id)
 	return nil
 }
-
-// newSurgeryOn is bd.NewSurgeryOn, indirected so the CLI tests fake bd's children reads.
-var newSurgeryOn = bd.NewSurgeryOn
 
 // runSurgeryNew files a Surgery and its own Checkpoint (Spec D3), or with
 // --checkpoint joins an existing one (Spec D5), and prints the Surgery id. It
@@ -2007,14 +2125,14 @@ func runSurgeryNew(argv []string) error {
 	}
 
 	if *checkpoint != "" {
-		id, err := newSurgeryOn(*checkpoint, *title, *problem)
+		id, err := bd.NewSurgeryOnUnder(*checkpoint, *title, *problem, bd.AcceptedRace("0459", "3: surgery joins checkpoint"))
 		if err != nil {
 			return fmt.Errorf("surgery new: %w", err)
 		}
 		fmt.Println(id)
 		return nil
 	}
-	id, cp, err := bd.NewSurgery(*title, *problem, *initiative, readInitiatives().Required)
+	id, cp, err := bd.NewSurgeryUnder(*title, *problem, *initiative, readInitiatives().Required, bd.AcceptedRace("0459", "3: surgery fresh checkpoint"))
 	if err != nil {
 		if id != "" || cp != "" {
 			return fmt.Errorf("surgery new: filed Checkpoint %q, Surgery %q before: %w", cp, id, err)
@@ -2069,7 +2187,7 @@ func runIntegrate(argv []string) int {
 			owner := b
 			if d, rerr := route.Route(b); rerr == nil {
 				if _, cid := git.ParseBranchName(d.Container); cid != "" {
-					if c, serr := contexts.ShowBead(cid); serr == nil {
+					if c, serr := bd.Show(cid); serr == nil {
 						owner = c
 					}
 				}
@@ -2099,27 +2217,18 @@ func kidDirs(kids []session.Child) string {
 	return strings.Join(dirs, ", ")
 }
 
-// editChart is the locked Chart-body edit, a var so the CLI's tests stub it.
-var editChart = bd.EditChartBody
-
-// finishChart is the guarded no-fog stamp, a var so the CLI's tests stub it.
-var finishChart = bd.FinishChart
-
 // runChart is `mugicrew chart append|drop <chart> <section> <line>` (Spec D9):
 // a defog session's one-line Chart-body edit under the land lock, or
 // `mugicrew chart finish <chart> --survey <survey>`: a no-fog Survey's stamp.
 func runChart(argv []string) error {
 	if len(argv) == 4 && argv[0] == "finish" && argv[2] == "--survey" {
-		return finishChart(argv[1], argv[3])
+		return bd.FinishChart(argv[1], argv[3])
 	}
 	if len(argv) != 4 || argv[0] != "append" && argv[0] != "drop" {
 		return errors.New("usage: mugicrew chart append|drop <chart-id> <section> <line> | mugicrew chart finish <chart-id> --survey <survey-id>")
 	}
-	return editChart(argv[1], argv[2], argv[3], argv[0] == "drop")
+	return bd.EditChartBody(argv[1], argv[2], argv[3], argv[0] == "drop")
 }
-
-// reworkApproval is the Approval rework act, a var so the CLI's tests stub it.
-var reworkApproval = bd.ReworkApproval
 
 // runApproval is `mugicrew approval rework <approval> --critique <file>...`
 // (a Checkpoint's) or `--grilling <file>... --research <file>...` (a Chart's)
@@ -2138,7 +2247,7 @@ func runApproval(argv []string, out io.Writer) error {
 	if err := fs.Parse(argv[2:]); err != nil || fs.NArg() != 0 || argv[1] == "" || strings.HasPrefix(argv[1], "-") {
 		return errors.New(usage)
 	}
-	ids, err := reworkApproval(argv[1], critiques, grillings, research)
+	ids, err := bd.ReworkApproval(argv[1], critiques, grillings, research)
 	if err != nil {
 		return err
 	}
@@ -2152,14 +2261,11 @@ type stringList []string
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
-// withdrawChain, cancelInitiative, adoptChain, releaseChain and
-// initiativeSessions are the guarded acts and the session table, vars so the
-// CLI's tests stub them.
+// withdrawChain, cancelInitiative and initiativeSessions are the guarded acts
+// and the session table, vars so the CLI's tests stub them.
 var (
 	withdrawChain      = withdraw.Withdraw
 	cancelInitiative   = withdraw.Cancel
-	adoptChain         = bd.AdoptChain
-	releaseChain       = bd.ReleaseChain
 	initiativeSessions = session.Sessions
 )
 
@@ -2187,18 +2293,6 @@ func runWithdraw(argv []string) error {
 	return err
 }
 
-// retireBead is the reason-first supersede door (a var so a test fakes the graph).
-var retireBead = bd.Retire
-
-// carryBeads is runDuplicate's carry seam (a var so a test fakes the graph).
-var carryBeads = bd.Carry
-
-// liveHeadOf and endedSkips are runDuplicate's live-head and release seams.
-var (
-	liveHeadOf = bd.LiveHead
-	endedSkips = bd.EndedSkips
-)
-
 // runDuplicate is `mugicrew duplicate <dup> <original>`: the duplicate closes
 // duplicate: <original> and gains the supersedes edge (ADR 0399). While the duplicate
 // is unclosed it first carries its blocks, conditional-blocks and open Latch
@@ -2214,7 +2308,7 @@ func runDuplicate(argv []string, out io.Writer) error {
 	if dup == original {
 		return fmt.Errorf("mugicrew duplicate: %s cannot duplicate itself", dup)
 	}
-	d, err := showBead(dup)
+	d, err := bd.Show(dup)
 	if err != nil {
 		return err
 	}
@@ -2225,16 +2319,16 @@ func runDuplicate(argv []string, out io.Writer) error {
 		released []bd.CarrySkip
 	)
 	if d.Unclosed() {
-		h, found, err := liveHeadOf(original)
+		h, found, err := bd.LiveHead(original)
 		if err != nil {
 			return err
 		}
 		var cerr error
 		if found {
 			head = h
-			moved, skipped, cerr = carryBeads(dup, head)
+			moved, skipped, cerr = bd.Carry(dup, head)
 		} else {
-			if released, err = endedSkips(dup); err != nil {
+			if released, err = bd.EndedSkips(dup); err != nil {
 				return err
 			}
 			skipped = released
@@ -2243,7 +2337,7 @@ func runDuplicate(argv []string, out io.Writer) error {
 			return err
 		}
 	}
-	if err := retireBead(dup, original, bd.DuplicateReason+" "+original); err != nil {
+	if err := bd.Retire(dup, original, bd.DuplicateReason+" "+original); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "duplicate", dup+": closed duplicate of", original)
@@ -2256,9 +2350,6 @@ func runDuplicate(argv []string, out io.Writer) error {
 	return nil
 }
 
-// obsoleteBead is the obsolete door (a var so a test fakes the graph).
-var obsoleteBead = bd.Obsolete
-
 // runObsolete is `mugicrew obsolete <bead> --by <decider>`: a deciding session closes
 // the defog bead its decision made moot, obsolete: <decider>, writing nothing else.
 func runObsolete(argv []string, out io.Writer) error {
@@ -2267,15 +2358,12 @@ func runObsolete(argv []string, out io.Writer) error {
 		return errors.New(usage)
 	}
 	target, decider := argv[0], argv[2]
-	if err := obsoleteBead(target, decider); err != nil {
+	if err := bd.Obsolete(target, decider); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "obsolete", target+": closed, made moot by", decider)
 	return nil
 }
-
-// supersedeBead is the supersede door (a var so a test fakes the graph).
-var supersedeBead = bd.SupersedeDefog
 
 // runSupersede is `mugicrew supersede <bead> --with <new>`: a deciding session closes
 // the defog bead whose question moved to <new>, superseded: <new>, with the supersedes edge.
@@ -2285,7 +2373,7 @@ func runSupersede(argv []string, out io.Writer) error {
 		return errors.New(usage)
 	}
 	target, with := argv[0], argv[2]
-	if err := supersedeBead(target, with); err != nil {
+	if err := bd.SupersedeDefog(target, with); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "superseded", target+": closed, replaced by", with)
@@ -2342,9 +2430,9 @@ func runInitiative(argv []string) error {
 	const usage = "usage: mugicrew initiative cancel <initiative> --why <text> [--release <head>]... [--discard] | withdraw <head> [--discard] | adopt <head> <initiative> | release <head>"
 	switch {
 	case len(argv) == 3 && argv[0] == "adopt":
-		return adoptChain(argv[1], argv[2])
+		return bd.AdoptChainUnder(argv[1], argv[2], bd.AcceptedRace("0459", "3: initiative adopt"))
 	case len(argv) == 2 && argv[0] == "release":
-		return releaseChain(argv[1])
+		return bd.ReleaseChainUnder(argv[1], bd.AcceptedRace("0459", "3: initiative release"))
 	case len(argv) > 0 && argv[0] == "withdraw":
 		return runWithdraw(argv[1:])
 	case len(argv) < 2 || argv[0] != "cancel":

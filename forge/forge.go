@@ -160,6 +160,7 @@ type MR struct {
 	UserNotesCount      int       `json:"user_notes_count"` // gates the discussions read (Spec FR 22)
 	HeadPipeline        *Pipeline `json:"head_pipeline"`
 	SHA                 string    `json:"sha"` // the source branch's current head
+	TargetBranch        string    `json:"target_branch"`
 	WebURL              string    `json:"web_url"`
 	Author              struct {
 		Username string `json:"username"`
@@ -644,4 +645,129 @@ func CloseOpenMR(p Project, branch string, find func(Project, string) (*MR, erro
 		return 0, err
 	}
 	return mr.IID, close(p, mr.IID)
+}
+
+// Typed outcomes of a merge base read, apart from ErrNotFound (an environment's 404).
+var (
+	ErrUnknownRef       = errors.New("forge: unknown ref")
+	ErrNoCommonAncestor = errors.New("forge: no common ancestor")
+)
+
+// EnvironmentID is the id of the environment named name (exact match), or
+// found=false when the project has none by that name: an answer, not an error.
+func EnvironmentID(p Project, name string) (id int, found bool, err error) {
+	body, err := call(p, "GET", "environments?"+url.Values{"name": {name}}.Encode(), "")
+	if err != nil {
+		return 0, false, err
+	}
+	var envs []struct {
+		ID   int    `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &envs); err != nil {
+		return 0, false, fmt.Errorf("forge: decode environment list: %w", err)
+	}
+	for _, e := range envs {
+		if e.Name == name {
+			return e.ID, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// DeployedSHA is the sha of environment id's latest successful deployment, "" when
+// it has none yet (last_deployment absent or null). ErrNotFound when the environment is gone.
+func DeployedSHA(p Project, id int) (string, error) {
+	body, err := call(p, "GET", fmt.Sprintf("environments/%d", id), "")
+	if err != nil {
+		return "", err
+	}
+	var env struct {
+		LastDeployment *struct {
+			SHA string `json:"sha"`
+		} `json:"last_deployment"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return "", fmt.Errorf("forge: decode environment: %w", err)
+	}
+	if env.LastDeployment == nil {
+		return "", nil
+	}
+	return env.LastDeployment.SHA, nil
+}
+
+// MergeBase is the id of the common ancestor of refs a and b (SHAs or a branch).
+// ErrUnknownRef on a 400, ErrNoCommonAncestor on a 404.
+func MergeBase(p Project, a, b string) (string, error) {
+	q := url.Values{"refs[]": {a, b}}
+	body, err := call(p, "GET", "repository/merge_base?"+q.Encode(), "")
+	var fe *Error
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return "", fmt.Errorf("%w: %s and %s", ErrNoCommonAncestor, a, b)
+	case errors.As(err, &fe) && fe.Status == 400:
+		return "", fmt.Errorf("%w: %s", ErrUnknownRef, fe.Msg)
+	case err != nil:
+		return "", err
+	}
+	var c struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &c); err != nil {
+		return "", fmt.Errorf("forge: decode merge base of %s and %s: %w", a, b, err)
+	}
+	if c.ID == "" {
+		return "", fmt.Errorf("forge: merge base of %s and %s has no id", a, b)
+	}
+	return c.ID, nil
+}
+
+// LandedCommit is a merged MR's commit on its target branch: the squash sha, else
+// the merge sha, else (fast-forward without squash) the MR's head sha when it is on
+// the target branch. Exactly one of sha, unnamed and err is meaningful: unnamed is
+// non-nil when the commit cannot be named; err when a read failed (never unnamed).
+func LandedCommit(p Project, mr *MR) (sha string, unnamed *UnnamedLanding, err error) {
+	if mr.SquashCommitSHA != "" {
+		return mr.SquashCommitSHA, nil, nil
+	}
+	if mr.MergeCommitSHA != "" {
+		return mr.MergeCommitSHA, nil, nil
+	}
+	if mr.SHA == "" || mr.TargetBranch == "" {
+		return "", nil, fmt.Errorf("forge: merged mr read carries no head sha or target branch (sha %q, target %q)", mr.SHA, mr.TargetBranch)
+	}
+	base, err := MergeBase(p, mr.SHA, mr.TargetBranch)
+	if err != nil {
+		return "", nil, err
+	}
+	if base == mr.SHA {
+		return mr.SHA, nil, nil
+	}
+	return "", &UnnamedLanding{HeadSHA: mr.SHA, TargetBranch: mr.TargetBranch}, nil
+}
+
+// UnnamedLanding says a merged MR's landed commit cannot be named.
+type UnnamedLanding struct{ HeadSHA, TargetBranch string }
+
+// Note is the one sentence for such an MR (disp is its path!iid), shared by filing and the check.
+func (u UnnamedLanding) Note(disp string) string {
+	return fmt.Sprintf("mr %s was fast-forward merged without a squash or merge commit, and its head %s is not on %s: mugicrew can't tell which commit it landed", disp, ShortSHA(u.HeadSHA), u.TargetBranch)
+}
+
+// ShortSHA is the 8-character prefix of a sha.
+func ShortSHA(sha string) string {
+	if len(sha) > 8 {
+		return sha[:8]
+	}
+	return sha
+}
+
+// Contains reports whether landed is in deployed's history: the merge base of the
+// two is landed. Git ancestry, not sha equality. A 400/404 is an error, never false.
+func Contains(p Project, landed, deployed string) (bool, error) {
+	base, err := MergeBase(p, landed, deployed)
+	if err != nil {
+		return false, err
+	}
+	return base == landed, nil
 }

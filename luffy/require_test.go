@@ -6,17 +6,24 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 )
 
-func stubRequire(t *testing.T, on bool, parent string, inis ...bd.Bead) {
+// stubRequire sets the Require Initiatives setting and the launched Signal's parent,
+// over a fresh bdtest graph holding the Signal, a Chart and beads (which may replace the Signal).
+func stubRequire(t *testing.T, on bool, parent string, beads ...bd.Bead) *bdtest.Fake {
+	t.Helper()
+	f := bdtest.New(t, append([]bd.Bead{{ID: "ws-sig", Kind: contract.KindSignal, Parent: parent}, {ID: "ws-chart", Kind: contract.KindChart}}, beads...)...)
+	setRequire(t, f, on, parent)
+	return f
+}
+
+// setRequire is stubRequire's setting and Signal parent, over the graph f.
+func setRequire(t *testing.T, f *bdtest.Fake, on bool, parent string) {
 	t.Helper()
 	swap(t, &initiativesSetting, func() cfglayer.Initiatives { return cfglayer.Initiatives{Required: on} })
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindSignal, Parent: parent}, nil
-	})
-	all := append([]bd.Bead{{ID: "ws-chart", Kind: contract.KindChart}}, inis...)
-	swap(t, &listAll, func() ([]bd.Bead, error) { return all, nil })
+	f.Mutate("ws-sig", func(b *bd.Bead) { b.Parent = parent })
 }
 
 func launchPrompt(t *testing.T) string {
@@ -50,10 +57,13 @@ func TestTriagePromptRequireInitiatives(t *testing.T) {
 	if !ok {
 		t.Fatal("the section must be appended")
 	}
-	for _, want := range []string{"## Require Initiatives", "ws-a — A", "A done.", "ws-b — B", "B done.", "mugicrew initiative adopt ws-sig <initiativeID>", "REJECT; (d) DUPLICATE; (e) REROUTE"} {
+	for _, want := range []string{"## Require Initiatives", "ws-a — A", "A done.", "ws-b — B", "B done.", "mugicrew initiative adopt ws-sig <initiativeID>", "REJECT; (d) DUPLICATE; (e) REROUTE", "mugicrew triage member ws-sig", "mugicrew triage locate", "place the Signal as the verb's output says, then take the outcome that placement leaves"} {
 		if !strings.Contains(rest, want) {
 			t.Errorf("section missing %q:\n%s", want, rest)
 		}
+	}
+	if strings.Contains(rest, "then ACCEPT or FAST LANE as usual") {
+		t.Error("outcome (a) must put placement before the outcome")
 	}
 	if strings.Contains(rest, "ws-c") || strings.Contains(rest, "ws-chart") {
 		t.Error("only open Initiatives are listed")
@@ -72,7 +82,6 @@ func TestTriagePromptRequireComposesWithAdoptionAndJira(t *testing.T) {
 }
 
 func TestReconcileRequireInitiativesRefusesUnparented(t *testing.T) {
-	stubInitiative(t)
 	for _, leg := range []string{"accept", "fastlane"} {
 		g := stubSignalSeams(t)
 		swap(t, &initiativesSetting, func() cfglayer.Initiatives { return cfglayer.Initiatives{Required: true} })
@@ -86,8 +95,8 @@ func TestReconcileRequireInitiativesRefusesUnparented(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "mugicrew initiative adopt") || !strings.Contains(err.Error(), openSignal().ID) {
 			t.Fatalf("%s: unparented must be refused naming adopt, got %v", leg, err)
 		}
-		if g.spawns != 0 || g.anchors != 0 || len(g.cuts) != 0 || len(g.seq) != 0 {
-			t.Errorf("%s: refusal must write nothing: %+v", leg, g)
+		if len(g.spawned()) != 0 || len(g.cuts) != 0 {
+			t.Errorf("%s: refusal must write nothing: spawned=%d cuts=%v", leg, len(g.spawned()), g.cuts)
 		}
 		member := openSignal()
 		member.Parent = "ws-init"
@@ -98,16 +107,15 @@ func TestReconcileRequireInitiativesRefusesUnparented(t *testing.T) {
 }
 
 func TestReconcileRequireInitiativesRerunConverges(t *testing.T) {
-	stubInitiative(t)
 	g := stubSignalSeams(t)
 	swap(t, &initiativesSetting, func() cfglayer.Initiatives { return cfglayer.Initiatives{Required: true} })
-	g.succ[contract.KindChart] = "ws-chart"
+	g.setSucc(contract.KindChart, "ws-chart")
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Errorf("charted before the switch must converge: %v", err)
 	}
 	g = stubSignalSeams(t)
 	swap(t, &initiativesSetting, func() cfglayer.Initiatives { return cfglayer.Initiatives{Required: true} })
-	g.succ[contract.KindSpec] = "ws-spec"
+	g.setSucc(contract.KindSpec, "ws-spec")
 	if err := reconcileSignal(openSignal(), ""); err != nil {
 		t.Errorf("fast-laned before the switch must converge: %v", err)
 	}
@@ -148,10 +156,10 @@ func TestSeedInitiativeRefResolution(t *testing.T) {
 		g := stubSignalSeams(t)
 		swap(t, &initiativesSetting, func() cfglayer.Initiatives { return cfglayer.Initiatives{Required: true, ExternalRef: tc.on} })
 		err := SeedInitiative(tc.sig, "", "body", tc.flag)
-		if (err != nil) != tc.fails || g.spawns != btoi(!tc.fails) {
-			t.Errorf("%s: err=%v spawns=%d", tc.name, err, g.spawns)
+		if n := len(g.spawned()); (err != nil) != tc.fails || n != btoi(!tc.fails) {
+			t.Errorf("%s: err=%v spawned=%d", tc.name, err, n)
 		}
-		if got := g.bodies["ws-initiative"].ExternalRef; got != tc.want {
+		if got := g.spawnedOf(contract.KindInitiative).ExternalRef; got != tc.want {
 			t.Errorf("%s: ref = %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -168,16 +176,12 @@ func btoi(b bool) int {
 // write; the Signal's own spawned Initiative is not a clash, so a re-run passes.
 func TestSeedInitiativeRefUniqueness(t *testing.T) {
 	g := stubSignalSeams(t)
-	var asked string
-	swap(t, &initiativesByRef, func(r string) ([]bd.Bead, error) {
-		asked = r
-		return []bd.Bead{{ID: "ws-old", Kind: contract.KindInitiative, Status: "closed"}}, nil
-	})
+	g.seed(bd.Bead{ID: "ws-old", Kind: contract.KindInitiative, Status: "closed", ExternalRef: "PROJ-1"})
 	err := SeedInitiative(openSignal(), "", "body", "PROJ-1")
-	if err == nil || !strings.Contains(err.Error(), "ws-old") || g.spawns != 0 || asked != "PROJ-1" {
-		t.Fatalf("err=%v spawns=%d asked=%q, want a refusal naming ws-old", err, g.spawns, asked)
+	if n := len(g.spawned()); err == nil || !strings.Contains(err.Error(), "ws-old") || n != 0 {
+		t.Fatalf("err=%v spawned=%d, want a refusal naming ws-old", err, n)
 	}
-	g.succ[contract.KindInitiative] = "ws-old" // the Signal's own Initiative
+	g.f.Mutate("ws-old", func(b *bd.Bead) { b.CausedBy = "ws-sig" }) // the Signal's own Initiative
 	if err := SeedInitiative(openSignal(), "", "body", "PROJ-1"); err != nil {
 		t.Errorf("re-run: %v", err)
 	}

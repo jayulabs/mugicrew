@@ -293,10 +293,16 @@ func SpawnDiscoveredIfAbsent(originID, predID string, s Successor) (id string, c
 }
 
 // SpawnOffshootSignalIfAbsent files a Signal discovered-from originID, placed in the
-// origin's open Initiative as `signal offshoot` would place it (see createLoopOffshoot),
+// origin's open Initiative as `signal offshoot` would place it (see CreateLoopOffshootUnder),
 // unless one (any status) already is: external work found mid-run, gated by intake
 // like any other (idempotent, so a re-run of the finding bead files it once).
 func SpawnOffshootSignalIfAbsent(originID, title, body string) (id string, created bool, err error) {
+	return SpawnOffshootSignalUnder(originID, title, body, nil)
+}
+
+// SpawnOffshootSignalUnder is SpawnOffshootSignalIfAbsent with the create's Serializer
+// (nami passes UnderClaim(<the Chart>)); a nil s is the unserialized form.
+func SpawnOffshootSignalUnder(originID, title, body string, s Serializer) (id string, created bool, err error) {
 	found, err := depTargets(originID, "up", "discovered-from")
 	if err != nil {
 		return "", false, err
@@ -304,8 +310,22 @@ func SpawnOffshootSignalIfAbsent(originID, title, body string) (id string, creat
 	if id, ok := firstOfKind(found, contract.KindSignal); ok {
 		return id, false, nil
 	}
-	id, err = createLoopOffshoot(originID, title, body)
+	id, err = CreateLoopOffshootUnder(originID, title, body, s)
 	return id, err == nil, err
+}
+
+// SpawnOffshootSignalLocked is SpawnOffshootSignalIfAbsent with its guard-then-create inside
+// the land lock, under its token: two handlers holding different claims (a landed container
+// and its open Landing) cannot both pass the guard (ADR 0429, mugicrew-a-guard-or-body-two-
+// held-claims-write-takes-the-land-lock). Callers take it after their git reads have
+// returned, so the lock never wraps git.
+func SpawnOffshootSignalLocked(originID, title, body string) (id string, created bool, err error) {
+	err = WithLandLock(func(land Serializer) error {
+		var e error
+		id, created, e = SpawnOffshootSignalUnder(originID, title, body, land)
+		return e
+	})
+	return id, created, err
 }
 
 // SignalsFrom lists the Signals discovered-from originID, any status: the offshoots a
@@ -345,11 +365,9 @@ func signalTitled(beads []Bead, title string) (string, bool) {
 	return "", false
 }
 
-// createLoopOffshoot files the loop's offshoot Signal in one bd create: open (never a
-// Draft: no session would publish it), discovered-from cause, no order edge and no outside
-// opt-out, a direct child of the cause's open Initiative when OffshootPlacement finds one.
-// The body ends Order: none above the verb's Initiative: line.
-func createLoopOffshoot(cause, title, body string) (string, error) {
+// CreateLoopOffshootUnder files the loop's offshoot Signal under s (see OffshootPlacement): one Core.Create of the Signal
+// with discovered-from cause and the cause's open Initiative as its parent.
+func CreateLoopOffshootUnder(cause, title, body string, s Serializer) (string, error) {
 	c, err := Show(cause)
 	if err != nil {
 		return "", fmt.Errorf("offshoot cause %s: %w", cause, err)
@@ -359,17 +377,26 @@ func createLoopOffshoot(cause, title, body string) (string, error) {
 		return "", err
 	}
 	body += "\n\nOrder: none\n" + line
-	deps := "discovered-from:" + cause
-	if parent == "" {
-		return run(append(unparentedArgs(Successor{Kind: contract.KindSignal}, title, body), "--deps", deps)...)
+	spec, err := successorSpec("", Successor{Kind: contract.KindSignal, Parent: parent,
+		Title: stripTitle(title, "kind", string(contract.KindSignal)), Description: body, Serializer: s},
+		Edge{Type: "discovered-from", To: cause})
+	if err != nil {
+		return "", err
 	}
-	return run(offshootParentedArgs(Successor{Kind: contract.KindSignal}, title, body, parent, deps)...)
+	return core.Create(spec)
 }
 
 // SpawnOffshootSignalTitledIfAbsent is SpawnOffshootSignalIfAbsent keyed on the
 // title instead of any Signal: the origin may already carry a crewmate's own offshoot
 // Signal (a Draft, published or closed) that must not stand in for this one.
 func SpawnOffshootSignalTitledIfAbsent(originID, title, body string) (id string, created bool, err error) {
+	return SpawnOffshootSignalTitledUnder(originID, title, body, nil)
+}
+
+// SpawnOffshootSignalTitledUnder is SpawnOffshootSignalTitledIfAbsent with the create's
+// Serializer (jinbe's MR Watch passes UnderClaim(<the Watch>)); a nil s is the
+// unserialized form.
+func SpawnOffshootSignalTitledUnder(originID, title, body string, s Serializer) (id string, created bool, err error) {
 	found, err := depTargets(originID, "up", "discovered-from")
 	if err != nil {
 		return "", false, err
@@ -378,7 +405,7 @@ func SpawnOffshootSignalTitledIfAbsent(originID, title, body string) (id string,
 	if id, ok := signalTitled(found, title); ok {
 		return id, false, nil
 	}
-	id, err = createLoopOffshoot(originID, title, body)
+	id, err = CreateLoopOffshootUnder(originID, title, body, s)
 	return id, err == nil, err
 }
 

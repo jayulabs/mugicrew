@@ -515,7 +515,7 @@ func TestExecActionableBands(t *testing.T) {
 	for _, r := range g.actionable() {
 		ids = append(ids, r.b.ID)
 	}
-	if got := strings.Join(ids, ","); got != "ask,turn,ready,paused" && got != "turn,ask,ready,paused" {
+	if got := strings.Join(ids, ","); got != "ask,turn,exited,ready,paused" && got != "turn,ask,exited,ready,paused" {
 		t.Errorf("actionable = %s", got)
 	}
 	if g.execBadge() != 2 {
@@ -584,28 +584,22 @@ func TestExecGroupsMemberErrandUnderItsInitiative(t *testing.T) {
 	}
 }
 
-// A Chart's Approval reads in Actionable as a Checkpoint's does: a HITL one is a candidate,
-// a waiting one (an MR: line) too, and an AFK one is the loop's.
-func TestActionableChartApprovals(t *testing.T) {
+// A Chart's Approval is Defog's: Execute lists none of a Chart's Approvals (HITL, awaiting
+// un-draft, AFK) in any section, and its badge counts none.
+func TestExecListsNoChartApproval(t *testing.T) {
 	autoApproveOn(t)
-	mr := func(b *bd.Bead) { b.Description = undraftBody }
-	hitl := labeled(registry.AutoApproveFailedLabel)
-	g := graphData{beads: []bd.Bead{
+	beads := []bd.Bead{
 		dbead("ch", contract.KindChart, "open", "", 1, isContainer),
-		dbead("hi", contract.KindApproval, "open", "ch", 1, hitl),
-		dbead("wt", contract.KindApproval, "open", "ch", 2, mr),
+		dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
+		dbead("wt", contract.KindApproval, "open", "ch", 2, func(b *bd.Bead) { b.Description = undraftBody }),
 		dbead("af", contract.KindApproval, "open", "ch", 3),
-	}}
-	got := eshape(g.actionable())
-	if len(got) != 2 {
-		t.Fatalf("Chart Approvals in Actionable = %v, want hi and wt", got)
 	}
-	for _, r := range g.actionable() {
-		if r.b.ID == "af" {
-			t.Fatalf("AFK Chart Approval is Actionable")
+	for _, r := range execList(beads, nil) {
+		if r.b != nil && r.b.Kind == contract.KindApproval {
+			t.Errorf("Execute lists Chart Approval %s (%q)", r.b.ID, r.key)
 		}
-		if r.cp == nil || r.cp.ID != "ch" {
-			t.Fatalf("row %s parent = %v", r.b.ID, r.cp)
-		}
+	}
+	if n := (graphData{beads: beads}).execBadge(); n != 0 {
+		t.Errorf("Execute badge = %d, want 0", n)
 	}
 }

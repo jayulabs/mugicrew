@@ -17,7 +17,7 @@ import (
 
 func TestRefusedNamesTheMRAndDropsTheSuffix(t *testing.T) {
 	forgeWorld(t, git.LandStrategyGitlab)
-	graph(t, withLanding(landing("l1", "cp", "open", "", "MR: !42"))...)
+	seeded(t, withLanding(landing("l1", "cp", "open", "", "MR: !42"))...)
 	evs := eventlogtest.Capture(t)
 	if _, err := Withdraw("cp", Opts{}); err == nil {
 		t.Fatal("want a refusal")
@@ -31,7 +31,7 @@ func TestRefusedNamesTheMRAndDropsTheSuffix(t *testing.T) {
 
 func TestCancelRefusedReasons(t *testing.T) {
 	g := append(fixture(), b("far", "signal", "", "b1"))
-	graph(t, g...)
+	f := seeded(t, g...)
 	evs := eventlogtest.Capture(t)
 	if _, err := Cancel("in", Opts{Why: "why"}); err == nil {
 		t.Fatal("want a refusal")
@@ -43,8 +43,7 @@ func TestCancelRefusedReasons(t *testing.T) {
 		t.Errorf("mr on a refusal naming none: %v", (*evs)[0].Attrs)
 	}
 
-	graph(t, fixture()...)
-	stubRelease(t)
+	f.Replace(fixture()...)
 	required = func() bool { return true }
 	*evs = nil
 	if _, err := Cancel("in", Opts{Why: "why", Release: []string{"cp"}}); err == nil {
@@ -56,36 +55,29 @@ func TestCancelRefusedReasons(t *testing.T) {
 }
 
 func TestCancelFailedAtReleaseNamesHeadAndReleased(t *testing.T) {
-	graph(t, fixture()...)
-	var n int
-	or := releaseChain
-	t.Cleanup(func() { releaseChain = or })
-	required = func() bool { return false }
-	releaseChain = func(h string) error {
-		if n++; n == 2 {
-			return errors.New("boom")
-		}
-		return nil
-	}
+	f := releasing(t, fixture()...)
+	f.FailOn("SetField", "s2", errors.New("boom"))
 	evs := eventlogtest.Capture(t)
 	if _, err := Cancel("in", Opts{Why: "why", Release: []string{"cp", "s2"}}); err == nil {
 		t.Fatal("want an error")
 	}
-	e := (*evs)[0]
-	if e.Name != "cancel.failed" || e.Attrs["step"] != "release s2" || !slices.Equal(e.Attrs["released"].([]string), []string{"cp"}) {
+	e := events(*evs, "cancel.failed")[0]
+	if e.Attrs["step"] != "release s2" || !slices.Equal(e.Attrs["released"].([]string), []string{"cp"}) {
 		t.Errorf("event = %+v", e)
+	}
+	if f.Bead("cp").Parent != "" || f.Bead("s2").Parent != "in" {
+		t.Errorf("parents cp %q s2 %q", f.Bead("cp").Parent, f.Bead("s2").Parent)
 	}
 }
 
 func TestCancelFailedAtCloseNamesReleased(t *testing.T) {
-	graph(t, fixture()...)
-	stubRelease(t)
-	forceClose = func([]string, string) error { return errors.New("boom") }
+	f := releasing(t, fixture()...)
+	onClose(t, f, func([]string, string) error { return errors.New("boom") })
 	evs := eventlogtest.Capture(t)
 	if _, err := Cancel("in", Opts{Why: "why", Release: []string{"cp"}}); err == nil {
 		t.Fatal("want an error")
 	}
-	if e := (*evs)[0]; !slices.Equal(e.Attrs["released"].([]string), []string{"cp"}) || e.Attrs["step"] != "close" {
+	if e := events(*evs, "cancel.failed")[0]; !slices.Equal(e.Attrs["released"].([]string), []string{"cp"}) || e.Attrs["step"] != "close" {
 		t.Errorf("event = %+v", e)
 	}
 }
@@ -158,7 +150,7 @@ func TestDraftsDeletedViaTargetedDrop(t *testing.T) {
 	cpWorld(t)
 	stubDrops(t)
 	var got []any
-	dropDrafts = func(_ bd.Bead, extra ...any) error { got = extra; return nil }
+	dropDrafts = func(_ bd.Bead, _ bd.Serializer, extra ...any) error { got = extra; return nil }
 	inv := Inventory{Beads: []BeadLeftovers{{ID: "b1", Drafts: []string{"d1"}}}}
 	cleanup(inv, "cp", []bd.Bead{build("b1")})
 	if !slices.Equal(got, []any{"target", "cp"}) {

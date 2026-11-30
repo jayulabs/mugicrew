@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
@@ -26,15 +27,13 @@ import (
 	"jayulabs.org/mugicrew/jira"
 )
 
-// Seams over the bd/Jira legs of the latch check, swapped by the brook test.
+// Seams over the Jira and Forge legs of the latch check, swapped by the brook test.
 var (
-	showBead       = bd.Show
-	closeBead      = bd.Close
-	pauseBead      = bd.Pause
-	unpauseBead    = bd.Unpause
-	hasOpenBlocked = bd.OpenBlocked
 	readJira       = jira.View
 	readMR         = forge.GetMR
+	landedCommit   = forge.LandedCommit
+	readDeployed   = forge.DeployedSHA
+	containsCommit = forge.Contains
 	jiraSite       = func() string {
 		root, err := git.RepoRoot()
 		if err != nil {
@@ -64,16 +63,18 @@ func (Brook) Run(ctx contract.Ctx, bead contract.Bead) error {
 }
 
 // checkLatch closes the latch orphaned when nothing open waits on it, else closes
-// it once what it watches is done: a Jira ticket Done, a GitLab MR merged. Still
-// waiting returns nil: the loop's release leaves it open. Errors count toward the
-// loop's failure pause; only a watched MR closed unmerged or missing pauses (unmet).
+// it once what it watches is done: a Jira ticket Done, a GitLab MR merged, or an MR's
+// landed commit deployed to an environment. Still waiting returns nil: the loop's
+// release leaves it open. Errors count toward the loop's failure pause; only a
+// definite "will not hold" pauses (unmet): a watched MR closed unmerged or missing, a
+// deploy-reach environment gone, or a landed commit that cannot be named.
 func checkLatch(ctx contract.Ctx, id string) error {
-	b, err := showBead(id)
+	b, err := bd.Show(id)
 	if err != nil {
 		return err
 	}
-	system, item, werr := Watches(b.Description)
-	open, err := hasOpenBlocked(id)
+	system, item, cond, werr := Watches(b.Description)
+	open, err := bd.OpenBlocked(id)
 	if err != nil {
 		return err
 	}
@@ -93,6 +94,9 @@ func checkLatch(ctx contract.Ctx, id string) error {
 		return werr
 	}
 	if system == "mr" {
+		if env, ok := strings.CutPrefix(cond, "deployed:"); ok {
+			return checkDeployReach(ctx, b, item, env)
+		}
 		return checkMR(ctx, b, item)
 	}
 	it, err := readJira(item, jiraSite())
@@ -128,41 +132,173 @@ func checkMR(ctx contract.Ctx, b bd.Bead, canonical string) error {
 	case forge.StateMerged:
 		return closeLatch(ctx, b.ID, "completed: mr "+disp+" merged")
 	case forge.StateOpened:
-		if bd.PausedBy(b, bd.PausedUnmet) {
-			if err := unpauseBead(b.ID, bd.PausedUnmet); err != nil {
-				return err
-			}
-			slog.Info("effort.resumed", append(eventlog.BeadAttrs(b), "cause", bd.PausedUnmet)...)
-		}
-		return nil
+		return liftUnmet(b)
 	case forge.StateClosed:
 		return pauseUnmet(b, disp, "closed")
 	}
 	return fmt.Errorf("mr %s is in unexpected state %q", disp, mr.State)
 }
 
-// pauseUnmet writes paused:unmet on b directly (not through the Publisher batch) and
-// logs effort.paused naming the MR and why.
-func pauseUnmet(b bd.Bead, disp, why string) error {
-	if err := pauseBead(b.ID, bd.PausedUnmet); err != nil {
+// liftUnmet removes paused:unmet from b when it carries it: a re-read found the
+// watched fact holding or still pending.
+func liftUnmet(b bd.Bead) error {
+	if !bd.PausedBy(b, bd.PausedUnmet) {
+		return nil
+	}
+	if err := bd.Unpause(b.ID, bd.PausedUnmet); err != nil {
 		return err
 	}
-	slog.Warn("effort.paused", append(eventlog.BeadAttrs(b), "cause", bd.PausedUnmet, "mr", disp, "state", why)...)
+	for _, l := range bd.UnmetLabels(b) {
+		if err := bd.RemoveLabel(b.ID, l); err != nil {
+			return err
+		}
+	}
+	slog.Info("effort.resumed", append(eventlog.BeadAttrs(b), "cause", bd.PausedUnmet)...)
 	return nil
 }
 
-// Watches parses the body's leading "Watches: <system> <item>" line. The system
-// is jira or mr; the loop reads it to pick the latch's poll interval.
-func Watches(body string) (system, item string, err error) {
+// environmentID is the id on a deploy-reach latch's "Environment: <id>" line (body
+// line 2, ADR 0432), a positive integer written at filing. Brook never re-resolves the name or rewrites the body.
+func environmentID(b bd.Bead) (int, error) {
+	lines := strings.SplitN(b.Description, "\n", 3)
+	if len(lines) > 1 {
+		if v, ok := strings.CutPrefix(lines[1], "Environment:"); ok {
+			if id, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && id > 0 {
+				return id, nil
+			}
+			return 0, fmt.Errorf("latch %s has a malformed Environment line %q: withdraw this latch (mugicrew withdraw %s) and re-file it", b.ID, lines[1], b.ID)
+		}
+	}
+	return 0, fmt.Errorf("latch %s has no Environment line: withdraw this latch (mugicrew withdraw %s) and re-file it", b.ID, b.ID)
+}
+
+// checkDeployReach closes the latch once the named environment's latest successful
+// deployment contains the MR's landed commit (ADR 0432, 0433). Everything is read
+// every check; nothing is recorded between checks. An MR closed or missing, an
+// environment gone, and a landed commit that cannot be named pause unmet at once;
+// every other failed read is an error. Waiting lifts paused:unmet.
+func checkDeployReach(ctx contract.Ctx, b bd.Bead, canonical, env string) error {
+	p, iid, err := forge.ParseMRCanonical(canonical)
+	if err != nil {
+		return err
+	}
+	envID, err := environmentID(b)
+	if err != nil {
+		return err
+	}
+	disp := fmt.Sprintf("%s!%d", p.Path(), iid)
+	mr, err := readMR(p, iid)
+	if errors.Is(err, forge.ErrNotFound) {
+		return pauseUnmet(b, disp, "not-found")
+	}
+	if err != nil {
+		return err
+	}
+	switch mr.State {
+	case forge.StateOpened:
+		return liftUnmet(b)
+	case forge.StateClosed:
+		return pauseUnmet(b, disp, "closed")
+	case forge.StateMerged:
+	default:
+		return fmt.Errorf("mr %s is in unexpected state %q", disp, mr.State)
+	}
+	landed, unnamed, err := landedCommit(p, mr)
+	if err != nil {
+		return err
+	}
+	if unnamed != nil {
+		return pauseUnmet(b, disp, "unnameable", "sha", forge.ShortSHA(unnamed.HeadSHA), "target", unnamed.TargetBranch, "note", UnnamedNote(disp, unnamed.HeadSHA, unnamed.TargetBranch))
+	}
+	deployed, err := readDeployed(p, envID)
+	if errors.Is(err, forge.ErrNotFound) {
+		return pauseUnmet(b, disp, "environment-gone", "environment", env)
+	}
+	if err != nil {
+		return err
+	}
+	if deployed != "" {
+		in, err := containsCommit(p, landed, deployed)
+		if err != nil {
+			return err
+		}
+		if in {
+			if err := liftUnmet(b); err != nil {
+				return err
+			}
+			return closeLatch(ctx, b.ID, fmt.Sprintf("completed: mr %s reached %s", disp, env))
+		}
+	}
+	return liftUnmet(b)
+}
+
+// UnnamedNote is the unmet note for a merged MR whose landed commit cannot be named.
+func UnnamedNote(disp, headSHA, target string) string {
+	return forge.UnnamedLanding{HeadSHA: headSHA, TargetBranch: target}.Note(disp) + "; withdraw this Latch"
+}
+
+// unmetCase maps pauseUnmet's why to the unmet:<case> label it writes.
+var unmetCase = map[string]string{
+	"not-found":        bd.UnmetMR,
+	"closed":           bd.UnmetMR,
+	"environment-gone": bd.UnmetEnvironment,
+	"unnameable":       bd.UnmetLandedCommit,
+}
+
+// markUnmetCase writes unmet:<c> on b and removes any other unmet:* label it carries.
+func markUnmetCase(b bd.Bead, c string) error {
+	want := bd.UnmetLabel(c)
+	for _, l := range bd.UnmetLabels(b) {
+		if l != want {
+			if err := bd.RemoveLabel(b.ID, l); err != nil {
+				return err
+			}
+		}
+	}
+	if b.HasLabel(want) {
+		return nil
+	}
+	return bd.AddLabel(b.ID, want)
+}
+
+// pauseUnmet writes paused:unmet on b directly (not through the Publisher batch) and
+// logs effort.paused naming the MR and why.
+func pauseUnmet(b bd.Bead, disp, why string, extra ...any) error {
+	if err := bd.Pause(b.ID, bd.PausedUnmet); err != nil {
+		return err
+	}
+	if err := markUnmetCase(b, unmetCase[why]); err != nil {
+		return err
+	}
+	attrs := append(eventlog.BeadAttrs(b), "cause", bd.PausedUnmet, "mr", disp, "state", why)
+	slog.Warn("effort.paused", append(attrs, extra...)...)
+	return nil
+}
+
+// Watches parses the body's leading "Watches: <system> <item> [<condition>]" line
+// (ADR 0432). The closed set of built-in watch types is jira <KEY>, mr <canon> and
+// mr <canon> deployed:<env>; the condition is "" for the first two. Any other
+// shape is an error, so an unknown line is never read as "merged". The loop reads
+// the system to pick the latch's poll interval.
+func Watches(body string) (system, item, condition string, err error) {
 	line, _, _ := strings.Cut(body, "\n")
 	f := strings.Fields(strings.TrimSpace(line))
-	if len(f) != 3 || f[0] != "Watches:" {
-		return "", "", fmt.Errorf("latch body must start with 'Watches: <jira|mr> <item>', got %q", line)
+	if len(f) < 3 || f[0] != "Watches:" {
+		return "", "", "", fmt.Errorf("latch body must start with 'Watches: <jira|mr> <item> [<condition>]', got %q", line)
 	}
 	if f[1] != "jira" && f[1] != "mr" {
-		return "", "", fmt.Errorf("latch watches unknown system %q", f[1])
+		return "", "", "", fmt.Errorf("latch watches unknown system %q", f[1])
 	}
-	return f[1], f[2], nil
+	if len(f) == 3 {
+		return f[1], f[2], "", nil
+	}
+	if len(f) >= 5 {
+		return "", "", "", fmt.Errorf("latch watches unknown condition %q", f[4])
+	}
+	if env, ok := strings.CutPrefix(f[3], "deployed:"); f[1] == "mr" && ok && env != "" {
+		return f[1], f[2], f[3], nil
+	}
+	return "", "", "", fmt.Errorf("latch watches unknown condition %q", f[3])
 }
 
 // closeLatch hands the close to the effort's publish batch when the ctx carries a
@@ -172,7 +308,7 @@ func closeLatch(ctx contract.Ctx, id, reason string) error {
 		p.CloseOnPublish(reason)
 		return nil
 	}
-	return closeBead(id, reason)
+	return bd.Close(id, reason)
 }
 
 // Launch composes the one HITL command a human opens for an Errand: an

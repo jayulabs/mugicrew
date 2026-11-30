@@ -7,33 +7,49 @@ import (
 	"jayulabs.org/mugicrew/contract"
 )
 
-// RemnantOf is the Remnant filed for the landed container: the kind:remnant bead
-// related to it, any status (found by the related edge, so a re-run converges on the
-// one Remnant).
+// RemnantOf is the Remnant filed for the landed container, any status, so a re-run
+// converges on the one Remnant (ADR 0434 point 1). A Checkpoint's is the kind:remnant
+// bead related to it; a Chart's is its kind:remnant child (the parent arm).
 func RemnantOf(containerID string) (Bead, bool, error) {
-	found, err := depTargets(containerID, "up", "related")
-	if err != nil {
-		return Bead{}, false, err
+	for _, edge := range []string{"related", "parent-child"} {
+		found, err := depTargets(containerID, "up", edge)
+		if err != nil {
+			return Bead{}, false, err
+		}
+		if i := slices.IndexFunc(found, func(b Bead) bool { return b.Kind == contract.KindRemnant }); i >= 0 {
+			return found[i], true, nil
+		}
 	}
-	i := slices.IndexFunc(found, func(b Bead) bool { return b.Kind == contract.KindRemnant })
-	if i < 0 {
-		return Bead{}, false, nil
-	}
-	return found[i], true, nil
+	return Bead{}, false, nil
 }
 
 // SpawnRemnantIfAbsent files the Remnant of a landed container unless it already has
-// one: an unparented kind:remnant leaf related to the container and, when landingID is
-// set, discovered-from that Landing, both edges riding the create (ADR 0401).
-func SpawnRemnantIfAbsent(container Bead, title, body, landingID string) (Bead, bool, error) {
+// one. It takes the container's kind (ADR 0434 point 1): a Checkpoint's is an unparented
+// kind:remnant leaf related to it; a Chart's is a kind:remnant child of the Chart with no
+// related edge (bd refuses one from a child to its parent). Either is, when landingID is
+// set, discovered-from that Landing, every edge riding the create (ADR 0401). The create
+// is one Core.Create under s (jinbe passes UnderClaim(<the Checkpoint>)); title is
+// stripped of its kind prefix, and the Remnant carries no priority.
+func SpawnRemnantIfAbsent(container Bead, title, body, landingID string, s Serializer) (Bead, bool, error) {
 	if existing, ok, err := RemnantOf(container.ID); err != nil || ok {
 		return existing, false, err
 	}
-	deps := "related:" + container.ID
-	if landingID != "" {
-		deps += ",discovered-from:" + landingID
+	var edges []Edge
+	parent := ""
+	if container.Kind == contract.KindChart {
+		parent = container.ID
+	} else {
+		edges = append(edges, Edge{Type: "related", To: container.ID})
 	}
-	id, err := run(append(unparentedArgs(Successor{Kind: contract.KindRemnant}, title, body), "--deps", deps)...)
+	if landingID != "" {
+		edges = append(edges, Edge{Type: "discovered-from", To: landingID})
+	}
+	spec, err := successorSpec("", Successor{Kind: contract.KindRemnant, Parent: parent,
+		Title: stripTitle(title, "kind", string(contract.KindRemnant)), Description: body, Serializer: s}, edges...)
+	if err != nil {
+		return Bead{}, false, err
+	}
+	id, err := core.Create(spec)
 	if err != nil {
 		return Bead{}, false, err
 	}
@@ -63,7 +79,7 @@ func AppendLines(id string, lines ...string) error {
 // first word after the prefix is the key. For a Child: line that is the child's id; a
 // Kept: line leads with its effort/<id> branch, which stands in for the id (every Kept:
 // branch is effort/<child id>).
-var keyedPrefixes = []string{keptPrefix, childPrefix}
+var keyedPrefixes = []string{keptPrefix, childPrefix, strandedBeadPrefix}
 
 // childKey is the prefix and key (see keyedPrefixes) a keyed line names, ok false for any other line.
 func childKey(line string) (prefix, key string, ok bool) {
@@ -100,9 +116,13 @@ func appendMissing(body string, lines []string) (string, bool) {
 	return body, changed
 }
 
-// RemnantLanded is the landed Checkpoint a Remnant is related to.
+// RemnantLanded is the landed container a Remnant belongs to: the Checkpoint it is
+// related to, or the Chart it is a child of.
 func RemnantLanded(remnantID string) (string, bool, error) {
-	return kindAlong(remnantID, "down", "related", contract.KindCheckpoint)
+	if id, ok, err := kindAlong(remnantID, "down", "related", contract.KindCheckpoint); err != nil || ok {
+		return id, ok, err
+	}
+	return kindAlong(remnantID, "down", "parent-child", contract.KindChart)
 }
 
 // RenumberCheckpointsOf is the Checkpoints caused-by the landed container, any status:

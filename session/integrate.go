@@ -18,12 +18,11 @@ import (
 	"jayulabs.org/mugicrew/route"
 )
 
-// integrateGit, integrateReplace and unpause are Integrate's git and bd seams,
-// vars so its exit mapping and pause lift are testable without a repo or a bd.
+// integrateGit, integrateReplace and fetchMainline are Integrate's git seams,
+// vars so its exit mapping is testable without a repo.
 var (
 	integrateGit     = git.Repo.Integrate
 	integrateReplace = git.Repo.IntegrateReplace
-	unpause          = bd.Unpause
 	fetchMainline    = git.Repo.FetchMainline
 )
 
@@ -111,7 +110,7 @@ func IntegrateIn(c Child, b bd.Bead, by eventlog.IntegrateBy, w io.Writer) int {
 	}
 	lifted := false
 	if bd.PausedBy(b, bd.PausedIntegrateConflict) {
-		if err := unpause(b.ID, bd.PausedIntegrateConflict); err != nil {
+		if err := bd.Unpause(b.ID, bd.PausedIntegrateConflict); err != nil {
 			fmt.Fprintf(w, "integrated, but lifting paused:%s failed: %v\n", bd.PausedIntegrateConflict, err)
 		} else {
 			lifted = true
@@ -141,7 +140,7 @@ func subjectContext(b bd.Bead) string {
 	if c := bd.ContextOf(b); c != "" || b.Parent == "" {
 		return c
 	}
-	parent, err := showBead(b.Parent)
+	parent, err := bd.Show(b.Parent)
 	if err != nil {
 		return ""
 	}

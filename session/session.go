@@ -14,11 +14,13 @@
 package session
 
 import (
+	"errors"
 	"path/filepath"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/route"
 )
@@ -59,21 +61,39 @@ func CutTree(id string, d route.Destination) (path string, teardown func(), err 
 	// and no bead (ADR 0157)
 	repos := declaredRepos(".")
 	if d.Placement == route.Detached {
-		if len(repos) > 0 {
-			_, cid := git.ParseBranchName(d.Branch)
-			c, err := showBead(cid)
+		ref := d.Branch
+		kind, cid := git.ParseBranchName(d.Branch)
+		var c bd.Bead
+		if len(repos) > 0 || (kind == string(contract.KindChart) && cid == id) {
+			var err error
+			if c, err = bd.Show(cid); err != nil {
+				return "", nil, err
+			}
+		}
+		// A landed Chart's own dispatch (its speccing session) reads the landed commit,
+		// never the Chart branch's head, which may hold later files or be deleted.
+		if kind == string(contract.KindChart) && cid == id {
+			sha, landed, err := ChartLandedSha(c)
+			if foreign := (*git.ForeignLanding)(nil); errors.As(err, &foreign) {
+				landed, err = false, nil // reconcile holds it; the cut stays at the branch
+			}
 			if err != nil {
 				return "", nil, err
 			}
-			if r, dir := contexts.RepoDirOf(c); r != "" {
-				return cutNestedLand(d.Branch, r, dir)
+			if landed {
+				ref = sha
 			}
 		}
-		return git.NewDetachedWorktree(d.Branch)
+		if len(repos) > 0 {
+			if r, dir := contexts.RepoDirOf(c); r != "" {
+				return cutNestedLand(ref, r, dir)
+			}
+		}
+		return git.NewDetachedWorktree(ref)
 	}
 	if len(repos) > 0 && d.Container != "" {
 		_, cid := git.ParseBranchName(d.Container)
-		c, err := showBead(cid)
+		c, err := bd.Show(cid)
 		if err != nil {
 			return "", nil, err
 		}
@@ -82,6 +102,19 @@ func CutTree(id string, d route.Destination) (path string, teardown func(), err 
 		}
 	}
 	return git.NewEffortWorktree(id, d.Container, d.Tip)
+}
+
+// ChartLandedSha is a seam (a test outside the package stubs it, as it does
+// git.NewDetachedWorktree) over chartLandedSha, which reads mainline with git.
+var ChartLandedSha = chartLandedSha
+
+// chartLandedSha is the commit chart landed at: its Anchor: pin, else the commit
+// carrying its "Chart: <id>" trailer on mainline (landed false when neither).
+func chartLandedSha(chart bd.Bead) (sha string, landed bool, err error) {
+	if sha, ok := git.ParseAnchor(chart.Description); ok {
+		return sha, true, nil
+	}
+	return contexts.Landed(chart, git.TrailerFor(string(contract.KindChart), chart.ID), git.LandedBase)
 }
 
 // declaredRepos is the repo = table, a seam so a test counts who reads config.

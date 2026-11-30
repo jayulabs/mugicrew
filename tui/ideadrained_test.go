@@ -74,7 +74,7 @@ func TestIdeateEnterCutsDrainedInitiative(t *testing.T) {
 			m, calls := drainedModel(t, drainedBeads(), nil)
 			o, cmd := send(t, ideaAt(t, m, id), enterKey())
 			settle(t, o, cmd)
-			if got := strings.Join(*calls, ";"); !strings.Contains(got, "hitlClaim d") || !strings.Contains(got, "startSession d") {
+			if got := strings.Join(*calls, ";"); !claimedByMe(t, "d") || !strings.Contains(got, "startSession d") {
 				t.Errorf("calls %v", *calls)
 			}
 		})
@@ -95,7 +95,7 @@ func TestIdeateEnterCutsNestedBacklogInitiative(t *testing.T) {
 			m, calls := drainedModel(t, low(), nil)
 			o, cmd := send(t, ideaAt(t, unfold(m), id), enterKey())
 			settle(t, o, cmd)
-			if got := strings.Join(*calls, ";"); !strings.Contains(got, "hitlClaim d") || !strings.Contains(got, "startSession d") {
+			if got := strings.Join(*calls, ";"); !claimedByMe(t, "d") || !strings.Contains(got, "startSession d") {
 				t.Errorf("calls %v", *calls)
 			}
 		})
@@ -232,7 +232,7 @@ func TestIdeateCutSessionHeaderEnterHintsAndDetail(t *testing.T) {
 	}
 	o, cmd := send(t, ideaAt(t, m, "i:ua"), enterKey())
 	settle(t, o, cmd)
-	if !slices.Contains(*calls, "switchSession ua") || slices.Contains(*calls, "hitlClaim ua") {
+	if !slices.Contains(*calls, "switchSession ua") || claimedByMe(t, "ua") {
 		t.Errorf("attach: calls %v", *calls)
 	}
 

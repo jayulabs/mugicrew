@@ -15,22 +15,11 @@ import (
 )
 
 // launcherSock, set, makes this test binary the launcher on that socket
-// (TestLauncherHelper), with launcherExe as its TUI pane's program.
+// (TestMain), with launcherExe as its TUI pane's program.
 const (
 	launcherSock = "MUGICREW_TEST_LAUNCHER_SOCK"
 	launcherExe  = "MUGICREW_TEST_LAUNCHER_EXE"
 )
-
-// TestLauncherHelper is the launcher process TestLaunchTUIRealTmux runs in an
-// outer tmux pane — its "terminal".
-func TestLauncherHelper(t *testing.T) {
-	sock := os.Getenv(launcherSock)
-	if sock == "" {
-		t.Skip("launcher helper process only")
-	}
-	launchTUI(sock, t.TempDir(), os.Getenv(launcherExe))
-	os.Exit(0)
-}
 
 // The launcher against real tmux on throwaway -f /dev/null servers (ADR 0065
 // §1–4): three terminals (outer panes) get independent tui-<pid> sessions, each
@@ -64,7 +53,7 @@ func TestLaunchTUIRealTmux(t *testing.T) {
 	for _, term := range []string{"t1", "t2", "t3"} {
 		tm(out, "new-session", "-d", "-s", term, "-x", "80", "-y", "24", "env",
 			launcherSock+"="+in, launcherExe+"="+exe, "XDG_RUNTIME_DIR="+dir,
-			os.Args[0], "-test.run=^TestLauncherHelper$")
+			os.Args[0])
 		tuis = append(tuis, "tui-"+tm(out, "display-message", "-p", "-t", "="+term+":", "#{pane_pid}"))
 	}
 	clients := func() []string {

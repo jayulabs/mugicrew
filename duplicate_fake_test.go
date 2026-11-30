@@ -30,15 +30,9 @@ func heldType(t *testing.T, f *bdtest.Fake, from, to string) string {
 
 // The duplicate door over the bd fake, with the real carry, live-head and release reads.
 func TestRunDuplicateOnFake(t *testing.T) {
-	deferStubs := func(t *testing.T) {
-		orb, osb, ocb, olh, oes := retireBead, showBead, carryBeads, liveHeadOf, endedSkips
-		retireBead, showBead, carryBeads, liveHeadOf, endedSkips = bd.Retire, bd.Show, bd.Carry, bd.LiveHead, bd.EndedSkips
-		t.Cleanup(func() { retireBead, showBead, carryBeads, liveHeadOf, endedSkips = orb, osb, ocb, olh, oes })
-	}
 	dup := func() error { return runDuplicate([]string{"d", "o"}, io.Discard) }
 
 	t.Run("dependents and a latch move onto the unclosed original", func(t *testing.T) {
-		deferStubs(t)
 		evs := eventlogtest.Capture(t)
 		f := bdtest.New(t,
 			bd.Bead{ID: "d", Status: "open", Kind: contract.KindSignal, BlockedBy: []string{"l"}},
@@ -90,7 +84,6 @@ func TestRunDuplicateOnFake(t *testing.T) {
 	})
 
 	t.Run("an Initiative head takes no latch", func(t *testing.T) {
-		deferStubs(t)
 		evs := eventlogtest.Capture(t)
 		f := bdtest.New(t,
 			bd.Bead{ID: "d", Status: "open", Kind: contract.KindSignal, BlockedBy: []string{"l"}},
@@ -115,7 +108,6 @@ func TestRunDuplicateOnFake(t *testing.T) {
 	})
 
 	t.Run("an original closed charted carries onto the Chart", func(t *testing.T) {
-		deferStubs(t)
 		f := bdtest.New(t,
 			bd.Bead{ID: "d", Status: "open", Kind: contract.KindSignal},
 			bd.Bead{ID: "o", Status: "closed", Kind: contract.KindSignal},
@@ -134,7 +126,6 @@ func TestRunDuplicateOnFake(t *testing.T) {
 	})
 
 	t.Run("an ended chain adds no edge and releases, recorded", func(t *testing.T) {
-		deferStubs(t)
 		evs := eventlogtest.Capture(t)
 		f := bdtest.New(t,
 			bd.Bead{ID: "d", Status: "open", Kind: contract.KindSignal},
@@ -171,7 +162,6 @@ func TestRunDuplicateOnFake(t *testing.T) {
 	})
 
 	t.Run("a failed live-head read leaves the duplicate open", func(t *testing.T) {
-		deferStubs(t)
 		f := bdtest.New(t,
 			bd.Bead{ID: "d", Status: "open", Kind: contract.KindSignal},
 			bd.Bead{ID: "o", Status: "open", Kind: contract.KindSignal},

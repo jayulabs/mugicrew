@@ -12,18 +12,40 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/backup"
+	"jayulabs.org/mugicrew/internal/isolate"
 )
 
 // backupWorld runs the verb in a temp git repo with backup.SQL scripted and the
 // default slog logger writing JSON into events.
 type backupWorld struct {
+	args []string // after "push"; the flags a run passes
+
 	remote   string // dolt_remotes' url column rows, "" for none
 	unpushed string // dolt_log row: "N,date"
-	pushErr  error
+	pushErr  error  // the server's push to the relay
+	// relayURL is what the graph's backup_relay remote points at ("" = this clone's store).
+	relayURL string
+	// noRelayRemote leaves the graph without a backup_relay remote.
+	noRelayRemote bool
+	// doltFail maps a dolt CLI command line (space-joined args) to its failure.
+	doltFail map[string]error
+	// preClone makes the relay's clone exist before the run.
+	preClone bool
+	// fetchErr fails the server's fetch of the relay.
+	fetchErr error
+	dolt     []doltCall
 	// remoteErr and unpushedErr fail the dolt_remotes and dolt_log reads.
 	remoteErr, unpushedErr error
 	calls                  []string
 	events                 bytes.Buffer
+	// envFile, when set, is the body of ~/.config/mugicrew/backup.env.
+	envFile string
+}
+
+type doltCall struct {
+	dir  string
+	args string
+	env  []string
 }
 
 func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (int, string, string) {
@@ -33,6 +55,17 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 		t.Fatalf("git init: %v: %s", err, out)
 	}
 	t.Chdir(repo)
+	isolate.Dirs(t)
+	if w.envFile != "" {
+		home, _ := os.UserHomeDir()
+		p := filepath.Join(home, ".config", "mugicrew", "backup.env")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(w.envFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for k, v := range env {
 		t.Setenv(k, v)
 	}
@@ -51,12 +84,44 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 			t.Fatal(err)
 		}
 	}
-	origSQL, origLog := backup.SQL, slog.Default()
-	t.Cleanup(func() { backup.SQL = origSQL; slog.SetDefault(origLog) })
+	store := filepath.Join(repo, ".git", "mugicrew", "backup-relay", "store")
+	if w.preClone {
+		if err := os.MkdirAll(store, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, ".git", "mugicrew", "backup-relay", "clone", ".dolt"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origSQL, origDolt, origLog := backup.SQL, backup.Dolt, slog.Default()
+	t.Cleanup(func() { backup.SQL = origSQL; backup.Dolt = origDolt; slog.SetDefault(origLog) })
+	backup.Dolt = func(dir string, env []string, args ...string) (string, error) {
+		line := strings.Join(args, " ")
+		w.dolt = append(w.dolt, doltCall{dir, line, env})
+		if args[0] == "clone" {
+			os.MkdirAll(filepath.Join(dir, args[len(args)-1], ".dolt"), 0o755)
+		}
+		for k, err := range w.doltFail {
+			if strings.HasPrefix(line, k) {
+				return "", err
+			}
+		}
+		return "", nil
+	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&w.events, nil)))
 	backup.SQL = func(_, q string) (string, error) {
 		w.calls = append(w.calls, q)
 		switch {
+		case strings.Contains(q, "'backup_relay'") && strings.Contains(q, "dolt_remotes"):
+			if w.noRelayRemote {
+				return "url\n", nil
+			}
+			if w.relayURL != "" {
+				return "url\n" + w.relayURL + "\n", nil
+			}
+			return "url\nfile://" + store + "\n", nil
+		case strings.Contains(q, "dolt_remote_branches"):
+			return "count(*)\n1\n", nil
 		case strings.Contains(q, "dolt_remotes"):
 			if w.remoteErr != nil {
 				return "", w.remoteErr
@@ -71,10 +136,16 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 			}
 			return "count(*),min(date)\n" + w.unpushed + "\n", nil
 		}
-		return "", w.pushErr
+		if strings.Contains(q, "DOLT_PUSH") {
+			return "", w.pushErr
+		}
+		if strings.Contains(q, "DOLT_FETCH") {
+			return "", w.fetchErr
+		}
+		return "", nil
 	}
 	var out, errb bytes.Buffer
-	rc := runBackup([]string{"push"}, &out, &errb)
+	rc := runBackup(append([]string{"push"}, w.args...), &out, &errb)
 	return rc, out.String() + errb.String(), w.events.String()
 }
 
@@ -88,16 +159,25 @@ func TestBackupPushVerb(t *testing.T) {
 		msg       string // substring of output
 		event     string // "" for none
 		wantPush  bool
-		wantInCmd string
+		wantInCmd string // substring of the destination push's dolt line
 	}{
 		{name: "held lock", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00"}, hold: true, rc: 0, msg: "another push"},
 		{name: "no remote", w: backupWorld{}, rc: 1, msg: "install.md's Backup section"},
 		{name: "nothing unpushed", w: backupWorld{remote: "file:///x", unpushed: "0,"}, rc: 0},
 		{name: "success", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00"}, rc: 0, event: "backup.pushed", wantPush: true},
-		{name: "success as user", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00"}, env: map[string]string{"DOLT_REMOTE_USER": "bob"}, rc: 0, event: "backup.pushed", wantPush: true, wantInCmd: "'--user', 'bob'"},
+		{name: "success as user", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00"}, env: map[string]string{"DOLT_REMOTE_USER": "bob"}, rc: 0, event: "backup.pushed", wantPush: true, wantInCmd: "--user bob"},
+		{name: "file user beats env user", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", envFile: "DOLT_REMOTE_USER=alice\n"}, env: map[string]string{"DOLT_REMOTE_USER": "bob"}, rc: 0, event: "backup.pushed", wantPush: true, wantInCmd: "--user alice"},
+		{name: "unparseable file", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", envFile: "A=1\nhunter2 oops\n"}, rc: 1, msg: "backup.env line 2", event: "backup.failed"},
+		{name: "file password scrubbed", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", envFile: "DOLT_REMOTE_PASSWORD='hunter2'\n", doltFail: map[string]error{"push --user": errors.New("denied with hunter2"), "push backup": errors.New("denied with hunter2")}}, rc: 1, msg: "denied with ***", event: "backup.failed", wantPush: true},
+		{name: "broken file but nothing unpushed", w: backupWorld{remote: "file:///x", unpushed: "0,", envFile: "bad line\n"}, rc: 0},
+		{name: "broken file but no remote", w: backupWorld{envFile: "bad line\n"}, rc: 1, msg: "install.md's Backup section"},
+		{name: "broken file but held", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", envFile: "bad line\n"}, hold: true, rc: 0, msg: "another push"},
 		{name: "remote unreadable", w: backupWorld{remoteErr: errors.New("no server")}, rc: 1, msg: "no server", event: "backup.failed"},
 		{name: "unpushed unreadable", w: backupWorld{remote: "file:///x", unpushedErr: errors.New("unknown ref")}, rc: 1, msg: "unknown ref", event: "backup.failed"},
-		{name: "failure", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", pushErr: errors.New("permission denied for https://bob:hunter2@host/db")}, rc: 1, msg: "permission denied", event: "backup.failed", wantPush: true},
+		{name: "failure", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", doltFail: map[string]error{"push backup": errors.New("permission denied for https://bob:hunter2@host/db")}}, rc: 1, msg: "permission denied", event: "backup.failed", wantPush: true},
+		{name: "server push to relay fails", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", pushErr: errors.New("store gone")}, rc: 1, msg: "store gone", event: "backup.failed"},
+		{name: "clone build fails", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", doltFail: map[string]error{"clone": errors.New("no clone")}}, rc: 1, msg: "no clone", event: "backup.failed"},
+		{name: "mark push fails", w: backupWorld{remote: "file:///x", unpushed: "2,2026-10-28 01:00:00", doltFail: map[string]error{"push origin": errors.New("mark denied")}}, rc: 1, msg: "mark denied", event: "backup.failed", wantPush: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -118,16 +198,21 @@ func TestBackupPushVerb(t *testing.T) {
 				t.Errorf("events %q lack the cli trigger", events)
 			}
 			pushed := false
-			for _, q := range c.w.calls {
-				if strings.Contains(q, "DOLT_PUSH") {
+			for _, d := range c.w.dolt {
+				if strings.HasPrefix(d.args, "push ") && strings.HasSuffix(d.args, " backup main") {
 					pushed = true
-					if !strings.Contains(q, c.wantInCmd) {
-						t.Errorf("push %q lacks %q", q, c.wantInCmd)
+					if !strings.Contains(d.args, c.wantInCmd) {
+						t.Errorf("push %q lacks %q", d.args, c.wantInCmd)
 					}
 				}
 			}
 			if pushed != c.wantPush {
 				t.Errorf("pushed = %v, want %v", pushed, c.wantPush)
+			}
+			for _, q := range c.w.calls {
+				if strings.Contains(q, "DOLT_PUSH") && q != "CALL DOLT_PUSH('backup_relay', 'main')" {
+					t.Errorf("the server was asked to push %q", q)
+				}
 			}
 			if strings.Contains(out+events, "hunter2") {
 				t.Errorf("a credential leaked: %s %s", out, events)
@@ -136,9 +221,222 @@ func TestBackupPushVerb(t *testing.T) {
 	}
 }
 
+// relayRun runs the verb for a graph with unpushed commits and returns the world.
+func relayRun(t *testing.T, w backupWorld, env map[string]string) (*backupWorld, int, string) {
+	t.Helper()
+	w.remote, w.unpushed = "https://bob@host/db", "2,2026-10-28 01:00:00"
+	rc, out, _ := w.run(t, false, env)
+	return &w, rc, out
+}
+
+func lines(w *backupWorld) []string {
+	var l []string
+	for _, d := range w.dolt {
+		l = append(l, d.args)
+	}
+	return l
+}
+
+func TestBackupPushSequenceAndPasswordScope(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{envFile: "DOLT_REMOTE_USER=bob\nDOLT_REMOTE_PASSWORD=hunter2\n"}, map[string]string{"DOLT_REMOTE_PASSWORD": "stale"})
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	want := []string{
+		"clone",
+		"remote remove backup",
+		"remote add backup https://bob@host/db",
+		"pull origin main",
+		"push --user bob backup main",
+		"push origin main:pushed",
+	}
+	got := lines(w)
+	if len(got) != len(want) {
+		t.Fatalf("dolt lines %q, want %q", got, want)
+	}
+	for i := range want {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Errorf("step %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+	for _, d := range w.dolt {
+		pw := strings.Join(d.env, " ")
+		if strings.HasSuffix(d.args, " backup main") {
+			if pw != "DOLT_REMOTE_PASSWORD=hunter2" {
+				t.Errorf("destination push env = %q", pw)
+			}
+		} else if pw != "" {
+			t.Errorf("%q got env %q", d.args, pw)
+		}
+		if strings.Contains(d.args, "hunter2") || strings.Contains(d.args, "stale") {
+			t.Errorf("password in args: %q", d.args)
+		}
+		if !strings.Contains(d.dir, "backup-relay") {
+			t.Errorf("%q ran in %s", d.args, d.dir)
+		}
+	}
+	// server: remote check, push to relay, unpushed reads, fetch last.
+	var sqlSeq []string
+	for _, q := range w.calls {
+		if strings.Contains(q, "DOLT_") {
+			sqlSeq = append(sqlSeq, q)
+		}
+		if strings.Contains(q, "hunter2") {
+			t.Errorf("password in SQL: %s", q)
+		}
+	}
+	if len(sqlSeq) != 2 || sqlSeq[0] != "CALL DOLT_PUSH('backup_relay', 'main')" || sqlSeq[1] != "CALL DOLT_FETCH('backup_relay')" {
+		t.Errorf("server statements %q", sqlSeq)
+	}
+}
+
+func TestBackupPushNoUserNoPassword(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{}, map[string]string{"DOLT_REMOTE_PASSWORD": ""})
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	for _, d := range w.dolt {
+		if strings.Contains(d.args, "--user") || len(d.env) != 0 {
+			t.Errorf("%q env %v", d.args, d.env)
+		}
+	}
+}
+
+func TestBackupPushFailedDestinationLeavesMarkAndFetch(t *testing.T) {
+	w, rc, _ := relayRun(t, backupWorld{doltFail: map[string]error{"push backup": errors.New("rejected")}}, nil)
+	if rc != 1 {
+		t.Fatalf("rc %d", rc)
+	}
+	for _, l := range lines(w) {
+		if strings.HasPrefix(l, "push origin") {
+			t.Errorf("mark pushed after a failed destination push")
+		}
+	}
+	for _, q := range w.calls {
+		if strings.Contains(q, "DOLT_FETCH") {
+			t.Errorf("fetched after a failed destination push")
+		}
+	}
+}
+
+func TestBackupPushFetchFailure(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{fetchErr: errors.New("fetch broke")}, nil)
+	if rc != 1 || !strings.Contains(out, "fetch broke") || !strings.Contains(w.events.String(), "backup.failed") {
+		t.Errorf("rc %d out %s events %s", rc, out, w.events.String())
+	}
+}
+
+func TestBackupRelayRepair(t *testing.T) {
+	// existing clone that pulls: reused, no clone
+	w, rc, _ := relayRun(t, backupWorld{preClone: true}, nil)
+	if rc != 0 || strings.Contains(strings.Join(lines(w), "|"), "clone") {
+		t.Errorf("healthy clone: rc %d %q", rc, lines(w))
+	}
+	// a clone that cannot pull is rebuilt
+	w, rc, _ = relayRun(t, backupWorld{preClone: true, doltFail: map[string]error{"pull": errors.New("diverged")}}, nil)
+	if rc != 1 {
+		t.Errorf("a clone that never pulls must fail the push, rc %d", rc)
+	}
+	if !strings.Contains(strings.Join(lines(w), "|"), "clone") {
+		t.Errorf("broken clone not rebuilt: %q", lines(w))
+	}
+	// a backup_relay remote at another URL is repointed
+	w, rc, _ = relayRun(t, backupWorld{relayURL: "file:///elsewhere"}, nil)
+	var sawRemove, sawAdd bool
+	for _, q := range w.calls {
+		sawRemove = sawRemove || strings.Contains(q, "DOLT_REMOTE('remove', 'backup_relay')")
+		sawAdd = sawAdd || strings.Contains(q, "DOLT_REMOTE('add', 'backup_relay', 'file://")
+	}
+	if rc != 0 || !sawRemove || !sawAdd {
+		t.Errorf("repoint: rc %d remove %v add %v", rc, sawRemove, sawAdd)
+	}
+	// a missing remote is added
+	w, rc, _ = relayRun(t, backupWorld{noRelayRemote: true}, nil)
+	sawAdd = false
+	for _, q := range w.calls {
+		sawAdd = sawAdd || strings.Contains(q, "DOLT_REMOTE('add', 'backup_relay'")
+	}
+	if rc != 0 || !sawAdd {
+		t.Errorf("missing remote: rc %d add %v", rc, sawAdd)
+	}
+}
+
 func TestBackupUsage(t *testing.T) {
 	var out, errb bytes.Buffer
 	if rc := runBackup([]string{"pull"}, &out, &errb); rc != 1 || !strings.Contains(errb.String(), "usage") {
 		t.Errorf("rc %d: %s", rc, errb.String())
+	}
+}
+
+func TestBackupPushForceScopedToDestination(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	n := 0
+	for _, d := range w.dolt {
+		if strings.Contains(d.args, "--force") {
+			n++
+			if !strings.HasPrefix(d.args, "push --force") || !strings.HasSuffix(d.args, " backup main") {
+				t.Errorf("--force on %q", d.args)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d commands carry --force", n)
+	}
+	var sawMark bool
+	for _, l := range lines(w) {
+		sawMark = sawMark || strings.HasPrefix(l, "push origin main:pushed")
+	}
+	if !sawMark {
+		t.Error("mark not written after a forced push")
+	}
+	for _, q := range w.calls {
+		if strings.Contains(strings.ToLower(q), "force") {
+			t.Errorf("server statement forced: %s", q)
+		}
+	}
+}
+
+func TestBackupPushWithoutForceNeverForces(t *testing.T) {
+	w, rc, _ := relayRun(t, backupWorld{}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d", rc)
+	}
+	for _, d := range w.dolt {
+		if strings.Contains(d.args, "force") {
+			t.Errorf("forced: %q", d.args)
+		}
+	}
+}
+
+func TestBackupForceWithNothingUnpushedStillPushes(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		w := backupWorld{remote: "https://bob@host/db", unpushed: "0,"}
+		if force {
+			w.args = []string{"--force"}
+		}
+		_, out, _ := w.run(t, false, nil)
+		pushed := false
+		for _, d := range w.dolt {
+			pushed = pushed || strings.HasPrefix(d.args, "push ") && strings.HasSuffix(d.args, " backup main")
+		}
+		if pushed != force {
+			t.Errorf("force=%v pushed=%v: %s", force, pushed, out)
+		}
+	}
+}
+
+func TestBackupLoopPathCannotForce(t *testing.T) {
+	var _ func(string, string) (backup.Outcome, error) = backup.Sync // the loop's job type: no force parameter
+}
+
+func TestBackupUsageNamesForce(t *testing.T) {
+	for _, argv := range [][]string{{}, {"push", "-f"}, {"push", "--force", "x"}} {
+		var out, errb bytes.Buffer
+		if rc := runBackup(argv, &out, &errb); rc != 1 || !strings.Contains(errb.String(), "--force") {
+			t.Errorf("%v: rc %d: %s", argv, rc, errb.String())
+		}
 	}
 }

@@ -161,7 +161,7 @@ func TestInitWorkspaceExternalRefAskedOnlyWhenRequired(t *testing.T) {
 
 func TestInitWorkspaceFormatRulesRefuseFromFlags(t *testing.T) {
 	for _, c := range []struct{ flag, val, rule string }{
-		{"--land-strategy", "svn", "local or gitlab"},
+		{"--land-strategy", "svn", "local, push or gitlab"},
 		{"--jira-site", "https://acme.atlassian.net", "bare host"},
 		{"--require-initiatives", "maybe", "true or false"},
 		{"--external-ref", "maybe", "true or false"},
@@ -246,7 +246,7 @@ func TestInitWorkspaceRefusesEditByHandShape(t *testing.T) {
 
 func TestInitWorkspaceUsageListsVerb(t *testing.T) {
 	for _, want := range []string{
-		"mugicrew init workspace [--land-strategy local|gitlab]",
+		"mugicrew init workspace [--land-strategy local|push|gitlab]",
 		"[--require-initiatives <bool>]",
 		"[--external-ref <bool>]",
 		"[--jira-site <host>]",
@@ -641,5 +641,16 @@ func TestInitWorkspaceNoTerminalRerunWithoutJiraKeepsNoJira(t *testing.T) {
 	want := strings.Replace(src, `"local"`, `"gitlab"`, 1)
 	if got := readCfg(t, wt); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestCheckLandStrategyAcceptsPush(t *testing.T) {
+	for _, v := range []string{"local", "push", "gitlab"} {
+		if r := checkLandStrategy(v); r != "" {
+			t.Errorf("checkLandStrategy(%q) = %q, want accepted", v, r)
+		}
+	}
+	if r := checkLandStrategy("svn"); !strings.Contains(r, "local") || !strings.Contains(r, "push") || !strings.Contains(r, "gitlab") {
+		t.Errorf("checkLandStrategy(svn) = %q, want it to name all three", r)
 	}
 }

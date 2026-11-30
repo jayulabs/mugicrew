@@ -135,9 +135,9 @@ func TestWindowedTabsGolden(t *testing.T) {
 	slices.Sort(got) // the maps above range in random order
 	text := strings.Join(got, "\n") + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/windowed.golden", []byte(text), 0o644)
+		os.WriteFile(golden("windowed.golden"), []byte(text), 0o644)
 	}
-	want, err := os.ReadFile("testdata/windowed.golden")
+	want, err := os.ReadFile(golden("windowed.golden"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,9 +233,9 @@ func TestWindowedIdeasInitsGolden(t *testing.T) {
 	}
 	text := strings.Join(got, "\n") + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/windowed-ideas-inits.golden", []byte(text), 0o644)
+		os.WriteFile(golden("windowed-ideas-inits.golden"), []byte(text), 0o644)
 	}
-	want, err := os.ReadFile("testdata/windowed-ideas-inits.golden")
+	want, err := os.ReadFile(golden("windowed-ideas-inits.golden"))
 	if err != nil {
 		t.Fatal(err)
 	}

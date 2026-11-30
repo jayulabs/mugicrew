@@ -1,11 +1,12 @@
 package tui
 
 import (
-	"slices"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+
+	"jayulabs.org/mugicrew/contract"
 )
 
 // stepForms are the three forms that carry a priority field.
@@ -91,16 +92,13 @@ func TestFormWheelOverArrowsNeverEdits(t *testing.T) {
 }
 
 func TestFormCtrlSSavesSteppedPriority(t *testing.T) {
-	var upd []string
-	seam(t, &newSignal, func(string, string) (string, error) { return "s9", nil })
-	seam(t, &updateBead, func(id string, a []string) error { upd = append([]string{id}, a...); return nil })
 	m := typeText(t, mouseForm(t), "Fix it")
 	m = focusPrio(t, m)
 	x, y := glyphCell(t, m, "◀")
 	m = formClick(t, m, x, y)
 	m = press(t, m, ctrlS())
-	if !slices.Equal(upd, []string{"s9", "--priority", "1"}) {
-		t.Errorf("update %v", upd)
+	if got := filedOf(t, contract.KindSignal); len(got) != 1 || got[0].Priority != 1 {
+		t.Errorf("filed %+v, want one Signal at P1", got)
 	}
 }
 

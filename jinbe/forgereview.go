@@ -43,7 +43,7 @@ var skippedAt sync.Map
 // none). Every note skipped advances the newest closed Forge Review's mark instead. A
 // spawn is the only graph write besides that advance; an error is the caller's to hold.
 func forgeReviewArm(cp bd.Bead, landing *bd.Bead, lg legs, mr *forge.MR) error {
-	reviews, err := childrenOfKind(cp.ID, contract.KindForgeReview)
+	reviews, err := bd.ChildrenOfKind(cp.ID, contract.KindForgeReview)
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,17 @@ func forgeReviewArm(cp bd.Bead, landing *bd.Bead, lg legs, mr *forge.MR) error {
 	if landing != nil {
 		s.DiscoveredFrom = landing.ID
 	}
-	id, created, err := spawnChild(cp.ID, s)
+	// Two held claims reach this guard, a Landing's and an MR Watch's: the land lock makes the
+	// check-then-create one step (ADR 0429, mugicrew-a-guard-or-body-two-held-claims-write-takes-the-land-lock),
+	// taken here, after the forge reads have returned.
+	var id string
+	var created bool
+	err = bd.WithLandLock(func(land bd.Serializer) error {
+		s.Serializer = land
+		var serr error
+		id, created, serr = bd.SpawnChildIfAbsent(cp.ID, s)
+		return serr
+	})
 	if err != nil || !created {
 		return err
 	}
@@ -132,8 +142,11 @@ func awardDue(reviews []bd.Bead, lg legs, iid int) error {
 		if failed || len(ids) == 0 {
 			continue // nothing to award leaves nothing to stop
 		}
-		body := setBodyLine(r.Description, "Awarded: ", "Awarded: "+strconv.Itoa(len(ids)))
-		if err := updateBody(r.ID, []string{"--description", body}); err != nil {
+		body, err := editShared(r.ID, func(cur string) (string, bool) {
+			next := setBodyLine(cur, "Awarded: ", "Awarded: "+strconv.Itoa(len(ids)))
+			return next, next != cur
+		})
+		if err != nil {
 			slog.Warn("forge_review.award_write_failed", append(eventlog.BeadAttrs(r), "err", err)...)
 			continue
 		}
@@ -176,12 +189,11 @@ func advanceMark(last bd.Bead, ok bool, through, count int) error {
 	if !ok {
 		return nil
 	}
-	body := setBodyLine(last.Description, "Read through note: ", "Read through note: "+strconv.Itoa(through))
-	body = setBodyLine(body, "Notes count: ", "Notes count: "+strconv.Itoa(count))
-	if body == last.Description {
-		return nil
-	}
-	if err := updateBody(last.ID, []string{"--description", body}); err != nil {
+	if _, err := editShared(last.ID, func(cur string) (string, bool) {
+		next := setBodyLine(cur, "Read through note: ", "Read through note: "+strconv.Itoa(through))
+		next = setBodyLine(next, "Notes count: ", "Notes count: "+strconv.Itoa(count))
+		return next, next != cur
+	}); err != nil {
 		slog.Warn("forge_review.mark_write_failed", append(eventlog.BeadAttrs(last), "err", err)...)
 		return nil // the next tick reads ungated and retries
 	}

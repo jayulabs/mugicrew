@@ -173,7 +173,7 @@ type Inventory struct {
 // or failing that one stopped mid-rebase on it (its HEAD detached), found in the
 // cwd repo first and then, only if none holds it, in each declared repo dir.
 func Take(id string) (Inventory, error) {
-	b, err := show(id)
+	b, err := bd.Show(id)
 	if err != nil {
 		return Inventory{Bead: bd.Bead{ID: id}}, err
 	}
@@ -202,7 +202,7 @@ func Take(id string) (Inventory, error) {
 		}
 	}
 	if bd.PausedBy(b, bd.PausedCheckup) {
-		ck, _, err := openCheckupOn(id)
+		ck, _, err := bd.OpenCheckupOn(id)
 		if err != nil {
 			return inv, err
 		}
@@ -211,7 +211,8 @@ func Take(id string) (Inventory, error) {
 	if b.Kind == contract.KindRemnant && b.Unclosed() {
 		return inv, nil // its Draft is the respin Checkpoint, published by the respin re-run, not recover; a closed Remnant's is stranded, so recover deletes it
 	}
-	inv.Drafts, err = drafts(id)
+	ds, err := bd.Drafts(id)
+	inv.Drafts = bd.IDs(ds)
 	return inv, err
 }
 
@@ -286,7 +287,7 @@ func Recover(id string, o Opts) (Report, error) {
 	}
 	fenced := !bd.PausedBy(inv.Bead, bd.PausedRecovering)
 	if fenced {
-		if err := pause(id, bd.PausedRecovering); err != nil {
+		if err := bd.Pause(id, bd.PausedRecovering); err != nil {
 			return r, failed(inv.Bead, "fence", err)
 		}
 		r.Lines = append(r.Lines, "fenced with paused:recovering")
@@ -333,14 +334,14 @@ func Recover(id string, o Opts) (Report, error) {
 	}
 	var ids []string
 	if len(inv.Drafts) > 0 {
-		if ids, err = deleteDrafts(id); err != nil {
+		if ids, _, err = bd.DeleteDrafts(id, bd.AcceptedRace("0464", "3: recover drafts delete")); err != nil {
 			return r, failed(b, "delete Drafts", err)
 		}
 		r.Lines = append(r.Lines, "deleted Drafts "+strings.Join(ids, ", "))
 	}
 	unclaimed := b.Status == "in_progress"
 	if unclaimed {
-		if err := unclaim(id); err != nil {
+		if err := bd.Unclaim(id); err != nil {
 			return r, failed(b, "unclaim", err)
 		}
 		r.Lines = append(r.Lines, "unclaimed")
@@ -350,7 +351,7 @@ func Recover(id string, o Opts) (Report, error) {
 		if !bd.PausedBy(b, c) {
 			continue
 		}
-		if err := unpause(id, c); err != nil {
+		if err := bd.Unpause(id, c); err != nil {
 			return r, failed(b, "lift "+c, err)
 		}
 		lift = append(lift, c)
@@ -388,7 +389,7 @@ func Assess(id string, o Opts) (Inventory, string, error) {
 // extra bd read (ADR 0157, Spec FR 4, FR 56).
 func drift(b bd.Bead) error {
 	if bd.RepoStampOf(b) == "" && b.Parent != "" && len(repoDirs()) > 0 {
-		if c, err := show(b.Parent); err == nil {
+		if c, err := bd.Show(b.Parent); err == nil {
 			b = c
 		}
 	}
@@ -487,23 +488,17 @@ func failed(b bd.Bead, step string, err error) error {
 	return &Failed{Bead: b.ID, Step: step, Err: err}
 }
 
-// Recover's seams, vars in dispatch.Abort's style so tests record the call order.
+// Recover's non-bd seams, vars in dispatch.Abort's style so tests record the call order. Every
+// bd call goes straight through bd.Core; a kept Draft branch's outcome goes unrecorded (no
+// per-step events, ADR 0127 §10), it's still there for git branch -D.
 var (
-	show     = bd.Show
-	graphDir = bd.GraphDir
 	// holderAcross finds effort/<id>'s holder; repoDirs is the declared repo = dirs,
 	// read only once the cwd repo holds nothing, and git-free when none is declared.
 	holderAcross = git.HolderAcross
 	repoDirs     = contexts.Repos
-	// openCheckupOn is the open Checkup a paused:checkup fence belongs to.
-	openCheckupOn = bd.OpenCheckupOn
-	abortRebase   = git.AbortRebase
-	dirtyFiles    = git.DirtyFiles
-	drafts        = func(creator string) ([]string, error) {
-		ds, err := bd.Drafts(creator)
-		return bd.IDs(ds), err
-	}
-	sessions = session.Sessions
+	abortRebase  = git.AbortRebase
+	dirtyFiles   = git.DirtyFiles
+	sessions     = session.Sessions
 	// loopState is the loop lock's state through looplock.Read: off is free; on and
 	// draining both hold it.
 	loopState = func() (string, error) {
@@ -533,16 +528,7 @@ var (
 	probe    = liveness.Pids
 	inTree   = liveness.InTree
 	lineage  = liveness.Lineage
-	pause    = bd.Pause
-	unpause  = bd.Unpause
 	dropTree = session.DropOrphan // worktree remove --force, its mugicrew-wt-* parent, prune
-	// ponytail: a kept Draft branch's outcome goes unrecorded (no per-step events,
-	// ADR 0127 §10); it's still there for git branch -D.
-	deleteDrafts = func(creator string) ([]string, error) {
-		ids, _, err := bd.DeleteDrafts(creator, bd.UnderClaim(creator))
-		return ids, err
-	}
-	unclaim = bd.Unclaim
 )
 
 // beadsDir is the graph dir the dispatcher used: $BEADS_DIR, else (recover
@@ -555,5 +541,5 @@ func beadsDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return graphDir(root)
+	return bd.GraphDir(root)
 }

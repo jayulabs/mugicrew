@@ -254,10 +254,29 @@ func (g graphData) done(b *bd.Bead) bool {
 }
 
 func (g graphData) rowDot(b *bd.Bead) string {
+	if _, dead := g.actDead(b); dead {
+		return kept(deadSty.Render("✕"))
+	}
 	if l, ok := g.lookOf(b); ok {
 		return kept(l.sty.Render(l.glyph))
 	}
 	return livenessDot(g.liveOf(b))
+}
+
+// actDead is, on an Actionable row (g.actRow), whether b is a Dead session and the suffix
+// naming the key that clears it: exited resumes on enter, gone recovers on x (ADR 0439 §4).
+// Tree rows draw from a graphData without actRow and keep their look.
+func (g graphData) actDead(b *bd.Bead) (word string, dead bool) {
+	if !g.actRow {
+		return "", false
+	}
+	switch g.leafState(b) {
+	case sExited:
+		return "exited — enter resumes", true
+	case sGone:
+		return "session gone — x recovers", true
+	}
+	return "", false
 }
 
 // sessionLine is the detail's session field value, and whether b has a session.
@@ -305,6 +324,9 @@ func (g graphData) rowSuffix(b *bd.Bead) string {
 	}
 	if l, ok := g.waitLook(b); ok {
 		return ageSuffix(b) + "  " + l.sty.Render(l.word)
+	}
+	if word, dead := g.actDead(b); dead {
+		return ageSuffix(b) + "  " + deadSty.Render(word)
 	}
 	if _, ok := g.lookOf(b); !ok && restsClaimed(b.Kind) && b.Status == "in_progress" {
 		return "  " + dimSt.Render("idle — enter to resume")

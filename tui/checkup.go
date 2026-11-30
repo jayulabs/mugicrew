@@ -13,12 +13,9 @@ import (
 
 var keyCheckup = verbKey("c", "checkup")
 
-// The launch's reads and writes, vars so tests file nothing against a live bd.
-var (
-	checkupRefusal = chopper.CheckupRefusal
-	openCheckupOn  = bd.OpenCheckupOn
-	newCheckup     = bd.NewCheckup
-)
+// checkupRefusal is chopper's refusal check, a var so a test scripts the verdict (it reads
+// git and sessions, no bd).
+var checkupRefusal = chopper.CheckupRefusal
 
 // canCheckup is c's gate: any bead but a Checkup, open or closed (ADR 0274).
 func canCheckup(b *bd.Bead) bool { return b != nil && b.Kind != contract.KindCheckup }
@@ -46,7 +43,7 @@ func (m Model) checkupKey(b bd.Bead) (tea.Model, tea.Cmd) {
 // fileCheckup is runCheckup's body up to the launch: refuse, find or file the
 // Checkup, fence the target.
 func fileCheckup(target bd.Bead, problem string) checkupFiledMsg {
-	id, err := chopper.FileCheckup(chopper.CheckupFiling{Refusal: checkupRefusal, OpenOn: openCheckupOn, New: newCheckup, Fence: pauseBead}, target, problem)
+	id, err := chopper.FileCheckup(chopper.CheckupFiling{Refusal: checkupRefusal, OpenOn: bd.OpenCheckupOn, New: bd.NewCheckupUnder, Fence: bd.Pause}, target, problem)
 	if err != nil {
 		return checkupFiledMsg{err: err}
 	}
@@ -71,8 +68,8 @@ func (m Model) checkupFiled(msg checkupFiledMsg) (tea.Model, tea.Cmd) {
 // lifted from each related bead no other open Checkup still holds.
 func closeCheckup(b bd.Bead) error {
 	return chopper.CloseCheckup(chopper.CheckupClosing{
-		Close:   closeBead,
-		OpenOn:  openCheckupOn,
-		Unpause: unpauseBead,
+		Close:   bd.Close,
+		OpenOn:  bd.OpenCheckupOn,
+		Unpause: bd.Unpause,
 	}, b, chopper.ReasonDropped)
 }

@@ -9,9 +9,6 @@ import (
 	"jayulabs.org/mugicrew/bd"
 )
 
-// newOffshoot is the bd leg of `signal offshoot`; a var so tests fake it.
-var newOffshoot = bd.NewOffshoot
-
 // runSignalOffshoot files an offshoot Signal ordered against its cause's
 // container, or unordered with the reason (ADR 0267). Whatever the order, it
 // climbs to its cause's Initiative and is born that open Initiative's direct
@@ -40,12 +37,12 @@ func runSignalOffshoot(argv []string, w io.Writer) error {
 	if outsideSet && *outside == "" {
 		return errors.New(usage)
 	}
-	cause, err := showBead(*from)
+	cause, err := bd.Show(*from)
 	if err != nil {
 		return fmt.Errorf("signal offshoot: cause %s: %w", *from, err)
 	}
 
-	parent, place, container, init, err := bd.OffshootPlacement(cause, showBead)
+	parent, place, container, init, err := bd.OffshootPlacement(cause, bd.Show)
 	if err != nil {
 		return fmt.Errorf("signal offshoot: %w", err)
 	}
@@ -53,7 +50,7 @@ func runSignalOffshoot(argv []string, w io.Writer) error {
 		parent, place = "", "Initiative: outside (filer: "+*outside+")"
 	}
 
-	line, edge := "Order: none", ""
+	line, ord, ctr := "Order: none", bd.Unordered, ""
 	if *order != "none" {
 		switch {
 		case container.ID == "":
@@ -61,9 +58,9 @@ func runSignalOffshoot(argv []string, w io.Writer) error {
 		case container.Status == "closed":
 			line = fmt.Sprintf("Order: unordered (%s is closed)", container.Title)
 		case *order == "follow-up":
-			line, edge = "Order: follow-up of "+container.Title, "blocked-by:"+container.ID
+			line, ord, ctr = "Order: follow-up of "+container.Title, bd.FollowUp, container.ID
 		default:
-			line, edge = "Order: prerequisite of "+container.Title, "blocks:"+container.ID
+			line, ord, ctr = "Order: prerequisite of "+container.Title, bd.Prerequisite, container.ID
 		}
 	}
 
@@ -75,14 +72,15 @@ func runSignalOffshoot(argv []string, w io.Writer) error {
 		return nil
 	}
 	body := *desc + "\n\n"
-	id, err := newOffshoot(*title, body+line+"\n"+place, *by, *from, edge, parent)
-	if err != nil && edge != "" {
+	race := bd.AcceptedRace("0459", "3: signal offshoot placement")
+	id, err := bd.NewOffshoot(*title, body+line+"\n"+place, *by, *from, ctr, ord, parent, race)
+	if err != nil && ord != bd.Unordered {
 		reason := bd.CarrySkipReason(err)
 		if reason == "" {
 			return fmt.Errorf("signal offshoot: %w", err)
 		}
 		line = fmt.Sprintf("Order: unordered (%s)", reason)
-		id, err = newOffshoot(*title, body+line+"\n"+place, *by, *from, "", parent)
+		id, err = bd.NewOffshoot(*title, body+line+"\n"+place, *by, *from, "", bd.Unordered, parent, race)
 	}
 	if err != nil {
 		return fmt.Errorf("signal offshoot: %w", err)

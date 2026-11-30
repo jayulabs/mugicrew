@@ -2,10 +2,13 @@ package chopper
 
 import (
 	"bytes"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
@@ -37,16 +40,10 @@ func TestListShowsStrandedBeads(t *testing.T) {
 		"effort/mc-busy": "/tmp/mugicrew-wt-3/wt",
 		"effort/mc-nest": "/tmp/mugicrew-wt-4/wt",
 	}
-	var writes []string
-	write := func(name string) { writes = append(writes, name) }
-	set(t, &inProgress, func() ([]bd.Bead, error) {
-		return []bd.Bead{beads["mc-dead"], beads["mc-live"], beads["mc-hitl"],
-			beads["mc-human"], beads["mc-nest"]}, nil
-	})
-	set(t, &pausedList, func() ([]bd.Bead, error) {
-		return []bd.Bead{beads["mc-dead"], beads["mc-amb"], beads["mc-reb"],
-			{ID: "mc-man", Kind: contract.KindBuild, Status: "open", Labels: []string{"paused:manual"}}}, nil
-	})
+	g := bdtest.New(t, beads["mc-dead"], beads["mc-live"], beads["mc-hitl"], beads["mc-human"], beads["mc-nest"],
+		beads["mc-amb"], beads["mc-reb"], beads["mc-busy"],
+		bd.Bead{ID: "mc-man", Kind: contract.KindBuild, Status: "open", Labels: []string{"paused:manual"}},
+		bdtest.Draft("mc-dead", bd.Bead{ID: "mc-d1", Kind: contract.KindBuild}), bdtest.Draft("mc-dead", bd.Bead{ID: "mc-d2", Kind: contract.KindBuild}))
 	set(t, &worktrees, func() ([]git.Worktree, error) {
 		return []git.Worktree{
 			{Path: "/repo", Branch: "main"},
@@ -63,7 +60,6 @@ func TestListShowsStrandedBeads(t *testing.T) {
 	set(t, &nestedHosts, func() (map[string]string, error) {
 		return map[string]string{"/tmp/mugicrew-wt-4/wt": "effort/mc-nest"}, nil
 	})
-	set(t, &show, func(id string) (bd.Bead, error) { return beads[id], nil })
 	set(t, &holderAcross, func(branch string, _ map[string]string) (git.Holder, git.Repo, error) {
 		if branch == "effort/mc-reb" {
 			return git.Holder{Path: "/tmp/mugicrew-wt-2/wt", Rebasing: true}, "", nil
@@ -75,12 +71,6 @@ func TestListShowsStrandedBeads(t *testing.T) {
 			return 3, nil
 		}
 		return 0, nil
-	})
-	set(t, &drafts, func(id string) ([]string, error) {
-		if id == "mc-dead" {
-			return []string{"mc-d1", "mc-d2"}, nil
-		}
-		return nil, nil
 	})
 	set(t, &sessions, func() (map[string]session.Info, error) {
 		return map[string]session.Info{"mc-hitl": {Session: "mc-hitl", State: session.Exited}}, nil
@@ -104,12 +94,6 @@ func TestListShowsStrandedBeads(t *testing.T) {
 	})
 	set(t, &loopState, func() (string, error) { return looplock.On, nil }) // the loop being on decides no AFK verdict
 	set(t, &lineage, func(pid int) []int { return []int{pid} })
-	set(t, &pause, func(string, string) error { write("pause"); return nil })
-	set(t, &unpause, func(string, string) error { write("unpause"); return nil })
-	set(t, &abortRebase, func(string) error { write("abort rebase"); return nil })
-	set(t, &dropTree, func(string) error { write("drop"); return nil })
-	set(t, &deleteDrafts, func(string) ([]string, error) { write("delete drafts"); return nil, nil })
-	set(t, &unclaim, func(string) error { write("unclaim"); return nil })
 
 	var out bytes.Buffer
 	if err := List(&out); err != nil {
@@ -158,6 +142,10 @@ func TestListShowsStrandedBeads(t *testing.T) {
 	if head < 0 || !strings.Contains(s[head:], "/tmp/mugicrew-wt-land/wt") || strings.Contains(s[head:], "mugicrew-wt-4") || strings.Contains(s[:head], "mugicrew-wt-land") {
 		t.Errorf("the land tree must sit under its own UNOWNED heading:\n%s", s)
 	}
+	writes := slices.DeleteFunc(g.Calls(), func(c string) bool {
+		verb, _, _ := strings.Cut(c, " ")
+		return slices.Contains([]string{"Show", "List", "Ready", "Edges", "Comments", "Skeleton", "SearchClosed", "GraphDir"}, verb)
+	})
 	if len(writes) > 0 || len(*evs) > 0 {
 		t.Errorf("the listing wrote %v and logged %v; want neither", writes, eventlogtest.Names(*evs))
 	}
@@ -165,8 +153,7 @@ func TestListShowsStrandedBeads(t *testing.T) {
 
 // Nothing stranded says so.
 func TestListEmpty(t *testing.T) {
-	set(t, &inProgress, func() ([]bd.Bead, error) { return nil, nil })
-	set(t, &pausedList, func() ([]bd.Bead, error) { return nil, nil })
+	bdtest.New(t)
 	set(t, &worktrees, func() ([]git.Worktree, error) { return []git.Worktree{{Path: "/repo", Branch: "main"}}, nil })
 	set(t, &rebasing, func() (map[string]string, error) { return nil, nil })
 	var out bytes.Buffer
@@ -187,8 +174,8 @@ func TestListBareShellReadsHeldFlock(t *testing.T) {
 	}
 	t.Cleanup(func() { h.Release() })
 	t.Setenv("BEADS_DIR", "")
-	set(t, &git.RepoRoot, func() (string, error) { return "/repo", nil })
-	set(t, &graphDir, func(string) (string, error) { return dir, nil })
+	set(t, &git.RepoRoot, func() (string, error) { return filepath.Dir(dir), nil })
+	bdtest.New(t).SetGraphDir(dir)
 
 	bead := bd.Bead{ID: "mc-held", Kind: contract.KindBuild, Parent: "mc-cp", Status: "in_progress"}
 	got := orphanedClaims([]Inventory{{Bead: bead}}, nil)

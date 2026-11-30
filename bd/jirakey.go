@@ -11,7 +11,9 @@ const JiraRefPrefix = "jira-"
 
 // JiraKeyOf is the bare key ("KEY-123") a Land subject ends with when container (a Chart
 // or Checkpoint) traces to a Jira work item, else "". Computed per Landing, never stored.
-func JiraKeyOf(container Bead) (string, error) { return jiraKeyOf(container, CausedBy, Show) }
+func JiraKeyOf(container Bead) (string, error) {
+	return jiraKeyOf(container, CausedByAcrossRespin, Show)
+}
 
 // jiraKeyOf walks container, then its caused-by predecessors (Checkpoint to Spec
 // to Chart to Signal, as far as each edge exists), then its parent if that is a

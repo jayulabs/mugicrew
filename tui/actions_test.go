@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,10 +14,12 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/liveness"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/session"
@@ -34,33 +37,32 @@ func (fakeCrew) Launch(contract.Ctx, contract.Bead) (contract.LaunchCommand, err
 func stubActions(t *testing.T) *[]string {
 	t.Helper()
 	var calls []string
+	sawAtStart = map[string]bd.Bead{}
 	rec := func(name string, args ...any) {
 		calls = append(calls, strings.TrimSpace(fmt.Sprintln(append([]any{name}, args...)...)))
 	}
 	var saved []func()
 	save := func(f func()) { saved = append(saved, f) }
 	{
-		a, b, c, d, e, f := startSession, hitlClaim, hitlUnclaim, switchSession, dropSession, dropOrphan
+		a, d, e, f := startSession, switchSession, dropSession, dropOrphan
 		save(func() {
-			startSession, hitlClaim, hitlUnclaim, switchSession, dropSession, dropOrphan = a, b, c, d, e, f
+			startSession, switchSession, dropSession, dropOrphan = a, d, e, f
 		})
-		startSession = func(b bd.Bead, _ contract.AgentCommand) error { rec("startSession", b.ID); return nil }
-		hitlClaim = func(id string) error { rec("hitlClaim", id); return nil }
-		hitlUnclaim = func(id string) error { rec("hitlUnclaim", id); return nil }
+		// The claim happens before the launch: the session seam reads the graph as it is called.
+		startSession = func(b bd.Bead, _ contract.AgentCommand) error {
+			rec("startSession", b.ID)
+			if got, err := bd.Show(b.ID); err == nil {
+				sawAtStart[b.ID] = got
+			}
+			return nil
+		}
 		switchSession = func(id string) error { rec("switchSession", id); return nil }
 		dropSession = func(b bd.Bead, _ session.Info) error { rec("dropSession", b.ID); return nil }
 		dropOrphan = func(wt string) error { rec("dropOrphan", wt); return nil }
 	}
 	{
-		a, b, c := pauseBead, unpauseBead, updateBead
-		save(func() { pauseBead, unpauseBead, updateBead = a, b, c })
-		pauseBead = func(id, _ string) error { rec("pauseBead", id); return nil }
-		unpauseBead = func(id, _ string) error { rec("unpauseBead", id); return nil }
-		updateBead = func(id string, args []string) error { rec("updateBead", id, args); return nil }
-	}
-	{
-		a, b, c, d := abortEffort, assessRecover, recoverBead, readyFrontier
-		save(func() { abortEffort, assessRecover, recoverBead, readyFrontier = a, b, c, d })
+		a, b, c, d, e := abortEffort, assessRecover, recoverBead, claimBead, newPressView
+		save(func() { abortEffort, assessRecover, recoverBead, claimBead, newPressView = a, b, c, d, e })
 		abortEffort = func(id, _ string) ([]int, bool, error) { rec("abortEffort", id); return nil, false, nil }
 		assessRecover = func(id string, _ chopper.Opts) (chopper.Inventory, string, error) {
 			rec("assessRecover", id)
@@ -70,7 +72,9 @@ func stubActions(t *testing.T) *[]string {
 			rec("recoverBead", id, o.Discard)
 			return chopper.Report{Verdict: "dead"}, nil
 		}
-		readyFrontier = func() ([]bd.Bead, error) { rec("readyFrontier"); return nil, errors.New("stop here") }
+		// run-now's press ends here: its reads run on the graph, and the claim is the recorder
+		newPressView = func(func() *git.EffortSet, ...[]bd.Bead) loop.View { return pressView{} }
+		claimBead = func(b bd.Bead) (*liveness.Hold, error) { rec("claimBead", b.ID); return nil, errors.New("stop here") }
 	}
 	{
 		a := readSessions
@@ -90,6 +94,29 @@ func stubActions(t *testing.T) *[]string {
 		dirtyFiles = 0
 	})
 	return &calls
+}
+
+// sawAtStart is each bead as the stubbed startSession read it off the graph when called.
+var sawAtStart map[string]bd.Bead
+
+// claimedByMe is whether the graph holds id in progress and assigned to this process.
+func claimedByMe(t *testing.T, id string) bool {
+	t.Helper()
+	b, err := bd.Show(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Status == "in_progress" && b.Assignee == bdtest.Actor
+}
+
+// pausedOn is whether id carries paused:<cause> on the graph.
+func pausedOn(t *testing.T, id, cause string) bool {
+	t.Helper()
+	b, err := bd.Show(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Contains(b.Labels, "paused:"+cause)
 }
 
 var dirtyFiles int // the files the stubbed recover inventory reports
@@ -177,7 +204,7 @@ func TestGuardedActionsAskFirst(t *testing.T) {
 		{"launch a paused bead", "pz", "enter", "Launch paused bead?", "startSession", nil},
 		{"launch a blocked, paused bead", "pzblk", "enter", "Launch blocked, paused bead?", "startSession", nil},
 		{"launch a paused Initiative head", "pini", "enter", "Launch paused bead?", "startSession", nil},
-		{"run a blocked bead now", "resblk", "enter", "Run blocked bead now?", "readyFrontier", nil},
+		{"run a blocked bead now", "resblk", "enter", "Run blocked bead now?", "claimBead", nil},
 	} {
 		for _, answer := range []struct {
 			name string
@@ -295,18 +322,20 @@ func TestUnguardedActionsFireAtOnce(t *testing.T) {
 		name, id string
 		k        tea.KeyMsg
 		want     string
+		onGraph  func(t *testing.T) bool // the graph's end state, where the press writes bd
+		prio     int                     // the priority the graph holds afterwards; 0 with want "" means untested
 	}{
-		{"enter launches", "sig", enterKey(), "startSession sig"},
-		{"enter attaches", "sess", enterKey(), "switchSession sess"},
-		{"enter launches an Initiative head", "ini", enterKey(), "startSession ini"},
-		{"b launches", "sig", runeKey("b"), "startSession sig"},
-		{"p pauses", "sig", runeKey("p"), "pauseBead sig"},
-		{"p unpauses", "pz", runeKey("p"), "unpauseBead pz"},
-		{"+ raises", "sig", runeKey("+"), "updateBead sig [--priority 1]"},
-		{"= raises", "sig", runeKey("="), "updateBead sig [--priority 1]"},
-		{"- lowers", "sig", runeKey("-"), "updateBead sig [--priority 3]"},
-		{"_ lowers", "sig", runeKey("_"), "updateBead sig [--priority 3]"},
-		{"enter runs", "res", enterKey(), "readyFrontier"},
+		{"enter launches", "sig", enterKey(), "startSession sig", func(t *testing.T) bool { return claimedByMe(t, "sig") }, 0},
+		{"enter attaches", "sess", enterKey(), "switchSession sess", nil, 0},
+		{"enter launches an Initiative head", "ini", enterKey(), "startSession ini", func(t *testing.T) bool { return claimedByMe(t, "ini") }, 0},
+		{"b launches", "sig", runeKey("b"), "startSession sig", func(t *testing.T) bool { return claimedByMe(t, "sig") }, 0},
+		{"p pauses", "sig", runeKey("p"), "", func(t *testing.T) bool { return pausedOn(t, "sig", "manual") }, 0},
+		{"p unpauses", "pz", runeKey("p"), "", func(t *testing.T) bool { return !pausedOn(t, "pz", "manual") }, 0},
+		{"+ raises", "sig", runeKey("+"), "", nil, 1},
+		{"= raises", "sig", runeKey("="), "", nil, 1},
+		{"- lowers", "sig", runeKey("-"), "", nil, 3},
+		{"_ lowers", "sig", runeKey("_"), "", nil, 3},
+		{"enter runs", "res", enterKey(), "claimBead res", nil, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m, calls := actModel(t)
@@ -315,8 +344,16 @@ func TestUnguardedActionsFireAtOnce(t *testing.T) {
 				t.Fatalf("opened a dialog: %+v", m.modals)
 			}
 			settle(t, m, cmd)
-			if !has(*calls, c.want) {
+			if c.want != "" && !has(*calls, c.want) {
 				t.Errorf("calls = %v, want %q", *calls, c.want)
+			}
+			if c.onGraph != nil && !c.onGraph(t) {
+				t.Errorf("the graph does not hold %s's end state", c.name)
+			}
+			if c.prio != 0 {
+				if got := graph(t).Bead(c.id).Priority; got != c.prio {
+					t.Errorf("priority on the graph = P%d, want P%d", got, c.prio)
+				}
 			}
 		})
 	}
@@ -523,8 +560,11 @@ func TestEnterOnInitiativeHeadClaimsIt(t *testing.T) {
 	m, calls := actModel(t)
 	m, cmd := at(t, m, "ini", enterKey())
 	settle(t, m, cmd)
-	if !has(*calls, "hitlClaim ini") || !has(*calls, "startSession ini") {
+	if !claimedByMe(t, "ini") || !has(*calls, "startSession ini") {
 		t.Errorf("calls = %v", *calls)
+	}
+	if got := sawAtStart["ini"]; got.Status != "in_progress" || got.Assignee != bdtest.Actor {
+		t.Errorf("startSession read ini as %q held by %q, want it already claimed", got.Status, got.Assignee)
 	}
 }
 
@@ -537,12 +577,12 @@ func TestPausedInitiativeClaimsAfterY(t *testing.T) {
 		m, calls := actModel(t)
 		m, cmd := at(t, m, "pini", enterKey())
 		m = settle(t, m, cmd)
-		if has(*calls, "hitlClaim") {
+		if claimedByMe(t, "pini") {
 			t.Fatalf("claimed before the answer: %v", *calls)
 		}
 		m, cmd = send(t, m, c.k)
 		settle(t, m, cmd)
-		if has(*calls, "hitlClaim pini") != c.want || has(*calls, "startSession pini") != c.want {
+		if claimedByMe(t, "pini") != c.want || has(*calls, "startSession pini") != c.want {
 			t.Errorf("answer %v: calls = %v", c.k, *calls)
 		}
 	}
@@ -550,12 +590,14 @@ func TestPausedInitiativeClaimsAfterY(t *testing.T) {
 
 // An Initiative whose session fails to start releases the claim it took (Spec FR5).
 func TestFailedInitiativeStartUnclaims(t *testing.T) {
-	m, calls := actModel(t)
+	m, _ := actModel(t)
 	seam(t, &startSession, func(bd.Bead, contract.AgentCommand) error { return errors.New("no tmux") })
 	m, cmd := at(t, m, "ini", enterKey())
 	settle(t, m, cmd)
-	if !has(*calls, "hitlClaim ini") || !has(*calls, "hitlUnclaim ini") {
-		t.Errorf("calls = %v", *calls)
+	claim := graph(t).CallIndex(func(c string) bool { return c == "Claim ini" })
+	unclaim := graph(t).CallIndex(func(c string) bool { return c == "Unclaim ini" })
+	if b := graph(t).Bead("ini"); claim < 0 || unclaim <= claim || b.Status != "open" || b.Assignee != "" {
+		t.Errorf("ini = %q held by %q, calls = %v; want a claim then an unclaim, left open and unassigned", b.Status, b.Assignee, graph(t).Calls())
 	}
 }
 
@@ -750,7 +792,7 @@ func TestRunNowRefusesBeforeDialog(t *testing.T) {
 			m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{"live": true}, sessions: actionSessions(), slowTier: true, cpTips: map[string]string{"hcp": "abc"}})
 			m = pick(t, m, "s", "any") // done is closed
 			m, cmd := at(t, m, c.id, enterKey())
-			if cmd != nil || len(m.modals) != 0 || !strings.Contains(statusOf(m), c.say) || has(*calls, "readyFrontier") {
+			if cmd != nil || len(m.modals) != 0 || !strings.Contains(statusOf(m), c.say) || has(*calls, "claimBead") {
 				t.Errorf("cmd=%v modals=%d status=%q calls=%v, want %q", cmd != nil, len(m.modals), statusOf(m), *calls, c.say)
 			}
 		})
@@ -759,7 +801,7 @@ func TestRunNowRefusesBeforeDialog(t *testing.T) {
 		m, calls := actModel(t)
 		m, _ = at(t, m, "resblk", runeKey("p")) // starts a write on it
 		m, cmd := send(t, m, enterKey())
-		if cmd != nil || len(m.modals) != 0 || !strings.Contains(statusOf(m), "write in flight") || has(*calls, "readyFrontier") {
+		if cmd != nil || len(m.modals) != 0 || !strings.Contains(statusOf(m), "write in flight") || has(*calls, "claimBead") {
 			t.Errorf("cmd=%v modals=%d status=%q", cmd != nil, len(m.modals), statusOf(m))
 		}
 	})
@@ -820,19 +862,23 @@ func TestPreviewNamesRetryVerb(t *testing.T) {
 func TestLaunchClaimRefusals(t *testing.T) {
 	for _, c := range []struct {
 		name    string
-		err     error
+		prep    func(g *bdtest.Fake) // the graph the claim meets, behind the Model's stale snapshot
+		held    string               // the assignee the graph still shows afterwards
 		want    string
 		refused bool
 	}{
-		{"held", &bd.HeldError{Holder: "A", Err: errors.New("cannot reassign sig: held by \"A\"\nmore")}, "sig is claimed by A — not launched", true},
-		{"since", fmt.Errorf("%w: raw\nstderr", bd.ErrClaimedSince), "sig was claimed since the last refresh — not launched", true},
-		{"other", errors.New("boom"), "launch: claim: boom", false},
+		{"held", func(g *bdtest.Fake) {
+			g.Mutate("sig", func(b *bd.Bead) { b.Status, b.Assignee = "in_progress", "A" })
+		}, "A", "sig is claimed by A — not launched", true},
+		// this process's own claim: it stays held, proving no unclaim ran
+		{"since", func(g *bdtest.Fake) {
+			g.Mutate("sig", func(b *bd.Bead) { b.Status, b.Assignee = "in_progress", bdtest.Actor })
+		}, bdtest.Actor, "sig was claimed since the last refresh — not launched", true},
+		{"other", func(g *bdtest.Fake) { g.FailOn("Claim", "sig", errors.New("boom")) }, "", "launch: claim: boom", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m, calls := actModel(t)
-			orig := hitlClaim
-			t.Cleanup(func() { hitlClaim = orig })
-			hitlClaim = func(string) error { return c.err }
+			c.prep(graph(t))
 			m, cmd := at(t, m, "sig", enterKey())
 			var done launchDoneMsg
 			var walk func(tea.Cmd)
@@ -858,8 +904,11 @@ func TestLaunchClaimRefusals(t *testing.T) {
 			if !strings.Contains(s, c.want) || (c.refused && (strings.Contains(s, "claim:") || strings.Contains(s, "\n"))) {
 				t.Errorf("status = %q, want %q", s, c.want)
 			}
-			if (reload != nil) != c.refused || has(*calls, "startSession") || has(*calls, "hitlUnclaim") {
+			if (reload != nil) != c.refused || has(*calls, "startSession") {
 				t.Errorf("reload=%v calls=%v", reload != nil, *calls)
+			}
+			if got := graph(t).Bead("sig").Assignee; got != c.held {
+				t.Errorf("sig held by %q afterwards, want %q", got, c.held)
 			}
 		})
 	}

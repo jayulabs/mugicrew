@@ -73,12 +73,12 @@ func TestLandingOfRelabelledUnstampedCheckpointErrorsOnMissingRef(t *testing.T) 
 	repoDirOf = func(bd.Bead) (git.Repo, string) { return git.Repo(child), "child" }
 	cp := openCheckpoint()
 	cp.Labels = []string{"context:x"} // relabelled, no repo: stamp
-	showBead = func(string) (bd.Bead, error) { return cp, nil }
-	err := reconcileLanding(openLanding("cafef00d"))
+	r.rg.Mutate("ws-cp", func(b *bd.Bead) { b.Labels = cp.Labels })
+	err := reconcileLanding(r.landing("cafef00d"))
 	if !errors.Is(err, git.ErrMissingRef) {
 		t.Fatalf("err = %v, want ErrMissingRef", err)
 	}
-	if len(r.landed) != 0 || len(r.spawned) != 0 || len(r.closed) != 0 || len(r.reasons) != 0 {
-		t.Errorf("land %v spawn %v close %v %v, want nothing irreversible", r.landed, r.spawned, r.closed, r.reasons)
+	if len(r.landed) != 0 || len(r.spawned()) != 0 || len(r.closed()) != 0 || len(r.reasons()) != 0 {
+		t.Errorf("land %v spawn %v close %v %v, want nothing irreversible", r.landed, r.spawned(), r.closed(), r.reasons())
 	}
 }

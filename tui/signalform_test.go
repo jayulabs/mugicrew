@@ -2,15 +2,19 @@ package tui
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/git"
 )
 
 func ctrlS() tea.KeyMsg  { return tea.KeyMsg{Type: tea.KeyCtrlS} }
@@ -72,83 +76,177 @@ func TestFormPriorityAcceptsShiftedAndUnshiftedKeys(t *testing.T) {
 }
 
 func TestFormEmptyTitleRefused(t *testing.T) {
-	seam(t, &newSignal, func(string, string) (string, error) { t.Fatal("filed"); return "", nil })
 	m := press(t, pressN(t, formModel(t), "s"), ctrlS())
-	if len(m.modals) != 1 || !strings.Contains(view(m), "title required") {
+	if len(m.modals) != 1 || !strings.Contains(view(m), "title required") || len(filedOf(t, contract.KindSignal)) != 0 {
 		t.Errorf("modals %d:\n%s", len(m.modals), view(m))
 	}
 }
 
-func TestFormCreateWritesPriorityOnlyWhenNotP2(t *testing.T) {
-	var got, upd []string
-	seam(t, &newSignal, func(title, desc string) (string, error) { got = append(got, title, desc); return "s9", nil })
-	seam(t, &updateBead, func(id string, a []string) error { upd = append([]string{id}, a...); return nil })
+func TestFormCreateBornAtItsPriority(t *testing.T) {
 	m := typeText(t, pressN(t, formModel(t), "s"), "Fix it")
 	m = press(t, press(t, m, tabKey()), ctrlS()) // ctrl+s from the priority field
-	if !slices.Equal(got, []string{"Fix it", ""}) || upd != nil || len(m.modals) != 0 || !strings.Contains(m.status, "filed Signal s9") {
-		t.Fatalf("P2: got %v upd %v modals %d status %q", got, upd, len(m.modals), m.status)
+	got := filedOf(t, contract.KindSignal)
+	if len(got) != 1 || got[0].Title != "Fix it" || got[0].Description != "" || got[0].Priority != defaultPrio || len(m.modals) != 0 || !strings.Contains(m.status, "filed Signal "+got[0].ID) {
+		t.Fatalf("P2: filed %+v modals %d status %q", got, len(m.modals), m.status)
 	}
 	m = typeText(t, pressN(t, m, "s"), "Hi")
 	m = press(t, press(t, m, tabKey()), runeKey("+"))
 	m = press(t, m, ctrlS())
-	if !slices.Equal(upd, []string{"s9", "--priority", "1"}) {
-		t.Errorf("update %v", upd)
+	got = filedOf(t, contract.KindSignal)
+	if len(got) != 2 || got[1].Title != "Hi" || got[1].Priority != 1 {
+		t.Errorf("filed %+v, want the second Signal born at P1", got)
+	}
+	if strings.Contains(m.status, "priority was not set") {
+		t.Errorf("status %q", m.status)
 	}
 }
 
 func TestFormCreateFailureKeepsForm(t *testing.T) {
-	seam(t, &newSignal, func(string, string) (string, error) { return "", errTest })
 	m := typeText(t, pressN(t, formModel(t), "s"), "T")
+	graph(t).FailOn("Create", "*", errTest)
 	m = press(t, m, ctrlS())
 	if len(m.modals) != 1 || !strings.Contains(view(m), "boom") || m.modals[0].sf.title.text != "T" {
 		t.Errorf("failed write lost the form:\n%s", view(m))
 	}
 }
 
-func TestFormEditWritesOnlyChangedFlags(t *testing.T) {
-	var args []string
-	writes := 0
-	seam(t, &showBead, func(id string) (bd.Bead, error) { b, _ := formModel(t).pinned(id); return b, nil })
-	seam(t, &updateBead, func(id string, a []string) error { args = a; writes++; return nil })
-	m := press(t, editForm(t), ctrlS()) // nothing changed
-	if writes != 0 || len(m.modals) != 0 {
-		t.Fatalf("unchanged save: writes %d modals %d", writes, len(m.modals))
-	}
-	m = typeText(t, editForm(t), "!")
-	m = press(t, m, ctrlS())
-	if !slices.Equal(args, []string{"--title", "Long description!"}) || len(m.modals) != 0 {
-		t.Errorf("args %v", args)
-	}
-	m = press(t, editForm(t), tabKey())
-	m = press(t, press(t, m, runeKey("-")), ctrlS())
-	if !slices.Equal(args, []string{"--priority", "3"}) {
-		t.Errorf("args %v", args)
-	}
+func TestFormEditWritesOnlyChangedFields(t *testing.T) {
+	t.Run("unchanged writes nothing", func(t *testing.T) {
+		m := editForm(t)
+		before := graph(t).Bead("long") // the first send mirrored the fixture
+		m = press(t, m, ctrlS())
+		if len(m.modals) != 0 || !reflect.DeepEqual(graph(t).Bead("long"), before) {
+			t.Errorf("unchanged save: modals %d, bead %+v", len(m.modals), graph(t).Bead("long"))
+		}
+	})
+	t.Run("title", func(t *testing.T) {
+		m := press(t, typeText(t, editForm(t), "!"), ctrlS())
+		b := graph(t).Bead("long")
+		if b.Title != "Long description!" || b.Priority != 2 || len(m.modals) != 0 {
+			t.Errorf("bead %q P%d, modals %d", b.Title, b.Priority, len(m.modals))
+		}
+	})
+	t.Run("priority", func(t *testing.T) {
+		m := press(t, editForm(t), tabKey())
+		press(t, press(t, m, runeKey("-")), ctrlS())
+		if b := graph(t).Bead("long"); b.Priority != 3 || b.Title != "Long description" {
+			t.Errorf("bead %q P%d", b.Title, b.Priority)
+		}
+	})
+	t.Run("all three in one write", func(t *testing.T) {
+		m := typeText(t, editForm(t), "!")
+		m = press(t, press(t, m, tabKey()), runeKey("+"))
+		m = press(t, m, tabKey())
+		m = typeText(t, m, "new body")
+		press(t, m, ctrlS())
+		if b := graph(t).Bead("long"); b.Title != "Long description!" || b.Priority != 1 || !strings.Contains(b.Description, "new body") {
+			t.Errorf("bead %q P%d desc %q", b.Title, b.Priority, b.Description)
+		}
+	})
 }
 
 func TestFormEditClash(t *testing.T) {
-	var args []string
-	cur := bd.Bead{}
-	seam(t, &showBead, func(string) (bd.Bead, error) { return cur, nil })
-	seam(t, &updateBead, func(id string, a []string) error { args = a; return nil })
-	m := formModel(t)
-	cur, _ = m.pinned("long")
-	cur.Title = "Changed elsewhere"
-	m = typeText(t, editForm(t), "!") // title edited
-	m = press(t, m, ctrlS())
-	if args != nil || len(m.modals) != 1 || !strings.Contains(m.status, "title") || !strings.Contains(view(m), "title changed elsewhere") {
-		t.Fatalf("clash saved: args %v modals %d status %q", args, len(m.modals), m.status)
+	t.Run("a clash on an edited field refuses and writes nothing", func(t *testing.T) {
+		m := editForm(t)
+		graph(t).Mutate("long", func(b *bd.Bead) { b.Title = "Changed elsewhere" })
+		m = press(t, typeText(t, m, "!"), ctrlS())
+		if b := graph(t).Bead("long"); b.Title != "Changed elsewhere" || len(m.modals) != 1 || !strings.Contains(m.status, "title") || !strings.Contains(view(m), "title changed elsewhere") {
+			t.Fatalf("clash saved: title %q modals %d status %q", b.Title, len(m.modals), m.status)
+		}
+	})
+	t.Run("a clash on a field the human did not change still saves", func(t *testing.T) {
+		m := editForm(t)
+		graph(t).Mutate("long", func(b *bd.Bead) { b.Title = "Changed elsewhere" })
+		press(t, press(t, press(t, m, tabKey()), runeKey("-")), ctrlS())
+		if b := graph(t).Bead("long"); b.Priority != 3 || b.Title != "Changed elsewhere" {
+			t.Errorf("bead %q P%d", b.Title, b.Priority)
+		}
+	})
+}
+
+// The form's re-read is inside the land lock (ADR 0438 §2), as jinbe's editShared's is: a
+// line a land-locked writer added to the body before the form's write is not dropped.
+func TestFormEditWritesUnderTheLandLockAndRereadsInsideIt(t *testing.T) {
+	t.Run("a title edit keeps the line a land-locked writer added", func(t *testing.T) {
+		m := editForm(t)
+		graph(t).Mutate("long", func(b *bd.Bead) { b.Description += "\nRate limited: 5" }) // lands after the form opened
+		m = press(t, typeText(t, m, "!"), ctrlS())
+		if b := graph(t).Bead("long"); b.Title != "Long description!" || !strings.Contains(b.Description, "Rate limited: 5") || len(m.modals) != 0 {
+			t.Errorf("title %q, the interleaved line kept %v, modals %d", b.Title, strings.Contains(b.Description, "Rate limited: 5"), len(m.modals))
+		}
+	})
+	t.Run("a description edit over a body that gained a line is refused", func(t *testing.T) {
+		m := editForm(t)
+		graph(t).Mutate("long", func(b *bd.Bead) { b.Description += "\nRate limited: 6" })
+		m = press(t, press(t, press(t, m, tabKey()), tabKey()), runeKey("x"))
+		m = press(t, m, ctrlS())
+		if b := graph(t).Bead("long"); !strings.Contains(b.Description, "Rate limited: 6") || strings.HasPrefix(b.Description, "x") || len(m.modals) != 1 || !strings.Contains(view(m), "description changed elsewhere") {
+			t.Errorf("modals %d, line kept %v:\n%s", len(m.modals), strings.Contains(b.Description, "Rate limited: 6"), view(m))
+		}
+	})
+}
+
+// A land that holds the lock while the form waits: the form reads after the land's write, so
+// the read is inside the lock.
+func TestFormEditReadsAfterALandHoldingTheLockReleases(t *testing.T) {
+	defer git.SetLandLockTimeout(5 * time.Second)()
+	m := typeText(t, editForm(t), "!")
+	held, release, held2 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		held2 <- bd.WithLandLock(func(bd.Serializer) error { close(held); <-release; return nil })
+	}()
+	<-held
+	m, cmd := send(t, m, ctrlS())
+	done := make(chan Model, 1)
+	go func() { done <- settle(t, m, cmd) }()
+	time.Sleep(150 * time.Millisecond) // the form is waiting on the lock
+	graph(t).Mutate("long", func(b *bd.Bead) { b.Title = "Landed meanwhile" })
+	close(release)
+	if err := <-held2; err != nil {
+		t.Fatal(err)
 	}
-	// a clash on a field the human did not change still saves
-	m = press(t, editForm(t), tabKey())
-	m = press(t, press(t, m, runeKey("-")), ctrlS())
-	if !slices.Equal(args, []string{"--priority", "3"}) {
-		t.Errorf("args %v", args)
+	m = <-done
+	if b := graph(t).Bead("long"); b.Title != "Landed meanwhile" || !strings.Contains(view(m), "title changed elsewhere") {
+		t.Errorf("title %q, want the land's, and the form refusing:\n%s", b.Title, view(m))
+	}
+}
+
+// Pressing edit during a land waits for the lock's timeout, then shows the error in the form
+// and writes nothing.
+func TestFormEditWaitsForTheLandLockThenShowsTheTimeoutInTheForm(t *testing.T) {
+	defer git.SetLandLockTimeout(200 * time.Millisecond)()
+	m := typeText(t, editForm(t), "!")
+	before := graph(t).Bead("long")
+	held, release, held2 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		held2 <- bd.WithLandLock(func(bd.Serializer) error { close(held); <-release; return nil })
+	}()
+	<-held
+	m = press(t, m, ctrlS())
+	close(release)
+	<-held2
+	if len(m.modals) != 1 || !strings.Contains(view(m), "land lock") || !reflect.DeepEqual(graph(t).Bead("long"), before) {
+		t.Errorf("modals %d, bead %+v:\n%s", len(m.modals), graph(t).Bead("long"), view(m))
+	}
+}
+
+// A failed write changes none of the three fields, and the retry is not refused.
+func TestFormEditFailureLeavesNothingAndTheRetrySaves(t *testing.T) {
+	m := typeText(t, editForm(t), "!")
+	m = press(t, press(t, m, tabKey()), runeKey("-")) // title and priority both edited
+	graph(t).FailOn("SetFields", "long", errTest)
+	m = press(t, m, ctrlS())
+	if b := graph(t).Bead("long"); b.Title != "Long description" || b.Priority != 2 || len(m.modals) != 1 || !strings.Contains(view(m), "boom") {
+		t.Fatalf("bead %q P%d modals %d:\n%s", b.Title, b.Priority, len(m.modals), view(m))
+	}
+	graph(t).Heal("SetFields", "long")
+	m = press(t, m, ctrlS())
+	if b := graph(t).Bead("long"); b.Title != "Long description!" || b.Priority != 3 || len(m.modals) != 0 {
+		t.Errorf("retry: bead %q P%d modals %d status %q", b.Title, b.Priority, len(m.modals), m.status)
 	}
 }
 
 func TestFormClosedBeadRefusesSave(t *testing.T) {
-	seam(t, &updateBead, func(string, []string) error { t.Fatal("wrote"); return nil })
 	m := typeText(t, editForm(t), "!")
 	bs := slices.Clone(m.beads)
 	for i := range bs {
@@ -157,7 +255,11 @@ func TestFormClosedBeadRefusesSave(t *testing.T) {
 		}
 	}
 	m, _ = send(t, m, loadedMsg{beads: bs})
+	before := graph(t).Bead("long") // as the mirror made it: closed
 	m = press(t, m, ctrlS())
+	if !reflect.DeepEqual(graph(t).Bead("long"), before) {
+		t.Errorf("a closed bead was written: %+v", graph(t).Bead("long"))
+	}
 	if len(m.modals) != 1 || !strings.Contains(view(m), "was closed") {
 		t.Errorf("no warning:\n%s", view(m))
 	}
@@ -226,16 +328,15 @@ func TestFormFitsSmallTerminals(t *testing.T) {
 
 func TestFormTabDescriptionIsCleanAndNeverRewritten(t *testing.T) {
 	b := bd.Bead{ID: "sig", Title: "A signal", Priority: 2, Status: "open", Description: "go\nfunc f() {\n\treturn\n}\n"}
-	var args []string
-	seam(t, &showBead, func(string) (bd.Bead, error) { return b, nil })
-	seam(t, &updateBead, func(id string, a []string) error { args = a; return nil })
-	open := func() Model { return formModel(t).push(editSignalForm(b)) }
+	base := formModel(t)
+	graph(t).Seed(b)
+	open := func() Model { return base.push(editSignalForm(b)) }
 	if m := press(t, open(), esc()); len(m.modals) != 0 {
 		t.Fatalf("untouched form asked to discard: %d modals", len(m.modals))
 	}
 	m := press(t, typeText(t, open(), "!"), ctrlS())
-	if !slices.Equal(args, []string{"--title", "A signal!"}) || len(m.modals) != 0 {
-		t.Errorf("args %v", args)
+	if got := graph(t).Bead("sig"); got.Title != "A signal!" || got.Description != b.Description || len(m.modals) != 0 {
+		t.Errorf("bead %q desc %q, want the description as it was", got.Title, got.Description)
 	}
 }
 
@@ -256,9 +357,8 @@ func TestFormCtrlOOpensEditorInEveryField(t *testing.T) {
 }
 
 func TestFormEditorDone(t *testing.T) {
-	writes := 0
-	seam(t, &updateBead, func(string, []string) error { writes++; return nil })
 	m := editForm(t)
+	before := graph(t).Bead("long")
 	f := m.modals[0].sf
 	done := func(m Model, text string, err error) Model {
 		m, _ = send(t, m, editorDoneMsg{id: f.id, noun: f.noun, text: text, err: err})
@@ -269,8 +369,8 @@ func TestFormEditorDone(t *testing.T) {
 		t.Error("no-change round trip is dirty")
 	}
 	got := done(m, "rewritten\n", nil)
-	if sf := got.modals[0].sf; sf.desc.Value() != "rewritten\n" || !sf.dirty() || writes != 0 {
-		t.Errorf("desc %q dirty %v writes %d", sf.desc.Value(), sf.dirty(), writes)
+	if sf := got.modals[0].sf; sf.desc.Value() != "rewritten\n" || !sf.dirty() || !reflect.DeepEqual(graph(t).Bead("long"), before) {
+		t.Errorf("desc %q dirty %v bead %+v", sf.desc.Value(), sf.dirty(), graph(t).Bead("long"))
 	}
 	if n := press(t, got, esc()); len(n.modals) != 2 || !strings.Contains(view(n), "Discard changes?") {
 		t.Error("esc did not ask")

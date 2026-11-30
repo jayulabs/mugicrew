@@ -45,6 +45,5 @@ COPY --chown=tester:tester inside.sh /kit/inside.sh
 COPY --chown=tester:tester tapes /kit/tapes
 COPY --chown=tester:tester stub-bin /kit/stub-bin
 COPY --chown=tester:tester stub-triage /kit/stub-triage
-COPY --chown=tester:tester stub-loop /kit/stub-loop
 
 ENTRYPOINT ["bash", "/kit/inside.sh"]

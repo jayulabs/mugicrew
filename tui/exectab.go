@@ -17,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/registry"
@@ -278,22 +279,16 @@ func (g graphData) cpKids(cp *bd.Bead) (open, closed []*bd.Bead) {
 // members plus its waiters and Errands, deduped by id and banded (waiting, ready, then
 // own-paused, where every other own-paused ready member joins too).
 func (g graphData) actionable() []eRow {
-	wait, front, paused := g.actionBands()
-	return slices.Concat(wait, front, paused)
+	wait, dead, front, paused := g.actionBands()
+	return slices.Concat(wait, dead, front, paused)
 }
 
-// actionBands is actionable's three bands: waiting on the human, ready, then own-paused.
-func (g graphData) actionBands() (wait, front, paused []eRow) {
+// actionBands is actionable's bands: waiting on the human, dead sessions, ready, then own-paused. The amber count is wait alone.
+func (g graphData) actionBands() (wait, dead, front, paused []eRow) {
 	var rows, memberPaused []eRow
 	cps, _ := execListed(g.beads)
 	seen := map[string]bool{}
-	ctrs := slices.Clone(cps)
-	for i, b := range g.beads { // a Chart's Approval is the human's like a Checkpoint's
-		if b.Kind == contract.KindChart && execLive(b) {
-			ctrs = append(ctrs, &g.beads[i])
-		}
-	}
-	for _, cp := range ctrs {
+	for _, cp := range cps { // a Chart's Approval is Defog's, not Execute's
 		open, _ := g.cpKids(cp)
 		var cand []*bd.Bead
 		var rel []string
@@ -323,7 +318,7 @@ func (g graphData) actionBands() (wait, front, paused []eRow) {
 			rows = append(rows, eRow{kind: eAct, key: "act:" + r.b.ID, b: r.b, cp: r.landed, rel: remnantRel, depth: 1})
 		}
 	}
-	wait, front, paused = band(g, rows, func(r eRow) *bd.Bead { return r.b })
+	wait, dead, front, paused = band(g, rows, func(r eRow) *bd.Bead { return r.b })
 	for _, r := range memberPaused { // after the Errand pass, so a waiter or Errand member stays one row
 		if !seen[r.b.ID] {
 			seen[r.b.ID] = true
@@ -335,12 +330,22 @@ func (g graphData) actionBands() (wait, front, paused []eRow) {
 			paused = append(paused, eRow{kind: eAct, key: "act:" + cp.ID, b: cp, cp: cp, depth: 1})
 		}
 	}
-	for _, b := range g.homePaused(tabExecute, idSet(slices.Concat(wait, front, paused), func(r eRow) *bd.Bead { return r.b })) {
+	row := func(b *bd.Bead) eRow {
 		r := eRow{kind: eAct, key: "act:" + b.ID, b: b, depth: 1}
 		if p := g.beadByID(b.Parent); p.Kind == contract.KindCheckpoint {
 			r.cp, r.rel = p, "member"
 		}
-		paused = append(paused, r)
+		return r
+	}
+	placed := func() map[string]bool {
+		return idSet(slices.Concat(wait, dead, front, paused), func(r eRow) *bd.Bead { return r.b })
+	}
+	for _, b := range g.homeDead(tabExecute, placed()) { // before the paused sweep: dead is never also paused
+		dead = append(dead, row(b))
+	}
+	slices.SortStableFunc(dead, func(a, b eRow) int { return g.rowCmp(*a.b, *b.b) })
+	for _, b := range g.homePaused(tabExecute, placed()) {
+		paused = append(paused, row(b))
 	}
 	slices.SortStableFunc(paused, func(a, b eRow) int { return g.rowCmp(*a.b, *b.b) })
 	return
@@ -528,6 +533,10 @@ func (g graphData) openLanding(cp *bd.Bead) *bd.Bead {
 	return nil
 }
 
+// landRemote names the remote a waiting Checkpoint's Landing fetches from and pushes to: the
+// remote of the container's own repo (a nested context's child repo, else the Workspace's); a var for tests.
+var landRemote = func(cp bd.Bead) string { return contexts.RepoOf(cp).ForgeRemote() }
+
 // stabilizing is why an open container's MR reads stabilizing (Spec D7): one line per cause,
 // none when the crew owes it nothing. The causes are its unclosed, unpaused children other than
 // Landings and MR Watches (an unpublished Draft or an event isn't one), a non-zero Close-outs
@@ -554,8 +563,13 @@ func (g graphData) stabilizing(cp *bd.Bead) []string {
 			out = append(out, fmt.Sprintf("close-outs %s: %d", c.word, k))
 		}
 	}
-	if l := g.openLanding(cp); l != nil && landRetrying(g.landEv[l.ID]) {
-		out = append(out, "Landing "+l.ID+" retrying")
+	if l := g.openLanding(cp); l != nil {
+		switch {
+		case landNoAnswer(l):
+			out = append(out, "Landing "+l.ID+" waiting: remote "+landRemote(*cp)+" not answering")
+		case landRetrying(g.landEv[l.ID]):
+			out = append(out, "Landing "+l.ID+" retrying")
+		}
 	}
 	return out
 }
@@ -596,7 +610,7 @@ func (g graphData) landedRows() []eRow {
 
 // execBadge is the Execute ●N: the waiting band's length. Folds don't matter.
 func (g graphData) execBadge() int {
-	wait, _, _ := g.actionBands()
+	wait, _, _, _ := g.actionBands()
 	return len(wait)
 }
 
@@ -1109,6 +1123,7 @@ func (t execTab) line(r eRow, tagW int, blockers map[string]bool, trail string) 
 // body is line after its gutter; hot is whether the row's bead blocks the selection.
 func (t execTab) body(r eRow, tagW int, hot bool, trail string) (string, string) {
 	g := t.g
+	g.actRow = strings.HasPrefix(r.key, "act:")
 	ind := strings.Repeat("  ", r.depth)
 	const blank = "  " // the caret slot of a row that can't fold
 	fold := "▾ "

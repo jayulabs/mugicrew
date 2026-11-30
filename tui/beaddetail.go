@@ -5,6 +5,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/session"
 )
@@ -25,11 +26,11 @@ func BeadDetail(ctx contract.Ctx, crew map[string]contract.Crewmate, id string, 
 		return "", m.loadErr
 	}
 	if b := beadByID(m.beads, id); b != nil && b.CommentCount > 0 { // a one-shot pane process, not the render loop
-		cs, err := listComments(id)
+		cs, err := bd.Comments(id)
 		m.comments = map[commentKey]commentEntry{{id, b.CommentCount}: {cs: cs, err: err}}
 	}
 	if b := beadByID(m.beads, id); b != nil { // likewise: real numbers, no loading line
-		if lin, err := rollupLineage(); err != nil {
+		if lin, err := bd.LoadLineage(); err != nil {
 			m.rollups = map[string]rollupEntry{id: {err: err, loaded: true}}
 		} else {
 			e := computeRollup(lin, id)

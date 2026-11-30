@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
@@ -164,43 +165,55 @@ func afkPacket(pin, history string) string {
 	return git.CommitPin(pin) + "\n\n## Summary\nbody\n\n### Approval History\nFirst Approval.\n" + history + "\n"
 }
 
-// afkRun is the fake bd and harness an Approval Run drives: the Approval starts
-// open with only its pin; the session "writes" body, returns out and fails with err.
+// afkRun is the bdtest graph and harness an Approval Run drives: the Approval starts
+// open and claimed with only its pin (or initial); the session "writes" body, returns out
+// and fails with err.
 type afkRun struct {
-	body   string // the Approval description after the session
-	out    string
-	err    error
-	closed bool // the Approval is closed before Run
-	swept  bool // the Approval is closed once the session has run
-	runs   []contract.Invocation
-	closes []string // CloseOnPublish id+" "+reason
+	f       *bdtest.Fake
+	initial string // the Approval description before the session; "" is the bare pin
+	body    string // the Approval description after the session
+	out     string
+	err     error
+	closed  bool // the Approval is closed before Run
+	swept   bool // the Approval is closed once the session has run
+	runs    []contract.Invocation
+	closes  []string // the Approval's close, id+" "+reason, once runAFK has returned
 }
 
 func stubAFK(t *testing.T, r *afkRun) {
 	t.Helper()
-	stubGraph(t, "ws-spec", nil)
+	r.f = stubGraph(t, "ws-spec", nil)
 	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{On: true, Source: "config.toml"} })
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyLocal, nil })
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		b := bd.Bead{ID: id, Kind: contract.KindApproval, Parent: "ws-cp", Status: "open", Description: git.CommitPin(afkPin)}
-		if r.closed || (r.swept && len(r.runs) > 0) {
+	r.f.Mutate("ws-appr", func(b *bd.Bead) {
+		b.Description = git.CommitPin(afkPin)
+		if r.initial != "" {
+			b.Description = r.initial
+		}
+		if r.closed {
 			b.Status = "closed"
 		}
-		if len(r.runs) > 0 {
-			b.Description = r.body
-		}
-		return b, nil
 	})
-	swap(t, &closeOnPublish, func(_ contract.Ctx, id, reason string, _ []bd.Edge) error {
-		r.closes = append(r.closes, id+" "+reason)
-		return nil
-	})
+}
+
+// closesOf is how the Approval was closed by the publish: id+" "+reason, nil when it was not.
+func closesOf(f *bdtest.Fake) []string {
+	if b := f.Bead("ws-appr"); b.Status == "closed" && b.CloseReason == bd.ApprovedReason {
+		return []string{b.ID + " " + b.CloseReason}
+	}
+	return nil
 }
 
 type afkHarness struct{ r *afkRun }
 
 func (h afkHarness) Run(_ contract.Ctx, inv contract.Invocation) (contract.Result, error) {
 	h.r.runs = append(h.r.runs, inv)
+	h.r.f.Mutate("ws-appr", func(b *bd.Bead) {
+		b.Description = h.r.body
+		if h.r.swept {
+			b.Status, b.CloseReason = "closed", "swept"
+		}
+	})
 	return contract.Result{Output: h.r.out}, h.r.err
 }
 func (afkHarness) LaunchCommand(contract.Invocation) (contract.LaunchCommand, error) { return nil, nil }
@@ -210,7 +223,9 @@ func (afkHarness) ResumeCommand(string, bool) (contract.AgentCommand, error) {
 
 func runAFK(r *afkRun) error {
 	stubCtxH := stubCtx{afkHarness{r}}
-	return (Luffy{}).Run(stubCtxH, contract.Bead{ID: "ws-appr", Kind: contract.KindApproval})
+	err := (Luffy{}).Run(stubCtxH, contract.Bead{ID: "ws-appr", Kind: contract.KindApproval})
+	r.closes = closesOf(r.f)
+	return err
 }
 
 func TestRunApprovalAlreadyClosedDoesNothing(t *testing.T) {
@@ -314,12 +329,11 @@ func TestApprovalPromptHITLUnchanged(t *testing.T) {
 // reconciles it, spawning the one Chart.
 func TestRunSignalReconciles(t *testing.T) {
 	g := stubSignalSeams(t)
-	swap(t, &show, func(string) (bd.Bead, error) { return openSignal(), nil })
 	if err := (Luffy{}).Run(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-sig", Kind: contract.KindSignal}); err != nil {
 		t.Fatalf("Run of a Signal: %v", err)
 	}
-	if g.spawns != 1 {
-		t.Errorf("Run of a Signal spawned %d successors, want the one Chart", g.spawns)
+	if n := len(g.spawned()); g.spawnedOf(contract.KindChart).ID == "" || n != 2 { // the Chart and its Survey
+		t.Errorf("Run of a Signal spawned %d beads, want the one Chart and its Survey", n)
 	}
 }
 
@@ -327,11 +341,10 @@ func TestRunSignalReconciles(t *testing.T) {
 func TestRunCarriesContextToChart(t *testing.T) {
 	declare(t, map[string]string{"api": "apps/api/"})
 	g := stubSignalSeams(t)
-	swap(t, &show, func(string) (bd.Bead, error) { return openSignal(), nil })
 	if err := (Luffy{Context: "api"}).Run(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-sig", Kind: contract.KindSignal}); err != nil {
 		t.Fatal(err)
 	}
-	if got := g.bodies["ws-chart"].Context; got != "api" {
+	if got := bd.ContextOf(g.spawnedOf(contract.KindChart)); got != "api" {
 		t.Errorf("Chart context = %q, want api", got)
 	}
 }
@@ -361,27 +374,21 @@ func TestApprovalPromptSkillFree(t *testing.T) {
 	}
 }
 
-// stubGraph stands in for the bd reads Launch makes: the Approval's parent is
-// ws-cp, which serves spec (if non-empty) and holds the given Surgeries.
-func stubGraph(t *testing.T, spec string, surgeries []bd.Bead) {
+// stubGraph seeds the bdtest graph Launch reads: the Approval ws-appr (open, claimed) under
+// ws-cp, which is caused-by a Spec (if spec is non-empty) and holds the given Surgeries.
+func stubGraph(t *testing.T, spec string, surgeries []bd.Bead) *bdtest.Fake {
 	t.Helper()
-	oShow, oSpec, oSurgeries := show, specOf, surgeriesOf
-	t.Cleanup(func() { show, specOf, surgeriesOf = oShow, oSpec, oSurgeries })
-	show = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindApproval, Parent: "ws-cp"}, nil
+	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Container: true}
+	f := bdtest.New(t, cp, bdtest.Claimed(bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Parent: "ws-cp", Description: git.CommitPin(afkPin)}))
+	if spec != "" {
+		f.Seed(bd.Bead{ID: spec, Kind: contract.KindSpec, Status: "closed"})
+		f.Mutate("ws-cp", func(b *bd.Bead) { b.CausedBy = spec })
 	}
-	specOf = func(cp string) (string, bool, error) {
-		if cp != "ws-cp" {
-			t.Errorf("SpecOf(%q), want the Approval's parent ws-cp", cp)
-		}
-		return spec, spec != "", nil
+	for _, s := range surgeries {
+		s.Kind, s.Parent, s.Status = contract.KindSurgery, "ws-cp", "open"
+		f.Seed(s)
 	}
-	surgeriesOf = func(cp string) ([]bd.Bead, error) {
-		if cp != "ws-cp" {
-			t.Errorf("SurgeriesOf(%q), want the Approval's parent ws-cp", cp)
-		}
-		return surgeries, nil
-	}
+	return f
 }
 
 // Spec D7 (FR 38): the packet carries one Surgery line per Surgery, in filing
@@ -470,9 +477,7 @@ func TestLaunchInitiativeComposesCutSession(t *testing.T) {
 var firstBodyAnchors = []string{"no body yet", "cancelled: <why>", "write nothing"}
 
 func stubInitiativeBody(t *testing.T, body string) {
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindInitiative, Description: body}, nil
-	})
+	bdtest.New(t, bd.Bead{ID: "ws-ini", Kind: contract.KindInitiative, Status: "open", Description: body})
 }
 
 // A bodyless Initiative's cut session settles Done when, Phases, Notes, writes
@@ -513,7 +518,8 @@ func TestLaunchBodylessInitiativeSettlesBodyFirst(t *testing.T) {
 }
 
 func TestLaunchInitiativeFailsOnShowError(t *testing.T) {
-	swap(t, &show, func(string) (bd.Bead, error) { return bd.Bead{}, errors.New("read failed") })
+	f := bdtest.New(t, bd.Bead{ID: "ws-ini", Kind: contract.KindInitiative})
+	f.FailOn("Show", "ws-ini", errors.New("read failed"))
 	if _, err := (Luffy{}).Launch(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-ini", Kind: contract.KindInitiative}); err == nil {
 		t.Error("a failed body read must fail the launch")
 	}
@@ -524,24 +530,16 @@ func TestLaunchInitiativeFailsOnShowError(t *testing.T) {
 // Chart core), and never for the focus line (ADR 0157).
 func TestLaunchApprovalFocus(t *testing.T) {
 	launch := func(label string, noShow bool) string {
-		stubGraph(t, "", nil)
-		inner := show
-		reads := 0
-		show = func(id string) (bd.Bead, error) {
-			if id == "ws-cp" {
-				if reads++; noShow && reads > 1 {
-					t.Fatal("bd show for the container's focus on a no-context Workspace")
-				}
-				if noShow {
-					return bd.Bead{ID: id, Kind: contract.KindCheckpoint}, nil
-				}
-				return bd.Bead{ID: id, Labels: []string{label}}, nil
-			}
-			return inner(id)
+		f := stubGraph(t, "", nil)
+		if !noShow {
+			f.Mutate("ws-cp", func(b *bd.Bead) { b.Labels = []string{label} })
 		}
 		h := &stubHarness{}
 		if _, err := (Luffy{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-appr", Kind: contract.KindApproval}); err != nil {
 			t.Fatal(err)
+		}
+		if n := slices.Index(f.Calls(), "Show ws-cp"); noShow && n >= 0 && slices.Index(f.Calls()[n+1:], "Show ws-cp") >= 0 {
+			t.Fatal("bd show for the container's focus on a no-context Workspace")
 		}
 		return h.inv.Prompt
 	}
@@ -616,13 +614,8 @@ func TestRepoContextsNoReposNoGitCall(t *testing.T) {
 func TestLaunchApprovalCarriesFallbackLineOnlyWhenMarked(t *testing.T) {
 	const line = "auto-approve failed (AFK, 3 attempts); resolved HITL"
 	launch := func(labels ...string) string {
-		stubGraph(t, "", nil)
-		inner := show
-		show = func(id string) (bd.Bead, error) {
-			b, err := inner(id)
-			b.Labels = labels
-			return b, err
-		}
+		f := stubGraph(t, "", nil)
+		f.Mutate("ws-appr", func(b *bd.Bead) { b.Labels = labels })
 		h := &stubHarness{}
 		if _, err := (Luffy{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-appr", Kind: contract.KindApproval}); err != nil {
 			t.Fatalf("Launch: %v", err)
@@ -745,13 +738,9 @@ func TestRunApprovalGitlabAutoApproveOffOpensDraftMRAndWaits(t *testing.T) {
 	stubAFK(t, r)
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
 	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
-	var opened, edges []string
+	var opened []string
 	swap(t, &ApprovalMR.Open, func(c, a bd.Bead, draft bool) error {
 		opened = append(opened, fmt.Sprintf("%s %s draft=%v", c.ID, a.ID, draft))
-		return nil
-	})
-	swap(t, &edgesOnPublish, func(_ contract.Ctx, id string, _ []bd.Edge) error {
-		edges = append(edges, id)
 		return nil
 	})
 	if err := runAFK(r); err != nil {
@@ -760,8 +749,8 @@ func TestRunApprovalGitlabAutoApproveOffOpensDraftMRAndWaits(t *testing.T) {
 	if want := []string{"ws-cp ws-appr draft=true"}; !slices.Equal(opened, want) {
 		t.Errorf("opens = %v, want %v", opened, want)
 	}
-	if len(r.closes) != 0 || !slices.Equal(edges, []string{"ws-appr"}) {
-		t.Errorf("closes %v edges %v, want no close and one no-close publish", r.closes, edges)
+	if b := r.f.Bead("ws-appr"); len(r.closes) != 0 || !b.Open() {
+		t.Errorf("closes %v, Approval status %q, want no close: the Approval stays open", r.closes, b.Status)
 	}
 	if p := r.runs[0].Prompt; strings.Contains(p, "auto-approved (") || strings.Contains(p, "auto-approve on") {
 		t.Errorf("wait prompt carries an auto-approved ending:\n%s", p)
@@ -801,17 +790,25 @@ func reapprovalRun(t *testing.T, draft bool, approvals, pivots []bd.Bead) (r *af
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
 	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
 	swap(t, &ApprovalMR.Draft, func(bd.Bead) (bool, bool, error) { return true, draft, nil })
-	swap(t, &approvalsOf, func(string) ([]bd.Bead, error) { return approvals, nil })
-	swap(t, &gatePivotsOf, func(string) ([]bd.Bead, error) { return pivots, nil })
+	for _, a := range approvals {
+		a.Parent = "ws-cp"
+		r.f.Seed(a)
+	}
+	for _, p := range pivots {
+		r.f.Seed(p)
+		r.f.Mutate("ws-cp", func(cp *bd.Bead) { cp.BlockedBy = append(cp.BlockedBy, p.ID) })
+	}
 	swap(t, &ApprovalMR.Open, func(c, a bd.Bead, d bool) error {
 		opened = append(opened, fmt.Sprintf("draft=%v", d))
 		openedBody = a.Description
 		return nil
 	})
-	swap(t, &updateBody, func(_ string, args []string) error { bodies = append(bodies, args[1]); return nil })
-	swap(t, &edgesOnPublish, func(contract.Ctx, string, []bd.Edge) error { return nil })
 	if err := runAFK(r); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	// bodies is the History-appended body the handler wrote over the session's packet.
+	if got := r.f.Bead("ws-appr").Description; got != r.body {
+		bodies = append(bodies, got)
 	}
 	return r, opened, bodies
 }
@@ -933,12 +930,8 @@ func TestOpenFallbackMR(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			swap(t, &git.LandStrategyName, func() (string, error) { return c.strategy, nil })
-			swap(t, &show, func(id string) (bd.Bead, error) {
-				if id == "ws-cp" {
-					return bd.Bead{ID: "ws-cp"}, nil
-				}
-				return bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp", Labels: c.labels, Description: c.body}, nil
-			})
+			bdtest.New(t, bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open"},
+				bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp", Labels: c.labels, Description: c.body})
 			var opened []string
 			swap(t, &ApprovalMR.Open, func(cp, a bd.Bead, draft bool) error {
 				opened = append(opened, fmt.Sprintf("%s %s draft=%v", cp.ID, a.ID, draft))
@@ -954,19 +947,10 @@ func TestOpenFallbackMR(t *testing.T) {
 	}
 }
 
-// chartParent makes the fake graph's ws-cp a Chart, so the Approval under it is a Chart's.
-func chartParent(t *testing.T) {
+// chartParent makes the graph's ws-cp a Chart, so the Approval under it is a Chart's.
+func chartParent(t *testing.T, f *bdtest.Fake) {
 	t.Helper()
-	inner := show
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		b, err := inner(id)
-		if id == "ws-cp" {
-			b.Kind = contract.KindChart
-		}
-		return b, err
-	})
-	swap(t, &specOf, func(string) (string, bool, error) { t.Error("Spec read for a Chart"); return "", false, nil })
-	swap(t, &surgeriesOf, func(string) ([]bd.Bead, error) { t.Error("Surgeries read for a Chart"); return nil, nil })
+	f.Mutate("ws-cp", func(b *bd.Bead) { b.Kind = contract.KindChart })
 }
 
 const chartPatch = "deadbeef42"
@@ -1020,16 +1004,9 @@ func TestCheckPacketKeepsThePatchIDLine(t *testing.T) {
 
 func stubChartAFK(t *testing.T, r *afkRun, auto bool) {
 	t.Helper()
+	r.initial = chartApprovalBody("") // the Approval carries its patch-id before the run
 	stubAFK(t, r)
-	chartParent(t)
-	inner := show
-	swap(t, &show, func(id string) (bd.Bead, error) { // the Approval carries its patch-id before the run
-		b, err := inner(id)
-		if id == "ws-appr" && len(r.runs) == 0 {
-			b.Description = chartApprovalBody("")
-		}
-		return b, err
-	})
+	chartParent(t, r.f)
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
 	if !auto {
 		swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
@@ -1039,17 +1016,16 @@ func stubChartAFK(t *testing.T, r *afkRun, auto bool) {
 func TestRunChartApprovalGitlabAutoOffOpensDraftMRAndWaits(t *testing.T) {
 	r := &afkRun{body: chartApprovalBody("## Background\nx\n\n### Approval History\nFirst Approval.\n"), out: "Approved: x"}
 	stubChartAFK(t, r, false)
-	var opened, edges []string
+	var opened []string
 	swap(t, &ApprovalMR.Open, func(c, a bd.Bead, draft bool) error {
 		opened = append(opened, fmt.Sprintf("%s %s draft=%v", c.ID, a.ID, draft))
 		return nil
 	})
-	swap(t, &edgesOnPublish, func(_ contract.Ctx, id string, _ []bd.Edge) error { edges = append(edges, id); return nil })
 	if err := runAFK(r); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if !slices.Equal(opened, []string{"ws-cp ws-appr draft=true"}) || len(r.closes) != 0 || !slices.Equal(edges, []string{"ws-appr"}) {
-		t.Errorf("opened %v closes %v edges %v", opened, r.closes, edges)
+	if !slices.Equal(opened, []string{"ws-cp ws-appr draft=true"}) || len(r.closes) != 0 || !r.f.Bead("ws-appr").Open() {
+		t.Errorf("opened %v closes %v, want the Draft MR and the Approval left open", opened, r.closes)
 	}
 	if !strings.Contains(r.runs[0].Prompt, "chart/<chart-id>") {
 		t.Errorf("session did not get the Chart core")
@@ -1084,5 +1060,27 @@ func TestRunChartApprovalLocalAutoOnCloses(t *testing.T) {
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyLocal, nil })
 	if err := runAFK(r); err != nil || len(r.closes) != 1 {
 		t.Errorf("err %v closes %v", err, r.closes)
+	}
+}
+
+// The re-approval History line is a SetDescription under the Approval's claim: it lands on the
+// claimed Approval's description, and the fake refuses it once the claim is not held.
+func TestAppendHistoryWritesUnderTheApprovalsClaim(t *testing.T) {
+	f := bdtest.New(t, bdtest.Claimed(bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Description: afkPacket(afkPin, "")}))
+	body, err := appendHistory(f.Bead("ws-appr"), "re-drafted (Spec changed)")
+	if err != nil {
+		t.Fatalf("appendHistory: %v", err)
+	}
+	if got := f.Bead("ws-appr").Description; got != body || !strings.HasSuffix(got, "re-drafted (Spec changed)\n") {
+		t.Errorf("description = %q, want the History line ending %q", got, body)
+	}
+
+	ft := &faultT{TB: t}
+	u := bdtest.New(ft, bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Description: afkPacket(afkPin, "")})
+	if _, err := appendHistory(u.Bead("ws-appr"), "re-drafted (Spec changed)"); err == nil || len(ft.errs) == 0 {
+		t.Errorf("unclaimed Approval: err %v, violations %v, want the write refused", err, ft.errs)
+	}
+	if got := u.Bead("ws-appr").Description; got != afkPacket(afkPin, "") {
+		t.Errorf("refused write changed the description: %q", got)
 	}
 }

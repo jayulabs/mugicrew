@@ -20,7 +20,7 @@ spawning an agent (spec §5), and only one backend (claudecode) exists.
    `ResumeCommand(sessionID string) (AgentCommand, error)`. It is built at resume
    time from `@session`, and claudecode returns
    `AgentCommand{Argv: [claude --resume <uuid>], SessionID: <uuid>}` (since ADR
-   0086, plus `--add-dir <crewdocs>`, a launch flag that resume re-passes). It returns
+   0086, plus the Crew doc Read grant in `--settings`, a launch flag that resume re-passes). It returns
    the concrete `AgentCommand`, because a resume is never a checklist. The caller
    sets cwd to `@worktree` and wraps the command in `hitl-run`, as at launch.
 2. **There is no "unsupported" sentinel or optional interface.** A harness that

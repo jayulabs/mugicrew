@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/session"
 )
@@ -212,7 +213,12 @@ func TestSessionsLiveRefresh(t *testing.T) {
 		t.Fatalf("highlight on %q", m.modals[0].id)
 	}
 	bs, sess := sessionsFixture()
-	delete(sess, "turn")                             // the row above goes away
+	delete(sess, "turn") // the row above goes away (its bead closes: a bead with no session is otherwise a dead row behind the modal)
+	for i := range bs {
+		if bs[i].ID == "turn" {
+			bs[i].Status = "closed"
+		}
+	}
 	sess["ask"] = session.Info{State: session.Alive} // and Ask one stops waiting
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}, sessions: sess})
 	v := sessionsView(m)
@@ -241,13 +247,11 @@ func TestSessionsInReference(t *testing.T) {
 
 func TestSessionsDrop(t *testing.T) {
 	var dropped []string
-	oldDrop, oldClose, oldRead, oldUnclaim := dropSession, closeBead, readSessions, hitlUnclaim
-	t.Cleanup(func() { dropSession, closeBead, readSessions, hitlUnclaim = oldDrop, oldClose, oldRead, oldUnclaim })
+	oldDrop, oldRead := dropSession, readSessions
+	t.Cleanup(func() { dropSession, readSessions = oldDrop, oldRead })
 	_, sess := sessionsFixture()
 	readSessions = func() (map[string]session.Info, error) { return sess, nil }
-	hitlUnclaim = func(string) error { return nil }
 	dropSession = func(b bd.Bead, _ session.Info) error { dropped = append(dropped, "session "+b.ID); return nil }
-	closeBead = func(id, why string) error { dropped = append(dropped, "close "+id+" "+why); return nil }
 
 	open := func(row string) Model { // S, then j to the row
 		m := press(t, sessionsModel(t), runeKey("S"))
@@ -267,17 +271,21 @@ func TestSessionsDrop(t *testing.T) {
 		}
 	}
 	m := open("turn")
+	graph(t).Mutate("turn", func(b *bd.Bead) { b.Assignee = bdtest.Actor }) // this process's claim
 	m, cmd := send(t, m, runeKey("y"))
 	settle(t, m, cmd)
 	if len(dropped) == 0 || dropped[0] != "session turn" {
 		t.Errorf("y dropped %v", dropped)
 	}
+	if b := graph(t).Bead("turn"); b.Status != "open" || b.Assignee != "" {
+		t.Errorf("turn = %q held by %q, want its claim released", b.Status, b.Assignee)
+	}
 	dropped = nil
 	m = open("disc")
 	m, cmd = send(t, m, runeKey("y"))
 	settle(t, m, cmd)
-	if len(dropped) != 2 || dropped[1] != "close disc dropped" {
-		t.Errorf("discussion y dropped %v", dropped)
+	if d := graph(t).Bead("disc"); len(dropped) != 1 || dropped[0] != "session disc" || d.Status != "closed" || d.CloseReason != "dropped" {
+		t.Errorf("discussion y dropped %v, disc is %s %q", dropped, d.Status, d.CloseReason)
 	}
 }
 

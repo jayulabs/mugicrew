@@ -15,11 +15,16 @@ const LegacyTaskLabel = "kind:task"
 // ones included. Doctor, the loop's start refusal and the TUI dispatch all read it,
 // so the three agree. dir is where bd resolves the graph from ("" for this cwd).
 func LegacyTaskBeads(dir string) ([]Bead, error) {
-	out, err := runIn(dir, "list", "--all", "-n", "0", "--label", LegacyTaskLabel, "--json")
-	if err != nil {
-		return nil, err
+	var bs []Bead
+	var err error
+	if dir == "" {
+		bs, err = core.List(Query{All: true, Label: LegacyTaskLabel})
+	} else { // the Core has no directory argument
+		var out string
+		if out, err = runIn(dir, "list", "--all", "-n", "0", "--label", LegacyTaskLabel, "--json"); err == nil {
+			bs, err = parseBeads([]byte(out))
+		}
 	}
-	bs, err := parseBeads([]byte(out))
 	if err != nil {
 		return nil, err
 	}
@@ -28,23 +33,24 @@ func LegacyTaskBeads(dir string) ([]Bead, error) {
 }
 
 // RelabelLegacyTasks gives every kind:task bead kind:errand and drops kind:task, in
-// place and whatever its status, returning how many it changed. One label update per
-// bead: it leaves closed_at, the claim and the body alone and adds no comment, so
-// bd's label events are the only trace (ADR 0355). A bead already carrying
-// kind:errand just loses kind:task; a second run finds nothing.
-func RelabelLegacyTasks(dir string) (int, error) {
-	beads, err := LegacyTaskBeads(dir)
+// place and whatever its status, returning how many it changed. Per bead it adds
+// kind:errand when absent, then removes kind:task: label calls only, so closed_at, the
+// claim and the body are left alone (ADR 0355). An interrupted run leaves a bead with
+// both labels, which the next run lists and finishes.
+func RelabelLegacyTasks() (int, error) {
+	beads, err := LegacyTaskBeads("")
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	for _, b := range beads {
 		errandLabel := "kind:" + string(contract.KindErrand)
-		args := []string{"update", b.ID, "--remove-label", LegacyTaskLabel}
 		if !b.HasLabel(errandLabel) {
-			args = append(args, "--add-label", errandLabel)
+			if err := core.AddLabels(b.ID, errandLabel); err != nil {
+				return n, fmt.Errorf("relabel %s: %w", b.ID, err)
+			}
 		}
-		if _, err := runIn(dir, args...); err != nil {
+		if err := core.RemoveLabel([]string{b.ID}, LegacyTaskLabel); err != nil {
 			return n, fmt.Errorf("relabel %s: %w", b.ID, err)
 		}
 		n++

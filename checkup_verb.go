@@ -13,23 +13,16 @@ import (
 	"jayulabs.org/mugicrew/tui"
 )
 
-// checkupIO is runCheckup's seams: the reads and writes of the launch, a var so
-// main's tests script them.
+// checkupIO is runCheckup's chopper and session seams, a var so main's tests script
+// them; its bd reads and writes go through bd itself, which a test seeds with a
+// bdtest graph.
 type checkupIO struct {
-	Show    func(id string) (bd.Bead, error)
 	Refusal func(target bd.Bead) error
-	OpenOn  func(target string) (bd.Bead, bool, error)
-	New     func(target bd.Bead, problem string) (string, error)
-	Fence   func(id, cause string) error
 	Launch  func(checkupID string) error
 }
 
 var checkupSeams = checkupIO{
-	Show:    bd.Show,
 	Refusal: chopper.CheckupRefusal,
-	OpenOn:  bd.OpenCheckupOn,
-	New:     bd.NewCheckup,
-	Fence:   bd.Pause,
 	Launch:  launchCheckup,
 }
 
@@ -63,17 +56,6 @@ func runCheckup(argv []string, errw io.Writer) int {
 	return 0
 }
 
-// checkupCloseIO is runCheckupClose's seams, a var so main's tests script them.
-type checkupCloseIO struct {
-	ListByID func(ids []string) ([]bd.Bead, error) // list rows carry Related; bd show's dependency shape does not parse into it
-	Closing  chopper.CheckupClosing
-}
-
-var checkupCloseSeams = checkupCloseIO{
-	ListByID: bd.ListByID,
-	Closing:  chopper.CheckupClosing{Close: bd.Close, OpenOn: bd.OpenCheckupOn, Unpause: bd.Unpause},
-}
-
 var checkupCloseUsage = fmt.Sprintf("usage: mugicrew checkup close <checkup> --reason \"%s <what changed>\" | \"%s <why>\"",
 	chopper.ReasonRepaired, chopper.ReasonNotABeadFault)
 
@@ -96,7 +78,7 @@ func runCheckupClose(argv []string, errw io.Writer) int {
 		return 1
 	}
 	var ck bd.Bead
-	rows, err := checkupCloseSeams.ListByID([]string{id})
+	rows, err := bd.ListByID([]string{id})
 	if err == nil && len(rows) == 0 {
 		err = fmt.Errorf("no such bead %s", id)
 	}
@@ -114,7 +96,7 @@ func runCheckupClose(argv []string, errw io.Writer) int {
 		fmt.Fprintln(errw, checkupCloseUsage)
 		return 1
 	}
-	if err := chopper.CloseCheckup(checkupCloseSeams.Closing, ck, *reason); err != nil {
+	if err := chopper.CloseCheckup(chopper.CheckupClosing{Close: bd.Close, OpenOn: bd.OpenCheckupOn, Unpause: bd.Unpause}, ck, *reason); err != nil {
 		fmt.Fprintln(errw, err)
 		return 1
 	}
@@ -122,11 +104,11 @@ func runCheckupClose(argv []string, errw io.Writer) int {
 }
 
 func checkup(x checkupIO, id, problem string) error {
-	target, err := x.Show(id)
+	target, err := bd.Show(id)
 	if err != nil {
 		return err
 	}
-	ckID, err := chopper.FileCheckup(chopper.CheckupFiling{Refusal: x.Refusal, OpenOn: x.OpenOn, New: x.New, Fence: x.Fence}, target, problem)
+	ckID, err := chopper.FileCheckup(chopper.CheckupFiling{Refusal: x.Refusal, OpenOn: bd.OpenCheckupOn, New: bd.NewCheckupUnder, Fence: bd.Pause}, target, problem)
 	if err != nil {
 		return err
 	}

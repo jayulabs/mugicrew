@@ -7,12 +7,13 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 )
 
 // defogGraph installs a Chart with a grilling leaf and a sibling research leaf under
 // the Chart; no bead waits on either.
-func defogGraph(t *testing.T, mutate ...func([]bd.Bead)) *[]closeCall {
+func defogGraph(t *testing.T, mutate ...func([]bd.Bead)) *bdtest.Fake {
 	t.Helper()
 	g := []bd.Bead{
 		b("gr", contract.KindGrilling, "ch"),
@@ -22,7 +23,7 @@ func defogGraph(t *testing.T, mutate ...func([]bd.Bead)) *[]closeCall {
 	for _, m := range mutate {
 		m(g)
 	}
-	return graph(t, g...)
+	return seeded(t, g...)
 }
 
 // A defog leaf plans and closes alone, withdrawn: not its Chart, not its sibling.
@@ -39,8 +40,8 @@ func TestWithdrawDefogLeafAlone(t *testing.T) {
 	if _, err := Withdraw("gr", Opts{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 1 || !slices.Equal((*calls)[0].ids, []string{"gr"}) || (*calls)[0].reason != bd.WithdrawnReason {
-		t.Errorf("calls = %v", *calls)
+	if got := calls.ClosedByRun(); len(got) != 1 || got[0].ID != "gr" || got[0].CloseReason != bd.WithdrawnReason {
+		t.Errorf("closed = %v", got)
 	}
 }
 
@@ -51,8 +52,8 @@ func TestWithdrawDefogLeafRefusals(t *testing.T) {
 	}
 	_, err := Withdraw("gr", busy("gr"))
 	var re *RefusedError
-	if !errors.As(err, &re) || len(re.Refusals) != 1 || re.Refusals[0].Kind != InFlight || len(*calls) != 0 {
-		t.Errorf("err = %v, calls = %v", err, *calls)
+	if !errors.As(err, &re) || len(re.Refusals) != 1 || re.Refusals[0].Kind != InFlight || len(closedIDs(calls)) != 0 {
+		t.Errorf("err = %v, closed = %v", err, closedIDs(calls))
 	}
 }
 
@@ -113,14 +114,14 @@ func TestWithdrawPrototypeLeafNeedsDiscard(t *testing.T) {
 	if !errors.As(err, &de) || !strings.Contains(err.Error(), "/tmp/pr") || !strings.Contains(err.Error(), "--discard") {
 		t.Fatalf("err = %v, want a discard-required error naming the throwaway tree", err)
 	}
-	if len(*calls) != 0 {
-		t.Fatalf("wrote %v without --discard", *calls)
+	if len(closedIDs(calls)) != 0 {
+		t.Fatalf("closed %v without --discard", closedIDs(calls))
 	}
 	if _, err := Withdraw("pr", Opts{Discard: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 1 || !slices.Equal((*calls)[0].ids, []string{"pr"}) || (*calls)[0].reason != "withdrawn" {
-		t.Errorf("calls = %v", *calls)
+	if got := calls.ClosedByRun(); len(got) != 1 || got[0].ID != "pr" || got[0].CloseReason != "withdrawn" {
+		t.Errorf("closed = %v", got)
 	}
 	for _, set := range taken {
 		if !slices.Equal(set, []string{"pr"}) {

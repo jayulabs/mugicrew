@@ -192,8 +192,8 @@ func (g graphData) rollup(cp *bd.Bead) rollupResult {
 	}
 	r.Qualifiers = append(r.Qualifiers, forgeReviewQualifier(kids)...)
 	if r.Word == "landing" { // the snapshot wins: openL is from the beads, so an event for a closed Landing is never read
-		if landRetrying(g.landEv[openL.ID]) {
-			r.Qualifiers = append(r.Qualifiers, "retrying")
+		if q := landQualifier(openL, g.landEv[openL.ID]); q != "" {
+			r.Qualifiers = append(r.Qualifiers, q)
 		}
 	}
 	return r
@@ -236,6 +236,23 @@ func landRetrying(ev string) bool {
 		return true
 	}
 	return false
+}
+
+// landNoAnswer is whether an open Landing waits on a remote that gives no answer: read from its
+// body line, never from the latest event.
+func landNoAnswer(l *bd.Bead) bool { return bd.HasBodyLine(l.Description, bd.NoAnswerLine) }
+
+// landQualifier is an open Landing's row qualifier: "remote not answering" in place of
+// "retrying" while its body carries the No answer: line, else "retrying" after a failure or
+// infra retry, else none.
+func landQualifier(l *bd.Bead, ev string) string {
+	switch {
+	case landNoAnswer(l):
+		return "remote not answering"
+	case landRetrying(ev):
+		return "retrying"
+	}
+	return ""
 }
 
 // label is the word and its qualifiers, as the section row and the detail's rollup: field show it.

@@ -206,50 +206,57 @@ func TestSurgeryKeys(t *testing.T) {
 	}
 }
 
-func fileModel(t *testing.T, req bool) (Model, *[]string) {
+func fileModel(t *testing.T, req bool) Model {
 	t.Helper()
-	var calls []string
-	seam(t, &newSurgery, func(title, p, ini string, r bool) (string, string, error) {
-		calls = append(calls, "new:"+title+":"+p+":"+ini)
-		return "sg", "cpN", nil
-	})
-	seam(t, &newSurgeryOn, func(cp, title, p string) (string, error) {
-		calls = append(calls, "on:"+cp+":"+title+":"+p)
-		return "sg", nil
-	})
+	inMainlineRepo(t)
 	stubActions(t)
 	m := pressN(t, sgModel(t, req), "u")
 	m.crew = map[string]contract.Crewmate{"franky": fakeCrew{}}
-	return m, &calls
+	return m
 }
 
 func TestSurgeryFilesThroughTheTargetsSeam(t *testing.T) {
-	for _, c := range []struct{ at, want string }{
-		{"+", "new:Fix::"},
-		{"iniA", "new:Fix::iniA"},
-		{"a1", "on:a1:Fix:"},
+	for _, c := range []struct {
+		at         string
+		fresh      bool   // a Checkpoint is cut for it
+		wantParent string // the Surgery's Checkpoint's parent, or the joined Checkpoint's id for a join
+	}{
+		{"+", true, ""},
+		{"iniA", true, "iniA"},
+		{"a1", false, "a1"},
 	} {
-		m, calls := fileModel(t, false)
-		m = typeText(t, sgTo(t, m, c.at), "Fix")
-		m, cmd := send(t, m, enter())
-		if len(m.modals) != 0 {
-			t.Errorf("%s: form still open", c.at)
-		}
-		m, _ = send(t, m, cmd())
-		if !slices.Equal(*calls, []string{c.want}) || m.attachTo != "sg" {
-			t.Errorf("%s: calls %v attachTo %q, want %q and a launch", c.at, *calls, m.attachTo, c.want)
-		}
+		t.Run(c.at, func(t *testing.T) {
+			m := fileModel(t, false)
+			m = typeText(t, sgTo(t, m, c.at), "Fix")
+			m, cmd := send(t, m, enter())
+			if len(m.modals) != 0 {
+				t.Errorf("%s: form still open", c.at)
+			}
+			m, _ = send(t, m, cmd())
+			sgs := filedOf(t, contract.KindSurgery)
+			if len(sgs) != 1 || sgs[0].Title != "Fix" || m.attachTo != sgs[0].ID {
+				t.Fatalf("%s: filed %+v attachTo %q, want one Surgery titled Fix and a launch", c.at, sgs, m.attachTo)
+			}
+			cps := filedOf(t, contract.KindCheckpoint)
+			if c.fresh {
+				if len(cps) != 1 || sgs[0].Parent != cps[0].ID || cps[0].Parent != c.wantParent {
+					t.Errorf("%s: Surgery under %q, Checkpoints %+v, want one fresh Checkpoint under %q", c.at, sgs[0].Parent, cps, c.wantParent)
+				}
+			} else if len(cps) != 0 || sgs[0].Parent != c.wantParent {
+				t.Errorf("%s: Surgery under %q, Checkpoints %+v, want it joined to %q with no new Checkpoint", c.at, sgs[0].Parent, cps, c.wantParent)
+			}
+		})
 	}
 }
 
 func TestSurgeryEnterRefusals(t *testing.T) {
-	m, calls := fileModel(t, false)
+	m := fileModel(t, false)
 	m = typeText(t, sgTo(t, m, "land"), "Fix")
 	m = press(t, m, enter())
-	if len(m.modals) != 1 || !strings.Contains(sgTop(m).sg.err, "land is landing") || len(*calls) != 0 {
-		t.Errorf("refused row: modals=%d err %q calls %v", len(m.modals), sgTop(m).sg.err, *calls)
+	if got := filedOf(t, contract.KindSurgery); len(m.modals) != 1 || !strings.Contains(sgTop(m).sg.err, "land is landing") || len(got) != 0 {
+		t.Errorf("refused row: modals=%d err %q filed %+v", len(m.modals), sgTop(m).sg.err, got)
 	}
-	m, _ = fileModel(t, false)
+	m = fileModel(t, false)
 	m = press(t, sgTo(t, m, "free"), enter()) // no title
 	if len(m.modals) != 1 || sgTop(m).sg.err != "create: title required" {
 		t.Errorf("empty title: modals=%d err %q", len(m.modals), sgTop(m).sg.err)
@@ -257,24 +264,22 @@ func TestSurgeryEnterRefusals(t *testing.T) {
 }
 
 func TestSurgeryEnterOnOpenSurgeryResumes(t *testing.T) {
-	m, calls := fileModel(t, false)
+	m := fileModel(t, false)
 	m.beads = append(m.beads, bd.Bead{ID: "sgA2", Kind: contract.KindSurgery, Status: "in_progress", Title: "sgA2", Parent: "a2"})
 	m, cmd := send(t, sgTo(t, m, "a2"), enter())
-	if len(m.modals) != 0 || cmd == nil || !m.launching["sgA2"] || len(*calls) != 0 {
-		t.Errorf("modals=%d cmd=%v launching=%v calls=%v", len(m.modals), cmd != nil, m.launching, *calls)
+	if got := filedOf(t, contract.KindSurgery); len(m.modals) != 0 || cmd == nil || !m.launching["sgA2"] || len(got) != 0 {
+		t.Errorf("modals=%d cmd=%v launching=%v filed=%v", len(m.modals), cmd != nil, m.launching, got)
 	}
 }
 
 // A join that went stale after the list was drawn refuses at file time, on the status line.
 func TestSurgeryFileTimeRefusalGoesToStatus(t *testing.T) {
-	m, _ := fileModel(t, false)
-	seam(t, &newSurgeryOn, func(cp, title, p string) (string, error) {
-		return "", bd.JoinRefusal("free is landing — no surgery while a Landing is live")
-	})
+	m := fileModel(t, false)
+	graph(t).Seed(bd.Bead{ID: "ldNew", Kind: contract.KindLanding, Status: "open", Title: "ldNew", Parent: "free"}) // a Landing the snapshot has not seen
 	m = typeText(t, sgTo(t, m, "free"), "Fix")
 	m, cmd := send(t, m, enter())
 	m, reload := send(t, m, cmd())
-	if s := statusOf(m); !strings.Contains(s, "free is landing") || strings.Contains(s, "u:") || reload == nil {
+	if s := statusOf(m); !strings.Contains(s, "free is landing") || strings.Contains(s, "u:") || reload == nil || len(filedOf(t, contract.KindSurgery)) != 0 {
 		t.Errorf("status %q reload %v", s, reload != nil)
 	}
 }

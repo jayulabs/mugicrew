@@ -245,3 +245,20 @@ func TestRequestEdgesBehindMainlineMembers(t *testing.T) {
 		})
 	}
 }
+
+// Under push the helper-free fetch runs before the landed read; local fetches nothing.
+func TestPushFetchesBeforeLandedRead(t *testing.T) {
+	for strat, want := range map[string]string{git.LandStrategyPush: "pushfetch,base", git.LandStrategyLocal: "base"} {
+		r := &rec{}
+		s := fake(open(contract.KindChart), r)
+		s.Strategy = func() (string, error) { return strat, nil }
+		s.Fetch = func(git.Repo) error { t.Fatal("gitlab fetch"); return nil }
+		s.FetchPush = func(git.Repo) error { r.order = append(r.order, "pushfetch"); return nil }
+		if _, err := Request(s, "mc-c"); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(r.order, ","); got != want {
+			t.Errorf("%s: order %q, want %q", strat, got, want)
+		}
+	}
+}

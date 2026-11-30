@@ -64,6 +64,10 @@ The facts that decide it:
   names only a directory. (Settled later: the `crewdocs/` parent is
   passed, not the hash leaf. A probe showed the parent covers reads in every
   hash dir, so a session resumed onto a newer build still reads its own.)
+  (Settled later: the grant is now a `permissions.allow` `Read(//<crewdocs
+  parent>/**)` rule in the passed `--settings`, not `--add-dir`. Since Claude
+  Code 2.1.x, `--add-dir` raises a per-session "do you trust this directory"
+  dialog, and a permission rule is not a working directory, so it raises none.)
 
 ## Considered and rejected
 

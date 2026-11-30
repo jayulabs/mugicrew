@@ -32,7 +32,8 @@ and defined in none, so a crewmate on a foreign Workspace, which has no
 4. **Reached through CREWMATE.md's Domain-vocabulary bullet**, which names
    vocabulary.md and says mugicrew's terms win for the bead graph and the
    crew's process while the Workspace's glossary wins for its own domain. The
-   preamble stays within its 2048-byte cap by trimming, not by raising it.
+   preamble stays within its byte cap (2176, raised from 2048 to fit the
+   Read-tool rule for Crew docs) by trimming, not by further raising it.
 5. **Read always, once per session**: the misreads come from words that look
    familiar ("held", "land", "deferred"), which on-demand reading never
    catches.

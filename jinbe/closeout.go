@@ -23,17 +23,17 @@ const (
 	closedOutPrefix        = "Closed out: "
 )
 
+// The ledger line a settled discussion leaves on its filed bead is one bd.AppendNotes: it names
+// no Serializer, being a single commutative call. A repeated line is harmless, the ledger being
+// read by line presence, and the Forge reply marker stays the idempotency key.
+
 // Seams of the close-out pass.
 var (
-	hasCommit    = git.Repo.HasCommit
-	commitSubj   = git.Repo.CommitSubject
-	fetchCommit  = git.Repo.FetchCommit
-	isReachable  = git.Repo.IsAncestor
-	signalsFrom  = bd.SignalsFrom
-	carriersFrom = bd.CarriersFrom
-	pivotByID    = bd.Show
-	appendNotes  = func(id, line string) error { return updateBody(id, []string{"--append-notes", line}) }
-	graphID      = git.GraphID
+	hasCommit   = git.Repo.HasCommit
+	commitSubj  = git.Repo.CommitSubject
+	fetchCommit = git.Repo.FetchCommit
+	isReachable = git.Repo.IsAncestor
+	graphID     = git.GraphID
 )
 
 // closeOutTarget is what the Forge holds of a container: head is the commit a fix must be
@@ -121,7 +121,7 @@ func closeOutArm(cp bd.Bead, lg legs, mr *forge.MR, branch string, target closeO
 // closeOutPass is closeOutArm that also hands back the pass's tally.
 func closeOutPass(cp bd.Bead, lg legs, mr *forge.MR, branch string, target closeOutTarget) (closeOutResult, error) {
 	var res closeOutResult
-	kids, err := childrenOfKind(cp.ID, contract.FiledKind(cp.Kind))
+	kids, err := bd.ChildrenOfKind(cp.ID, contract.FiledKind(cp.Kind))
 	if err != nil {
 		return res, err
 	}
@@ -160,7 +160,7 @@ func closeOutPass(cp bd.Bead, lg legs, mr *forge.MR, branch string, target close
 func dueOf(cp, b bd.Bead, lg legs, branch string, target closeOutTarget) (x dueBead, wait bool, _ error) {
 	if strings.HasPrefix(b.CloseReason, bd.ContainerLandedReason) { // its container landed: due at once, whatever the head
 		x = dueBead{b: b}
-		sigs, err := signalsFrom(b.ID)
+		sigs, err := bd.SignalsFrom(b.ID)
 		if err != nil {
 			return x, false, err
 		}
@@ -196,7 +196,7 @@ func dueOf(cp, b bd.Bead, lg legs, branch string, target closeOutTarget) (x dueB
 	if !target.merged {
 		return x, true, nil
 	}
-	sigs, err := signalsFrom(target.landing.ID)
+	sigs, err := bd.SignalsFrom(target.landing.ID)
 	if err != nil {
 		return x, false, err
 	}
@@ -253,7 +253,7 @@ func closeOutDue(cp bd.Bead, lg legs, mr *forge.MR, filed []bd.Bead, due []dueBe
 		if i < 0 { // the thread is gone from the Forge: nothing to answer, so settle it
 			for _, x := range due {
 				if slices.Contains(sourcesOf(x.b, mr.IID), id) && !closedOut(x.b, id) {
-					if err := appendNotes(x.b.ID, closedOutPrefix+id); err != nil {
+					if err := bd.AppendNotes(x.b.ID, closedOutPrefix+id); err != nil {
 						slog.Warn("forge_review.ledger_write_failed", append(eventlog.BeadAttrs(x.b), "err", err)...)
 					}
 				}
@@ -347,7 +347,7 @@ func closeOutDiscussion(cp bd.Bead, lg legs, mr *forge.MR, d forge.Discussion, f
 				eventlog.RecordForgeReview(x.b, eventlog.ForgeReviewClosedOut,
 					"mr", git.MRRef(lg.mrPath, mr.IID), "discussion", d.ID, "resolved", resolved)
 			}
-			if err := appendNotes(x.b.ID, closedOutPrefix+d.ID); err != nil {
+			if err := bd.AppendNotes(x.b.ID, closedOutPrefix+d.ID); err != nil {
 				slog.Warn("forge_review.ledger_write_failed", append(eventlog.BeadAttrs(x.b), "err", err)...)
 			}
 		}
@@ -371,7 +371,7 @@ func carrierTitles(b bd.Bead) ([]string, error) {
 		if len(id) == 0 {
 			return nil, nil
 		}
-		p, err := pivotByID(id[0])
+		p, err := bd.Show(id[0])
 		if bd.IsNotFound(err) {
 			return nil, nil
 		}
@@ -380,7 +380,7 @@ func carrierTitles(b bd.Bead) ([]string, error) {
 		}
 		return []string{p.Title}, nil
 	}
-	sigs, err := carriersFrom(b.ID)
+	sigs, err := bd.CarriersFrom(b.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +395,7 @@ func carrierTitles(b bd.Bead) ([]string, error) {
 // b at any status (Drafts included), else none: an unrelated Signal, Spec or Chart
 // discovered-from b is not what carries the ask (ADR 0344 (a-swept-critique-is-deferred-only…)).
 func successorTitles(b bd.Bead, successor string) ([]string, error) {
-	cs, err := carriersFrom(b.ID)
+	cs, err := bd.CarriersFrom(b.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +448,7 @@ func recordCloseOuts(b bd.Bead, r closeOutResult) {
 	if have(closeOutsDuePrefix) == due && have(closeOutsFailingPrefix) == fail {
 		return
 	}
-	writeMarker(b, func(body string) string {
+	writeSharedMarker(b, func(body string) string {
 		for _, l := range [][2]string{{closeOutsDuePrefix, due}, {closeOutsFailingPrefix, fail}} {
 			if l[1] == "" {
 				body = bd.RemoveBodyLine(body, l[0])

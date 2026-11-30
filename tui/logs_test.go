@@ -512,9 +512,6 @@ func TestLogsOlderPageUnderFilterKeepsSelection(t *testing.T) {
 // A closed bead outside the snapshot still has its kind: f lists it and filters its
 // old events (FR24; ADR 0232), read off the event loop.
 func TestLogsKindFilterSeesUnloadedClosedBeads(t *testing.T) {
-	seam(t, &readKinds, func() (map[string]contract.Kind, error) {
-		return map[string]contract.Kind{"oldb": contract.KindCritique}, nil
-	})
 	m := sized(t, 120, 30)
 	var beads []bd.Bead
 	for _, b := range stubBeads() {
@@ -523,6 +520,7 @@ func TestLogsKindFilterSeesUnloadedClosedBeads(t *testing.T) {
 		}
 	}
 	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: map[string]session.Info{}})
+	graph(t).Seed(bd.Bead{ID: "oldb", Status: "closed", Kind: contract.KindCritique}) // closed, outside the snapshot
 	m, _ = send(t, m, logsMsg{path: writeLog(t, stubEvents()), changed: true, events: stubEvents()})
 	m, _ = send(t, m, runeKey("$"))
 	m, cmd := send(t, m, runeKey("f"))

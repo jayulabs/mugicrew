@@ -51,3 +51,9 @@ Graph to the one bead.
   unscoped reveal of a closed bead leaves the full graph listed, which lags.
 - **Persist jump unfolds to folds.json.** Rejected. Peeking at a bead from
   Recents would permanently rearrange the tab the human had folded by hand.
+
+## Amendment
+
+An Approval's home tab follows its container, as a Landing's, MR Watch's and Forge Review's
+does: Defog under a Chart, Execute under a Checkpoint. A Chart's Approval is therefore listed
+on Defog only, and a Recents jump or the paused band reads that same home tab.

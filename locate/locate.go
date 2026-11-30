@@ -110,8 +110,12 @@ func (d Deps) Locate(q Query) (Result, error) {
 	for _, dr := range repos {
 		r, dir := dr.Repo, dr.Dir
 		main := r.Mainline()
-		if strategy == git.LandStrategyGitlab {
-			if ref, err := r.FetchTracking(r.ForgeRemote()); err != nil {
+		if strategy == git.LandStrategyGitlab || strategy == git.LandStrategyPush {
+			fetch := r.FetchTracking // gitlab: glab's credential helper
+			if strategy == git.LandStrategyPush {
+				fetch = r.FetchTrackingPush // helper-free, no glab
+			}
+			if ref, err := fetch(r.ForgeRemote()); err != nil {
 				res.Warnings = append(res.Warnings, "mainline: local, fetch failed: "+err.Error())
 			} else {
 				main = ref

@@ -69,8 +69,6 @@ func (m Model) syncScan() (Model, tea.Cmd) {
 	return m, cmd
 }
 
-var readKinds = bd.Kinds
-
 // logKindsMsg is every bead's kind; pick opens the f picker once it lands.
 type logKindsMsg struct {
 	kinds map[string]contract.Kind
@@ -89,7 +87,7 @@ func (m Model) readKinds(pick bool) (Model, tea.Cmd) {
 	}
 	m.logKindBusy = true
 	return m, func() tea.Msg {
-		ks, err := readKinds()
+		ks, err := bd.Kinds()
 		return logKindsMsg{kinds: ks, err: err, pick: pick}
 	}
 }

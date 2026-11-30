@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/locate"
 )
@@ -44,9 +45,7 @@ func TestTriageLocateEmptyWorkspaceRepoPrintsJSON(t *testing.T) {
 			Strategy:    func() (string, error) { return git.LandStrategyLocal, nil },
 		}
 	}
-	origShow := showSignal
-	t.Cleanup(func() { showSignal = origShow })
-	showSignal = func(id string) (bd.Bead, error) { return bd.Bead{ID: id}, nil }
+	bdtest.New(t, bd.Bead{ID: "s1"})
 	var out bytes.Buffer
 	if err := runTriageLocate([]string{"--signal", "s1", "--token", "zzz_nowhere", "--json"}, &out); err != nil {
 		t.Fatal(err)
@@ -99,9 +98,7 @@ func scriptContextRepoCheckpoint(t *testing.T) {
 
 func locateSignalWith(t *testing.T, labels []string) string {
 	t.Helper()
-	origShow := showSignal
-	t.Cleanup(func() { showSignal = origShow })
-	showSignal = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Labels: labels}, nil }
+	bdtest.New(t, bd.Bead{ID: "s1", Labels: labels})
 	var out bytes.Buffer
 	if err := runTriageLocate([]string{"--signal", "s1", "--token", "ctx_only_token", "--json"}, &out); err != nil {
 		t.Fatal(err)

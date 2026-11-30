@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
-	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
@@ -24,7 +24,7 @@ import (
 type world struct {
 	ws, kid  string
 	sessions map[string]session.Info
-	labels   map[string][]string
+	fake     *bdtest.Fake // the per-test graph; label a container or leave Drafts with label and draft
 }
 
 func newWorld(t *testing.T) *world {
@@ -34,19 +34,29 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
-	w := &world{sessions: map[string]session.Info{}, labels: map[string][]string{}}
+	w := &world{sessions: map[string]session.Info{}, fake: bdtest.New(t)}
 	w.ws, w.kid = contextstest.Workspace(t)
 	if w.ws, err = filepath.EvalSymlinks(w.ws); err != nil {
 		t.Fatal(err)
 	}
 	w.kid = filepath.Join(w.ws, "kid")
-	os, osh, od := readSessions, contexts.ShowBead, draftsOf
-	t.Cleanup(func() { readSessions, contexts.ShowBead, draftsOf = os, osh, od })
+	os := readSessions
+	t.Cleanup(func() { readSessions = os })
 	readSessions = func() (map[string]session.Info, error) { return w.sessions, nil }
-	contexts.ShowBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Labels: w.labels[id]}, nil }
-	draftsOf = func(string) ([]string, error) { return nil, nil }
 	t.Chdir(w.ws)
 	return w
+}
+
+// label seeds the container bead id with labels, which contexts.Owner reads.
+func (w *world) label(id string, labels ...string) {
+	w.fake.Seed(bd.Bead{ID: id, Labels: labels})
+}
+
+// draft leaves the Drafts ids as creator's.
+func (w *world) draft(creator string, ids ...string) {
+	for _, id := range ids {
+		w.fake.Seed(bdtest.Draft(creator, bd.Bead{ID: id}))
+	}
 }
 
 func (w *world) git(t *testing.T, dir string, args ...string) string {
@@ -190,7 +200,7 @@ func TestInventoryUnintegrated(t *testing.T) {
 // together, with the files changed in either counted.
 func TestInventoryNestedChild(t *testing.T) {
 	w := newWorld(t)
-	w.labels["cp"] = []string{"kind:checkpoint", contextstest.Label}
+	w.label("cp", "kind:checkpoint", contextstest.Label)
 	w.git(t, w.kid, "branch", "checkpoint/cp")
 	// session.CutTree's nested cut: a detached Workspace host, the child materialized in it
 	host, _, err := git.NewDetachedWorktree(git.Mainline()) // teardown is the cleanup's job
@@ -299,13 +309,8 @@ func TestInventorySessionReadFails(t *testing.T) {
 
 // Leftover Drafts are listed, and a bead with nothing left is left out.
 func TestInventoryDraftsAndEmpty(t *testing.T) {
-	newWorld(t)
-	draftsOf = func(id string) ([]string, error) {
-		if id == "b1" {
-			return []string{"d1", "d2"}, nil
-		}
-		return nil, nil
-	}
+	w := newWorld(t)
+	w.draft("b1", "d1", "d2")
 	inv := take(t, Opts{}, build("b1"), build("b2"))
 	if len(inv.Beads) != 1 || !slices.Equal(inv.Beads[0].Drafts, []string{"d1", "d2"}) || inv.Loses() {
 		t.Errorf("inventory = %+v", inv)
@@ -319,8 +324,8 @@ func execGit(dir string, args ...string) (string, error) {
 
 // A bead that can't route still has its Drafts inventoried, so cleanup deletes them.
 func TestInventoryDraftsOfUnroutableBead(t *testing.T) {
-	newWorld(t)
-	draftsOf = func(string) ([]string, error) { return []string{"d1"}, nil }
+	w := newWorld(t)
+	w.draft("x", "d1")
 	orphan := bd.Bead{ID: "x", Kind: contract.KindBuild, Status: "open"} // no parent: no route
 	inv := take(t, Opts{}, orphan)
 	if len(inv.Beads) != 1 || !slices.Equal(inv.Beads[0].Drafts, []string{"d1"}) {

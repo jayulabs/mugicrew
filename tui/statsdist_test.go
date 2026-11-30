@@ -133,9 +133,9 @@ func TestDistributionGolden(t *testing.T) {
 	}
 	got := pick(flat(s.view(120, 30))) + "\n=====\n" + pick(flat(s.view(80, 40))) + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/dist.golden", []byte(got), 0o644)
+		os.WriteFile(golden("dist.golden"), []byte(got), 0o644)
 	}
-	if want, err := os.ReadFile("testdata/dist.golden"); err != nil || string(want) != got {
+	if want, err := os.ReadFile(golden("dist.golden")); err != nil || string(want) != got {
 		t.Errorf("distribution render differs from golden:\n%s", got)
 	}
 }

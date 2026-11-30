@@ -14,12 +14,9 @@ import (
 	"jayulabs.org/mugicrew/tui"
 )
 
-// inProgress and orphans are the ps verb's bd read and the shared Orphaned-claim
-// reading (ADR 0391), vars so the verb is testable with no bd and no live processes.
-var (
-	inProgress = bd.InProgress
-	orphans    = loop.Orphans
-)
+// orphans is the shared Orphaned-claim reading (ADR 0391), a var so the verb is
+// testable with no live processes.
+var orphans = loop.Orphans
 
 // psRow is one active AFK effort in the effort liveness view (ADR 0032 §2).
 type psRow struct {
@@ -43,7 +40,7 @@ func runPs(argv []string, w io.Writer) error {
 	}
 	inheritGraph()
 	loop.StampModeSnapshots()
-	all, err := inProgress()
+	all, err := bd.InProgress()
 	if err != nil {
 		return err
 	}

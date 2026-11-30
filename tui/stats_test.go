@@ -114,9 +114,9 @@ func runRead(t *testing.T, m Model, cmd tea.Cmd) (Model, bool) {
 func pinClock(t *testing.T, at time.Time) *time.Time {
 	t.Helper()
 	cur := at
-	prev, ivl := clock, usageInterval
-	clock, usageInterval = func() time.Time { return cur }, time.Millisecond
-	t.Cleanup(func() { clock, usageInterval = prev, ivl })
+	prev := clock
+	clock = func() time.Time { return cur }
+	t.Cleanup(func() { clock = prev })
 	return &cur
 }
 

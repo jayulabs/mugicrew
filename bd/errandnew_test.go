@@ -134,7 +134,7 @@ func TestNewErrandCreateArgv(t *testing.T) {
 	if got := argAfter(args, "--labels"); got != "kind:errand,drafted-by:me" {
 		t.Errorf("--labels = %q", got)
 	}
-	if argAfter(args, "--status") != "deferred" || argAfter(args, "--type") != "task" || !slices.Contains(args, "--no-inherit-labels") {
+	if argAfter(args, "-s") != "deferred" || argAfter(args, "--type") != "task" || !slices.Contains(args, "--no-inherit-labels") {
 		t.Errorf("argv = %v: want type task, status deferred, --no-inherit-labels", args)
 	}
 }
@@ -236,5 +236,37 @@ func TestNewErrandBodyOpeningWithFact(t *testing.T) {
 	}
 	if got, want := argAfter((*creates)[0], "--description"), "Initiative: T-i1\nKey: v\n\n## Steps\n"; got != want {
 		t.Errorf("body = %q, want %q", got, want)
+	}
+}
+
+// NewOffshoot lays discovered-from, then a blocks Dep for a follow-up (blocked-by on the cli) or
+// an Incoming blocks edge for a prerequisite (blocks on the cli), in one create.
+func TestNewOffshootCreateArgv(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		order     OffshootOrder
+		parent    string
+		wantDeps  string
+		wantParen string
+	}{
+		{"follow-up", FollowUp, "i1", "discovered-from:cause,blocked-by:cp", "i1"},
+		{"prerequisite", Prerequisite, "", "discovered-from:cause,blocks:cp", ""},
+		{"unordered", Unordered, "i1", "discovered-from:cause", "i1"},
+	} {
+		creates := errandWorld(t, nil)
+		id, err := NewOffshoot("Signal: T", "body", "me", "cause", "cp", tc.order, tc.parent, AcceptedRace("0459", "3: signal offshoot placement"))
+		if err != nil || id != "mc-new" || len(*creates) != 1 {
+			t.Fatalf("%s: got %q %v, %d creates", tc.name, id, err, len(*creates))
+		}
+		args := (*creates)[0]
+		if got := argAfter(args, "--deps"); got != tc.wantDeps {
+			t.Errorf("%s: --deps = %q, want %q", tc.name, got, tc.wantDeps)
+		}
+		if got := argAfter(args, "--parent"); got != tc.wantParen {
+			t.Errorf("%s: --parent = %q, want %q", tc.name, got, tc.wantParen)
+		}
+		if got := argAfter(args, "--labels"); got != "kind:signal,drafted-by:me" || argAfter(args, "--title") != "T" || argAfter(args, "-s") != "deferred" || !slices.Contains(args, "--no-inherit-labels") {
+			t.Errorf("%s: argv = %v", tc.name, args)
+		}
 	}
 }

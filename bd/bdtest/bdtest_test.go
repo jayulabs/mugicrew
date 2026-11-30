@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
@@ -247,3 +248,208 @@ func TestFakeCreateMintsBdsDefaultPriorityUnlessSet(t *testing.T) {
 }
 
 func ptr(n int) *int { return &n }
+
+func TestCreateRefusesBadIncomingAndWritesNothing(t *testing.T) {
+	f := bdtest.New(t)
+	from, err := f.Create(bd.CreateSpec{Title: "from"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []bd.Edge{{From: from, Type: "related"}, {From: from, To: "x", Type: "blocks"}} {
+		if _, err := f.Create(bd.CreateSpec{Title: "new", Labels: []string{"left"}, Incoming: []bd.Edge{e}}); err == nil {
+			t.Errorf("Create incoming %+v succeeded", e)
+		}
+	}
+	if left, err := f.List(bd.Query{Label: "left", All: true}); err != nil || len(left) != 0 {
+		t.Errorf("List = %v, %v; want nothing written", left, err)
+	}
+}
+
+func TestAppendNotesReadsBackFailsAndIsRecorded(t *testing.T) {
+	f := bdtest.New(t, bd.Bead{ID: "t-a", Status: "open"})
+	if err := bd.AppendNotes("t-a", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bd.AppendNotes("t-a", "two"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bd.Show("t-a"); err != nil || got.Notes != "one\ntwo" || f.Bead("t-a").Notes != "one\ntwo" {
+		t.Fatalf("Show notes = %q, %v; want %q", got.Notes, err, "one\ntwo")
+	}
+	if err := bd.AppendNotes("t-nope", "x"); !bd.IsNotFound(err) {
+		t.Errorf("AppendNotes(unknown) = %v, want not found", err)
+	}
+	down := errors.New("bd down")
+	f.FailOn("AppendNotes", "t-a", down)
+	if err := bd.AppendNotes("t-a", "three"); !errors.Is(err, down) || f.Bead("t-a").Notes != "one\ntwo" {
+		t.Errorf("AppendNotes = %v, notes %q; want the injected fault and no write", err, f.Bead("t-a").Notes)
+	}
+	if !slices.Contains(f.Calls(), "AppendNotes t-a") {
+		t.Errorf("Calls = %v, want AppendNotes t-a recorded", f.Calls())
+	}
+}
+
+func TestSetFieldsAppliesAllFieldsOrNone(t *testing.T) {
+	s := bd.UnderClaim("t-h")
+	seed := func() *bdtest.Fake {
+		return bdtest.New(t, bd.Bead{ID: "t-a", Status: "open", Title: "old", Priority: 2, Description: "d"}, bdtest.Claimed(bd.Bead{ID: "t-h"}))
+	}
+	good := []bd.FieldValue{{Field: bd.TitleField, Value: "new"}, {Field: bd.Priority, Value: "1"}, {Field: bd.Description, Value: "nd"}}
+
+	f := seed()
+	if err := bd.Core(f).SetFields("t-a", good, s); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.Bead("t-a"); b.Title != "new" || b.Priority != 1 || b.Description != "nd" {
+		t.Fatalf("SetFields = %+v, want all three written", b)
+	}
+
+	untouched := func(f *bdtest.Fake) {
+		t.Helper()
+		if b := f.Bead("t-a"); b.Title != "old" || b.Priority != 2 || b.Description != "d" {
+			t.Errorf("a failed SetFields changed the bead: %+v", b)
+		}
+	}
+	f = seed()
+	bad := []bd.FieldValue{{Field: bd.TitleField, Value: "new"}, {Field: bd.Priority, Value: "high"}}
+	if err := bd.Core(f).SetFields("t-a", bad, s); err == nil {
+		t.Error("a refused second field was accepted")
+	}
+	untouched(f)
+
+	f = seed()
+	if err := bd.Core(f).SetFields("t-a", []bd.FieldValue{{Field: bd.TitleField, Value: "a"}, {Field: bd.TitleField, Value: "b"}}, s); err == nil {
+		t.Error("a field named twice was accepted")
+	}
+	untouched(f)
+
+	f = seed()
+	boom := errors.New("boom")
+	f.FailOn("SetFields", "t-a", boom)
+	if err := bd.Core(f).SetFields("t-a", good, s); !errors.Is(err, boom) {
+		t.Errorf("SetFields = %v, want the injected fault", err)
+	}
+	untouched(f)
+}
+
+func TestSetFieldsRefusesNilSerializerAndPassesLandTokenOrClaim(t *testing.T) {
+	good := []bd.FieldValue{{Field: bd.TitleField, Value: "new"}}
+	rec := &recorder{TB: t}
+	f := bdtest.New(rec, bd.Bead{ID: "t-a", Status: "open", Title: "old"})
+	if err := bd.Core(f).SetFields("t-a", good, nil); err == nil || len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "ADR 0070 violation") {
+		t.Errorf("nil Serializer: err %v, violations %v; want a refusal", err, rec.errs)
+	}
+	if b := f.Bead("t-a"); b.Title != "old" {
+		t.Errorf("a refused SetFields changed the bead: %+v", b)
+	}
+
+	f = bdtest.New(t, bd.Bead{ID: "t-a", Status: "open", Title: "old"}, bdtest.Claimed(bd.Bead{ID: "t-h"}))
+	if err := bd.Core(f).SetFields("t-a", good, bd.UnderClaim("t-h")); err != nil || f.Bead("t-a").Title != "new" {
+		t.Errorf("held claim: %v, %+v", err, f.Bead("t-a"))
+	}
+	err := bd.WithLandLock(func(l bd.Serializer) error {
+		return bd.Core(f).SetFields("t-a", []bd.FieldValue{{Field: bd.TitleField, Value: "newer"}}, l)
+	})
+	if err != nil {
+		t.Skipf("land lock unavailable: %v", err)
+	}
+	if f.Bead("t-a").Title != "newer" {
+		t.Errorf("land token: %+v", f.Bead("t-a"))
+	}
+}
+
+// Close stamps a close time; a closed seed with none reads as closed just now (ADR 0442 §11).
+func TestFakeCloseStampsACloseTime(t *testing.T) {
+	f := bdtest.New(t,
+		bd.Bead{ID: "t-a", Status: "open"},
+		bd.Bead{ID: "t-seeded", Status: "closed"},
+		bd.Bead{ID: "t-old", Status: "closed", Closed: time.Now().Add(-48 * time.Hour)},
+	)
+	before := time.Now()
+	if err := bd.Core(f).Close([]string{"t-a"}, "done", false); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.Bead("t-a"); b.Closed.Before(before) || b.Closed.After(time.Now()) {
+		t.Errorf("Close stamped %v, want a time since %v", b.Closed, before)
+	}
+	sk, err := bd.Core(f).Skeleton()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := map[string]time.Time{}
+	for _, b := range sk.Beads {
+		at[b.ID] = b.Closed
+	}
+	if at["t-seeded"].Before(before) {
+		t.Errorf("a closed seed with a zero close time reads %v, want just now", at["t-seeded"])
+	}
+	if !at["t-old"].Before(before.Add(-47 * time.Hour)) {
+		t.Errorf("a seeded close time reads %v, want it kept", at["t-old"])
+	}
+	ids, err := bd.DefaultIDs()
+	if err != nil || slices.Contains(ids, "t-old") {
+		t.Errorf("DefaultIDs = %v, %v", ids, err)
+	}
+}
+
+// The five reads run on the installed fake with no bd sql.
+func TestTheFiveReadsRunOnTheFake(t *testing.T) {
+	bdtest.New(t,
+		bd.Bead{ID: "t-ch", Kind: "chart", Status: "open", Container: true},
+		bd.Bead{ID: "t-ch.1", Kind: "build", Status: "closed", Parent: "t-ch"},
+	)
+	if ids, err := bd.DefaultIDs(); err != nil || !slices.Equal(ids, []string{"t-ch", "t-ch.1"}) {
+		t.Errorf("DefaultIDs = %v, %v", ids, err)
+	}
+	if st, ok, err := bd.ListSubtree("t-ch.1", nil); err != nil || !ok || st.Head != "t-ch" || !slices.Equal(st.IDs, []string{"t-ch", "t-ch.1"}) {
+		t.Errorf("ListSubtree = %+v, %v, %v", st, ok, err)
+	}
+	if l, err := bd.LoadLineage(); err != nil || !slices.Equal(l.Subtree("t-ch"), []string{"t-ch", "t-ch.1"}) {
+		t.Errorf("LoadLineage = %v, %v", l, err)
+	}
+	if ks, err := bd.Kinds(); err != nil || ks["t-ch.1"] != "build" {
+		t.Errorf("Kinds = %v, %v", ks, err)
+	}
+	if ids, open, err := bd.Spine("t-ch"); err != nil || !open || !slices.Contains(ids, "t-ch.1") {
+		t.Errorf("Spine = %v, %v, %v", ids, open, err)
+	}
+}
+
+func TestAcceptedRacePassesWithNoClaimOrLockHeldButNilStillRefused(t *testing.T) {
+	rec := &recorder{TB: t}
+	f := bdtest.New(rec, bd.Bead{ID: "t-a", Status: "open", Title: "old"})
+	s := bd.AcceptedRace("0438", "2: priority bump")
+	c := bd.Core(f)
+	if err := c.SetField("t-a", bd.TitleField, "one", s); err != nil || f.Bead("t-a").Title != "one" {
+		t.Errorf("SetField = %v, %+v", err, f.Bead("t-a"))
+	}
+	if err := c.SetFields("t-a", []bd.FieldValue{{Field: bd.TitleField, Value: "two"}}, s); err != nil || f.Bead("t-a").Title != "two" {
+		t.Errorf("SetFields = %v, %+v", err, f.Bead("t-a"))
+	}
+	if _, err := c.Create(bd.CreateSpec{Title: "made", Serializer: s}); err != nil {
+		t.Errorf("Create = %v", err)
+	}
+	if len(rec.errs) != 0 {
+		t.Fatalf("an accepted race failed the test: %v", rec.errs)
+	}
+	if err := c.SetField("t-a", bd.TitleField, "x", nil); err == nil || len(rec.errs) != 1 {
+		t.Errorf("SetField(nil) = %v, errs %v; want refused", err, rec.errs)
+	}
+	if err := c.SetFields("t-a", []bd.FieldValue{{Field: bd.TitleField, Value: "x"}}, nil); err == nil || len(rec.errs) != 2 {
+		t.Errorf("SetFields(nil) = %v, errs %v; want refused", err, rec.errs)
+	}
+}
+
+// ReopenUnder and RemoveLabel run through the installed Core, with no CLI under the sealed floor.
+func TestReopenUnderAndRemoveLabelRunThroughCore(t *testing.T) {
+	f := bdtest.New(t,
+		bd.Bead{ID: "t-c", Status: "closed", Title: "done"},
+		bd.Bead{ID: "t-l", Status: "open", Labels: []string{"keep", "drop"}},
+	)
+	if err := bd.ReopenUnder("t-c", bd.AcceptedRace("0438", "2: adopt")); err != nil || f.Bead("t-c").Status != "open" {
+		t.Errorf("ReopenUnder = %v, %+v", err, f.Bead("t-c"))
+	}
+	if err := bd.RemoveLabel("t-l", "drop"); err != nil || !slices.Equal(f.Bead("t-l").Labels, []string{"keep"}) {
+		t.Errorf("RemoveLabel = %v, %+v", err, f.Bead("t-l"))
+	}
+}

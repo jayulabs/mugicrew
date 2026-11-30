@@ -6,7 +6,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 )
 
@@ -50,16 +49,12 @@ func TestRecentsCountsActsNotRefusals(t *testing.T) {
 	}
 	formM := func(t *testing.T) Model {
 		stubActions(t)
-		seam(t, &closeBead, func(string, string) error { return nil })
-		seam(t, &adoptChain, func(string, string) error { return nil })
-		seam(t, &releaseChain, func(string) error { return nil })
-		seam(t, &showBead, func(id string) (bd.Bead, error) { b, _ := formModel(t).pinned(id); return b, nil })
-		seam(t, &newSignal, func(string, string) (string, error) { return "s9", nil })
-		seam(t, &newSurgery, func(string, string, string, bool) (string, string, error) { return "sg", "cp", nil })
+		inMainlineRepo(t) // the Surgery cuts its Checkpoint branch here
 		m := formModel(t)
 		m.crew = map[string]contract.Crewmate{"franky": fakeCrew{}}
 		return m
 	}
+	const newSignalID, newSurgeryID = "<new signal>", "<new surgery>" // ids the graph hands out, read after the run
 	y, n := runeKey("y"), runeKey("n")
 	for _, c := range []struct {
 		name  string
@@ -85,10 +80,10 @@ func TestRecentsCountsActsNotRefusals(t *testing.T) {
 		{"A releases", formM, "ch", func(t *testing.T, m Model) Model { return act(t, m, runeKey("A")) }, "ch"},
 		{"n files a Signal: the created bead", formM, "long", func(t *testing.T, m Model) Model {
 			return act(t, typed(t, act(t, m, runeKey("n"), runeKey("s")), "T"), ctrlS())
-		}, "s9"},
+		}, newSignalID},
 		{"n u files a Surgery: the created bead", formM, "long", func(t *testing.T, m Model) Model {
 			return act(t, typed(t, act(t, m, runeKey("n"), runeKey("u")), "Fix"), enterKey())
-		}, "sg"},
+		}, newSurgeryID},
 		{"esc leaves the Initiative focus", func(t *testing.T) Model {
 			return ideaFocus(t, recentsModel(t, focusFixture()))
 		}, "", func(t *testing.T, m Model) Model { return act(t, m, escKey()) }, "ini"},
@@ -106,7 +101,7 @@ func TestRecentsCountsActsNotRefusals(t *testing.T) {
 		{"cancelled form: a then esc", formM, "sig", func(t *testing.T, m Model) Model { return act(t, m, runeKey("a"), escKey()) }, ""},
 		{"failed create: n", func(t *testing.T) Model {
 			m := formM(t)
-			seam(t, &newSignal, func(string, string) (string, error) { return "", errTest })
+			graph(t).FailOn("Create", "*", errTest)
 			return m
 		}, "long", func(t *testing.T, m Model) Model {
 			return act(t, typed(t, act(t, m, runeKey("n"), runeKey("s")), "T"), ctrlS())
@@ -135,6 +130,12 @@ func TestRecentsCountsActsNotRefusals(t *testing.T) {
 			seedRecents(t, p, `["`+seed+`"]`)
 			c.run(t, m)
 			want := c.want
+			switch want {
+			case newSignalID:
+				want = filedOf(t, contract.KindSignal)[0].ID
+			case newSurgeryID:
+				want = filedOf(t, contract.KindSurgery)[0].ID
+			}
 			if want == "" {
 				want = seed
 			}

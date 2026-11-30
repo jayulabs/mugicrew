@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-10-28
+Amended by ADR 0455 (a-backup-push-reads-backup-env-itself…) (§1: the push runs from a backup relay outside the sql-server, not as CALL DOLT_PUSH to `backup` on it; §3: `mugicrew backup push` reads backup.env itself on every push and the server's environment no longer matters; §4: unpushed is read from `remotes/backup_relay/pushed..main`).
 
 Chart mc-wmn0w (A user's Bead Graph backs up off-machine to a Dolt destination
 they name). Settles grilling mc-wmn0w.5. Amends ADR 0300 §1

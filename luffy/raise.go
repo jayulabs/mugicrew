@@ -20,17 +20,13 @@ const leg = "pivot raise"
 // fallback is what every refusal of `pivot raise` tells Brook to do.
 const fallback = "fall back to the offshoot Signal"
 
-// heldUp lists the beads an Errand blocks (its up blocks edges); a seam so the probe's
-// tests script the Errand's graph.
-var heldUp = func(errand string) ([]bd.Bead, error) { return bd.LiveHeldReads(nil).Up(errand) }
-
-// heldReads are bd.HeldReads over this package's seams: the same show, SpecOf and
+// heldReads are the bd.HeldReads over bd's own reads: the same Show, SpecOf and
 // landed-by-trailer reads the reroute's CheckHost makes.
 func heldReads() bd.HeldReads {
 	return bd.HeldReads{
-		Up:     heldUp,
-		Show:   show,
-		SpecOf: specOf,
+		Up:     bd.LiveHeldReads(nil).Up,
+		Show:   bd.Show,
+		SpecOf: bd.SpecOf,
 		Landed: func(cp bd.Bead) (bool, error) {
 			return HostLanded(cp, git.TrailerFor(string(contract.KindCheckpoint), cp.ID))
 		},
@@ -60,7 +56,7 @@ type raiseTarget struct {
 // raiseErrand is the Errand a raise is for: an open kind:errand. Every refusal says to fall
 // back to the offshoot Signal.
 func raiseErrand(errandID string) (bd.Bead, error) {
-	errand, err := show(errandID)
+	errand, err := bd.Show(errandID)
 	if err != nil {
 		return bd.Bead{}, err
 	}
@@ -87,7 +83,7 @@ func resolveRaise(errand bd.Bead) (raiseTarget, error) {
 	case err != nil:
 		return raiseTarget{}, err
 	}
-	landings, err := childrenOfKind(host.ID, contract.KindLanding)
+	landings, err := bd.ChildrenOfKind(host.ID, contract.KindLanding)
 	if err != nil {
 		return raiseTarget{}, err
 	}
@@ -130,7 +126,7 @@ func ProbeRaise(errandID string, w io.Writer) error {
 // raiseDrafts is the Errand's raise Drafts: its pivot Drafts carrying raise_checkpoint and
 // its Critique Drafts.
 func raiseDrafts(errand bd.Bead) ([]bd.Bead, error) {
-	drafts, err := draftsOf(errand.ID)
+	drafts, err := bd.Drafts(errand.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +185,12 @@ func checkRaiseShape(r RaiseRequest) error {
 // Signal reroute does, and a drop deletes it with the Draft.) Every refusal runs before any write. The
 // clean-exit publish hands the gate and opens the Drafts; nothing blocks the Errand on
 // them and nothing closes it.
+//
+// Every Draft create and raise_merges write runs under bd.UnderClaim(<the Errand>), the
+// claim the TUI launch holds. A hand-run invocation from a human shell, or `mugicrew pivot
+// raise` on an Errand no TUI launch has claimed, holds no claim and is outside that
+// contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1); no
+// refusal or claim is added.
 func RaiseFromErrand(errandID string, r RaiseRequest) error {
 	if r.None() {
 		return errors.New(leg + ": nothing to raise; pass --critique, --pivot or --merge-into")
@@ -219,12 +221,13 @@ func RaiseFromErrand(errandID string, r RaiseRequest) error {
 	fail := func(err error) error {
 		return eventlog.Record("errand.raise", "errand.raise.failed", err, eventlog.BeadAttrs(errand)...)
 	}
+	claim := bd.UnderClaim(errand.ID)
 	// before any Draft, so a crash cannot lose them; always written, so a re-run with no
 	// --merge-into replaces any leftover merges instead of publishing them
 	if len(r.Merges) > 0 {
-		err = setMetadata(errand.ID, RaiseMergesMeta, r.Merges)
+		err = bd.SetMetadataUnder(errand.ID, RaiseMergesMeta, r.Merges, claim)
 	} else {
-		err = clearMetadata(errand.ID, RaiseMergesMeta)
+		err = bd.ClearMetadataUnder(errand.ID, RaiseMergesMeta, claim)
 	}
 	if err != nil {
 		return fail(err)
@@ -237,7 +240,7 @@ func RaiseFromErrand(errandID string, r RaiseRequest) error {
 		if err != nil {
 			return err
 		}
-		id, err := createRaiseDraft(bd.Successor{Kind: contract.KindPivot, Title: contract.DraftTitle(body, errand.Title), Description: body, DraftedBy: errand.ID, Metadata: string(meta)}, from)
+		id, err := bd.CreateRaiseDraft(bd.Successor{Kind: contract.KindPivot, Title: contract.DraftTitle(body, errand.Title), Description: body, DraftedBy: errand.ID, Metadata: string(meta), Serializer: claim}, from)
 		if err != nil {
 			return fail(err)
 		}
@@ -248,7 +251,7 @@ func RaiseFromErrand(errandID string, r RaiseRequest) error {
 		askDeps = append(askDeps, "discovered-from:"+m.Pivot)
 	}
 	for _, body := range r.Critiques {
-		id, err := createRaiseDraft(bd.Successor{Kind: contract.KindCritique, Title: contract.DraftTitle(body, errand.Title), Description: body, DraftedBy: errand.ID, Parent: host.ID}, askDeps...)
+		id, err := bd.CreateRaiseDraft(bd.Successor{Kind: contract.KindCritique, Title: contract.DraftTitle(body, errand.Title), Description: body, DraftedBy: errand.ID, Parent: host.ID, Serializer: claim}, askDeps...)
 		if err != nil {
 			return fail(err)
 		}

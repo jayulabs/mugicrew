@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/forge"
 )
 
@@ -35,10 +36,10 @@ func initWS(t *testing.T) *initEnv {
 	}
 	t.Chdir(dir)
 	e := &initEnv{dir: dir}
-	oldBD, oldGraph, oldTTY, oldProj := initBD, graphDir, initIsTTY, forgeProject
+	oldBD, oldTTY, oldProj := initBD, initIsTTY, forgeProject
 	oldUser := forgeUserName
 	t.Cleanup(func() {
-		initBD, graphDir, initIsTTY, forgeProject, forgeUserName = oldBD, oldGraph, oldTTY, oldProj, oldUser
+		initBD, initIsTTY, forgeProject, forgeUserName = oldBD, oldTTY, oldProj, oldUser
 	})
 	initBD = func(_ string, args ...string) (string, error) {
 		if args[0] == "config" { // a read, not a store change
@@ -52,12 +53,12 @@ func initWS(t *testing.T) *initEnv {
 		}
 		return "", nil
 	}
-	graphDir = func(string) (string, error) {
+	useGraph(t, nil, func(string) (string, error) {
 		if !e.graph {
 			return "", &bd.NoGraphError{}
 		}
 		return filepath.Join(dir, ".beads"), nil
-	}
+	})
 	initIsTTY = func() bool { return e.tty }
 	forgeProject = func() (forge.Project, error) { return forge.Project{}, errors.New("no forge") }
 	return e
@@ -284,10 +285,13 @@ func TestInitRealBd(t *testing.T) {
 	if _, err := exec.LookPath("dolt"); err != nil {
 		t.Skip("dolt absent")
 	}
+	bdtest.RealBd(t)()         // past the fence, with the CLI Core
+	t.Cleanup(bd.PinGraph("")) // this test makes and aims at its own scratch graph, not RealBd's
 	e := initWS(t)
-	initBD, graphDir = bd.RunIn, bd.GraphDir
-	t.Setenv("BEADS_DIR", "") // restored on cleanup
-	os.Unsetenv("BEADS_DIR")  // an ambient BEADS_DIR would aim bd at the real graph
+	initBD = bd.RunIn
+	t.Cleanup(bd.Use(bd.CLI())) // over initWS's stubbed graph resolver
+	t.Setenv("BEADS_DIR", "")   // restored on cleanup
+	os.Unsetenv("BEADS_DIR")    // an ambient BEADS_DIR would aim bd at the real graph
 	t.Cleanup(func() { exec.Command("bd", "-C", e.dir, "dolt", "stop").Run() })
 	head := func() string {
 		o, _ := exec.Command("git", "-C", e.dir, "rev-parse", "HEAD").Output()

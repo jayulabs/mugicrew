@@ -1,12 +1,11 @@
 package session
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/claudecode"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/luffy"
@@ -23,16 +22,20 @@ func (c harnessCtx) Harness() contract.Harness { return c.h }
 // command — the crewmate's Launch through the claude backend, wrapped by
 // paneArgs/launchArgs — stays within the 14 KiB budget, 2 KiB under tmux's
 // ~16 KiB "command too long", and carries none of the agent argv (the prompt,
-// closing line, --add-dir, hooks), which reaches hitl-run by file. Long paths
+// closing line, settings), which reaches hitl-run by file. Long paths
 // and a long title stand in for a worst realistic launch.
 func TestHITLLaunchByteBudget(t *testing.T) {
 	// Zoro's pivot Launch resolves its Checkpoint and Spec through bd.
-	bin := t.TempDir()
-	fake := "#!/bin/sh\nprintf '%s' '[{\"id\":\"ws-rwch\",\"labels\":[\"kind:checkpoint\"]},{\"id\":\"ws-te9o\",\"labels\":[\"kind:spec\"]}]'\n"
-	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(fake), 0o755); err != nil {
+	g := bdtest.New(t,
+		bd.Bead{ID: "ws-rwch", Kind: contract.KindCheckpoint, Status: "open"},
+		bd.Bead{ID: "ws-te9o", Kind: contract.KindSpec, Status: "open"},
+		bd.Bead{ID: "ws-rwch.12", Kind: contract.KindPivot, Status: "open"})
+	if err := g.AddEdge("ws-rwch", "ws-rwch.12", "blocks"); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := g.AddEdge("ws-rwch.12", "ws-te9o", "related"); err != nil {
+		t.Fatal(err)
+	}
 
 	home := "/home/" + strings.Repeat("u", 32)
 	wt := home + "/src/" + strings.Repeat("w", 40) + "/.git/mugicrew/worktrees/ws-rwch.12"

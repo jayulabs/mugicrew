@@ -8,46 +8,32 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
-	"jayulabs.org/mugicrew/chopper"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/git/gittest"
 )
 
-// checkupWorld scripts runCheckup's seams over one target and records each write in order.
+// checkupWorld scripts runCheckup over a seeded bdtest graph: the target, its refusal and
+// the session's Launch record, with the graph's end state read back through fake.
 type checkupWorld struct {
-	target  bd.Bead
-	refusal error
-	open    *bd.Bead // the target's open Checkup
-	newErr  error    // the create's failure
-	calls   []string
-	problem string
+	target   bd.Bead
+	refusal  error
+	open     *bd.Bead // the target's open Checkup
+	fake     *bdtest.Fake
+	launched []string // the session half: each Launch's checkup id
 }
 
 func (w *checkupWorld) wire(t *testing.T) {
+	gittest.InScratchRepo(t) // FileCheckup takes the real land lock
+	w.fake = bdtest.New(t, w.target)
+	if w.open != nil {
+		w.fake.Seed(*w.open)
+	}
 	orig := checkupSeams
 	t.Cleanup(func() { checkupSeams = orig })
 	checkupSeams = checkupIO{
-		Show: func(id string) (bd.Bead, error) {
-			if id != w.target.ID {
-				return bd.Bead{}, errors.New("no such bead " + id)
-			}
-			return w.target, nil
-		},
 		Refusal: func(bd.Bead) error { return w.refusal },
-		OpenOn: func(string) (bd.Bead, bool, error) {
-			if w.open == nil {
-				return bd.Bead{}, false, nil
-			}
-			return *w.open, true, nil
-		},
-		New: func(_ bd.Bead, problem string) (string, error) {
-			w.calls, w.problem = append(w.calls, "new"), problem
-			if w.newErr != nil {
-				return "", w.newErr
-			}
-			return "mc-ck", nil
-		},
-		Fence:  func(id, cause string) error { w.calls = append(w.calls, "fence "+id+" "+cause); return nil },
-		Launch: func(id string) error { w.calls = append(w.calls, "launch "+id); return nil },
+		Launch:  func(id string) error { w.launched = append(w.launched, id); return nil },
 	}
 }
 
@@ -58,53 +44,73 @@ func runCheckupT(t *testing.T, w *checkupWorld, args ...string) (int, string) {
 	return runCheckup(args, &errb), errb.String()
 }
 
+// checkups is every Checkup the run filed.
+func (w *checkupWorld) checkups() []bd.Bead {
+	var out []bd.Bead
+	for _, b := range w.fake.CreatedByRun() {
+		if b.Kind == contract.KindCheckup {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 func TestCheckupFilesFencesThenLaunches(t *testing.T) {
-	w := &checkupWorld{target: bd.Bead{ID: "mc-t", Title: "Odd"}}
 	for _, args := range [][]string{{"mc-t", "--problem", "wrong edge"}, {"--problem", "wrong edge", "mc-t"}} {
-		w.calls = nil
+		w := &checkupWorld{target: bd.Bead{ID: "mc-t", Title: "Odd"}}
 		if rc, msg := runCheckupT(t, w, args...); rc != 0 {
 			t.Fatalf("%v: rc %d: %s", args, rc, msg)
 		}
-		if want := []string{"new", "fence mc-t checkup", "launch mc-ck"}; !slices.Equal(w.calls, want) {
-			t.Errorf("%v: calls = %v, want %v", args, w.calls, want)
+		cks := w.checkups()
+		if len(cks) != 1 || !slices.Equal(w.launched, []string{cks[0].ID}) {
+			t.Fatalf("%v: filed %v, launched %v; want one Checkup, launched", args, cks, w.launched)
 		}
-		if w.problem != "wrong edge" {
-			t.Errorf("%v: problem = %q", args, w.problem)
+		if !slices.Contains(cks[0].Related, "mc-t") || !strings.Contains(cks[0].Description, "wrong edge") {
+			t.Errorf("%v: Checkup = %+v; want related to mc-t and carrying the problem", args, cks[0])
+		}
+		if !w.fake.Bead("mc-t").HasLabel("paused:" + bd.PausedCheckup) {
+			t.Errorf("%v: target labels = %v; want it fenced", args, w.fake.Bead("mc-t").Labels)
 		}
 	}
 }
 
 func TestCheckupAttachesToAnOpenCheckup(t *testing.T) {
-	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, open: &bd.Bead{ID: "mc-old", Kind: contract.KindCheckup, Status: "in_progress"}}
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, open: &bd.Bead{ID: "mc-old", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"mc-t"}}}
 	if rc, msg := runCheckupT(t, w, "mc-t"); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, msg)
 	}
-	if want := []string{"fence mc-t checkup", "launch mc-old"}; !slices.Equal(w.calls, want) {
-		t.Errorf("calls = %v, want %v (no second create)", w.calls, want)
+	if !slices.Equal(w.launched, []string{"mc-old"}) || len(w.checkups()) != 0 {
+		t.Errorf("launched %v, filed %v; want mc-old attached, no second create", w.launched, w.checkups())
+	}
+	if !w.fake.Bead("mc-t").HasLabel("paused:" + bd.PausedCheckup) {
+		t.Error("target not fenced")
 	}
 }
 
 func TestCheckupRefusalExits1WithItsMessageAndWritesNothing(t *testing.T) {
 	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, refusal: errors.New("a session is open on Odd")}
 	rc, msg := runCheckupT(t, w, "mc-t")
-	if rc != 1 || strings.TrimSpace(msg) != "a session is open on Odd" || len(w.calls) != 0 {
-		t.Errorf("rc %d, msg %q, calls %v", rc, msg, w.calls)
+	if rc != 1 || strings.TrimSpace(msg) != "a session is open on Odd" || len(w.launched) != 0 || len(w.fake.CreatedByRun()) != 0 || len(w.fake.Bead("mc-t").Labels) != 0 {
+		t.Errorf("rc %d, msg %q, launched %v", rc, msg, w.launched)
 	}
 }
 
 func TestCheckupFailedCreateLeavesTargetUnfenced(t *testing.T) {
-	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, newErr: errors.New("bd down")}
-	rc, msg := runCheckupT(t, w, "mc-t")
-	if rc != 1 || !strings.Contains(msg, "bd down") || !slices.Equal(w.calls, []string{"new"}) {
-		t.Errorf("rc %d, msg %q, calls %v; want only the failed create", rc, msg, w.calls)
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}}
+	w.wire(t)
+	w.fake.FailOn("Create", "*", errors.New("bd down"))
+	var errb bytes.Buffer
+	rc := runCheckup([]string{"mc-t"}, &errb)
+	if rc != 1 || !strings.Contains(errb.String(), "bd down") || len(w.launched) != 0 || w.fake.Bead("mc-t").HasLabel("paused:"+bd.PausedCheckup) {
+		t.Errorf("rc %d, msg %q, launched %v; want only the failed create", rc, errb.String(), w.launched)
 	}
 }
 
 func TestCheckupUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"a", "b"}, {"--problem"}, {"mc-t", "--force"}} {
 		w := &checkupWorld{target: bd.Bead{ID: "mc-t"}}
-		if rc, msg := runCheckupT(t, w, args...); rc != 1 || !strings.Contains(msg, "usage: mugicrew checkup") || len(w.calls) != 0 {
-			t.Errorf("%v: rc %d, msg %q, calls %v", args, rc, msg, w.calls)
+		if rc, msg := runCheckupT(t, w, args...); rc != 1 || !strings.Contains(msg, "usage: mugicrew checkup") || len(w.launched) != 0 {
+			t.Errorf("%v: rc %d, msg %q, launched %v", args, rc, msg, w.launched)
 		}
 	}
 }
@@ -115,33 +121,29 @@ func TestCheckupIsInTopLevelHelp(t *testing.T) {
 	}
 }
 
-// closeWorld scripts runCheckup's close seams over one Checkup and records each write.
+// closeWorld runs runCheckup close over a seeded bdtest graph: one Checkup and its target.
 type closeWorld struct {
 	ck    bd.Bead
 	other bool // another open Checkup holds the target
-	calls []string
+	fake  *bdtest.Fake
 }
 
 func (w *closeWorld) run(t *testing.T, args ...string) (int, string) {
 	t.Helper()
-	orig := checkupCloseSeams
-	t.Cleanup(func() { checkupCloseSeams = orig })
-	checkupCloseSeams = checkupCloseIO{
-		ListByID: func(ids []string) ([]bd.Bead, error) {
-			if len(ids) != 1 || ids[0] != w.ck.ID {
-				return nil, nil
-			}
-			return []bd.Bead{w.ck}, nil
-		},
-		Closing: chopper.CheckupClosing{
-			Close:   func(id, reason string) error { w.calls = append(w.calls, "close "+id+" "+reason); return nil },
-			OpenOn:  func(string) (bd.Bead, bool, error) { return bd.Bead{}, w.other, nil },
-			Unpause: func(id, cause string) error { w.calls = append(w.calls, "unpause "+id+" "+cause); return nil },
-		},
+	gittest.InScratchRepo(t) // CloseCheckup takes the real land lock
+	w.fake = bdtest.New(t, w.ck, bd.Bead{ID: "mc-t", Status: "open", Labels: []string{"paused:" + bd.PausedCheckup}})
+	if w.other {
+		w.fake.Seed(bd.Bead{ID: "mc-ck2", Kind: contract.KindCheckup, Status: "open", Related: []string{"mc-t"}})
 	}
 	var errb bytes.Buffer
 	return runCheckup(append([]string{"close"}, args...), &errb), errb.String()
 }
+
+// fenced is whether the target still carries paused:checkup.
+func (w *closeWorld) fenced() bool { return w.fake.Bead("mc-t").HasLabel("paused:" + bd.PausedCheckup) }
+
+// closed is whether the Checkup is closed.
+func (w *closeWorld) closed() bool { return w.fake.Bead(w.ck.ID).Status == "closed" }
 
 func openCheckup() bd.Bead {
 	return bd.Bead{ID: "mc-ck", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"mc-t"}}
@@ -153,9 +155,8 @@ func TestCheckupCloseClosesAndLifts(t *testing.T) {
 		if code, msg := w.run(t, "mc-ck", "--reason", reason); code != 0 {
 			t.Fatalf("%q: exit %d: %s", reason, code, msg)
 		}
-		want := []string{"close mc-ck " + reason, "unpause mc-t " + bd.PausedCheckup}
-		if !slices.Equal(w.calls, want) {
-			t.Errorf("%q: calls = %v, want %v", reason, w.calls, want)
+		if !w.closed() || w.fenced() {
+			t.Errorf("%q: closed %v, fenced %v; want closed and unpaused", reason, w.closed(), w.fenced())
 		}
 	}
 }
@@ -165,8 +166,8 @@ func TestCheckupCloseKeepsHeldFence(t *testing.T) {
 	if code, _ := w.run(t, "mc-ck", "--reason", "repaired: x"); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if want := []string{"close mc-ck repaired: x"}; !slices.Equal(w.calls, want) {
-		t.Errorf("calls = %v, want %v", w.calls, want)
+	if !w.closed() || !w.fenced() {
+		t.Errorf("closed %v, fenced %v; want closed with the fence kept", w.closed(), w.fenced())
 	}
 }
 
@@ -192,8 +193,8 @@ func TestCheckupCloseRefusals(t *testing.T) {
 	} {
 		w := &closeWorld{ck: c.ck}
 		code, msg := w.run(t, c.args...)
-		if code != 1 || len(w.calls) != 0 {
-			t.Errorf("%s: exit %d, calls %v; want exit 1 and no writes", name, code, w.calls)
+		if code != 1 || len(w.fake.ClosedByRun()) != 0 || !w.fenced() {
+			t.Errorf("%s: exit %d, closed %v; want exit 1 and no writes", name, code, w.fake.ClosedByRun())
 		}
 		if !strings.Contains(msg, "repaired: <what changed>") {
 			t.Errorf("%s: stderr lacks the usage line: %q", name, msg)

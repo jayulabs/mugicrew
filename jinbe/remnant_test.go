@@ -10,85 +10,86 @@ import (
 	"jayulabs.org/mugicrew/git"
 )
 
-// remRec records the Remnant leg's bd writes over jinbeSeamRec's graph.
+// remRec reads the Remnant leg's bd writes back off the rig's graph.
 type remRec struct {
 	*jinbeSeamRec
-	remnant     *bd.Bead
-	spawns      int
-	landing     string // the Landing the Remnant was filed discovered-from
-	forced      []string
-	forcedWhy   []string
-	blocks      []string // "<blocked> <- <blocker>"
-	forceClosed []string // containers closed over their blockers
 }
 
 // keptBy is the Kept: line the stubbed keptLine returns for each child id.
 var keptBy = map[string]string{}
 
-// stubRemnantSeams is stubJinbeSeams' Remnant leg: a graph of the container's r.kids with no Remnant.
+// stubRemnantSeams is stubJinbeSeams' Remnant leg: the rig's graph of r.kids with no Remnant.
 func stubRemnantSeams(t *testing.T, r *jinbeSeamRec) *remRec {
 	t.Helper()
 	rr := &remRec{jinbeSeamRec: r}
 	r.rem = rr
 	oKept := keptLine
-	oOf, oSpawn, oAppend, oOpen, oForceAll, oBlock, oForce := remnantOf, spawnRemnant, appendLines, openChildren, forceCloseAll, blockOn, forceClose
 	keptLine = func(b bd.Bead) (string, error) { return keptBy[b.ID], nil }
-	t.Cleanup(func() {
-		keptLine = oKept
-		remnantOf, spawnRemnant, appendLines, openChildren, forceCloseAll, blockOn, forceClose = oOf, oSpawn, oAppend, oOpen, oForceAll, oBlock, oForce
-	})
-	remnantOf = func(string) (bd.Bead, bool, error) {
-		if rr.remnant == nil {
-			return bd.Bead{}, false, nil
-		}
-		return *rr.remnant, true, nil
-	}
-	spawnRemnant = func(_ bd.Bead, title, body, landing string) (bd.Bead, bool, error) {
-		rr.spawns++
-		rr.landing = landing
-		rr.remnant = &bd.Bead{ID: "ws-rem", Kind: contract.KindRemnant, Status: "open", Title: title, Description: body}
-		return *rr.remnant, true, nil
-	}
-	appendLines = func(_ string, lines ...string) error {
-		for _, l := range lines {
-			if !slices.Contains(strings.Split(rr.remnant.Description, "\n"), l) {
-				rr.remnant.Description += "\n" + l
-			}
-		}
-		return nil
-	}
-	openChildren = func(string) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, k := range r.kids {
-			if k.Open() {
-				out = append(out, k)
-			}
-		}
-		return out, nil
-	}
-	forceCloseAll = func(ids []string, reason string) error {
-		rr.forced = append(rr.forced, ids...)
-		rr.forcedWhy = append(rr.forcedWhy, reason)
-		for i := range r.kids {
-			if slices.Contains(ids, r.kids[i].ID) {
-				r.kids[i].Status = "closed"
-			}
-		}
-		return nil
-	}
-	blockOn = func(blocked, blocker string) error {
-		e := blocked + " <- " + blocker
-		if !slices.Contains(rr.blocks, e) {
-			rr.blocks = append(rr.blocks, e)
-		}
-		return nil
-	}
-	forceClose = func(id, reason string) error {
-		rr.forceClosed = append(rr.forceClosed, id+" "+reason)
-		r.closed, r.reasons = append(r.closed, id), append(r.reasons, reason)
-		return nil
-	}
+	t.Cleanup(func() { keptLine = oKept })
 	return rr
+}
+
+// remnant is the container's Remnant, nil when none was filed.
+func (rr *remRec) remnant() *bd.Bead {
+	b, ok, err := bd.RemnantOf("ws-cp")
+	if err != nil || !ok {
+		return nil
+	}
+	return &b
+}
+
+// spawns is how many Remnants were created.
+func (rr *remRec) spawns() int {
+	n := 0
+	for _, s := range rr.spawned() {
+		if s.Kind == contract.KindRemnant {
+			n++
+		}
+	}
+	return n
+}
+
+// landing is the Landing the Remnant was filed discovered-from.
+func (rr *remRec) landing() string {
+	if b := rr.remnant(); b != nil && len(b.DiscoveredFrom) > 0 {
+		return b.DiscoveredFrom[0]
+	}
+	return ""
+}
+
+// forced is the unstarted children closed obsolete: container landed, in order.
+func (rr *remRec) forced() []string {
+	var out []string
+	for _, b := range rr.closedBeads() {
+		if b.ID != "ws-cp" && strings.HasPrefix(b.CloseReason, "obsolete: container landed") {
+			out = append(out, b.ID)
+		}
+	}
+	return out
+}
+
+// forceClosed is the containers closed, as "<id> <reason>".
+func (rr *remRec) forceClosed() []string {
+	var out []string
+	for _, b := range rr.closedBeads() {
+		if b.ID == "ws-cp" {
+			out = append(out, b.ID+" "+b.CloseReason)
+		}
+	}
+	return out
+}
+
+// blocks is the Remnant's blocks edges, as "<blocked> <- <blocker>".
+func (rr *remRec) blocks() []string {
+	b := rr.remnant()
+	if b == nil {
+		return nil
+	}
+	var out []string
+	for _, id := range rr.rg.Bead(b.ID).BlockedBy {
+		out = append(out, b.ID+" <- "+id)
+	}
+	return out
 }
 
 func kid(id string, kind contract.Kind, status string) bd.Bead {
@@ -146,6 +147,7 @@ func TestFileRemnant(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := c.rec
 			r.trailerLanded = true
+			r.claimCheckpoint = true
 			stubJinbeSeams(t, &r)
 			rr := r.rem
 			keptBy = c.keep
@@ -153,25 +155,28 @@ func TestFileRemnant(t *testing.T) {
 			if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 				t.Fatalf("reconcileCheckpoint: %v", err)
 			}
-			if len(r.signals) != 0 {
-				t.Errorf("signals = %v, want no stale-pin Signal", r.signals)
+			if len(r.signals()) != 0 {
+				t.Errorf("signals = %v, want no stale-pin Signal", r.signals())
 			}
-			if c.wantRem != (rr.remnant != nil) {
-				t.Fatalf("remnant filed = %v, want %v", rr.remnant != nil, c.wantRem)
+			if c.wantRem != (rr.remnant() != nil) {
+				t.Fatalf("remnant filed = %v, want %v", rr.remnant() != nil, c.wantRem)
 			}
 			if c.wantRem {
-				if rr.remnant.Title != "Remnant of Ship the thing" || rr.landing != c.landing {
-					t.Errorf("title %q landing %q, want the landed title and Landing %q", rr.remnant.Title, rr.landing, c.landing)
+				if rr.remnant().Title != "Remnant of Ship the thing" || rr.landing() != c.landing {
+					t.Errorf("title %q landing %q, want the landed title and Landing %q", rr.remnant().Title, rr.landing(), c.landing)
 				}
 			}
-			if len(rr.forceClosed) != 1 || rr.forceClosed[0] != "ws-cp landed: landsha" {
-				t.Errorf("forceClosed %v closed %v, want the container force-closed landed", rr.forceClosed, r.closed)
+			if len(rr.forceClosed()) != 1 || rr.forceClosed()[0] != "ws-cp landed: landsha" {
+				t.Errorf("forceClosed %v closed %v, want the container force-closed landed", rr.forceClosed(), r.closed())
 			}
 			body := ""
-			if rr.remnant != nil {
-				body = rr.remnant.Description
+			if rem := rr.remnant(); rem != nil {
+				body = rem.Description
 			}
 			for _, w := range c.contains {
+				if rem := rr.remnant(); rem != nil {
+					w = strings.ReplaceAll(w, "ws-rem", rem.ID)
+				}
 				if !strings.Contains(body, w) {
 					t.Errorf("body %q lacks %q", body, w)
 				}
@@ -181,8 +186,14 @@ func TestFileRemnant(t *testing.T) {
 					t.Errorf("body %q has %q", body, w)
 				}
 			}
-			if !slices.Equal(rr.forced, c.forced) || !slices.Equal(rr.blocks, c.blocks) {
-				t.Errorf("forced %v blocks %v, want %v and %v", rr.forced, rr.blocks, c.forced, c.blocks)
+			if rem := rr.remnant(); rem != nil {
+				c.blocks = slices.Clone(c.blocks)
+				for i := range c.blocks {
+					c.blocks[i] = strings.ReplaceAll(c.blocks[i], "ws-rem", rem.ID)
+				}
+			}
+			if !slices.Equal(rr.forced(), c.forced) || !slices.Equal(rr.blocks(), c.blocks) {
+				t.Errorf("forced %v blocks %v, want %v and %v", rr.forced(), rr.blocks(), c.forced, c.blocks)
 			}
 		})
 	}
@@ -192,6 +203,7 @@ func TestFileRemnant(t *testing.T) {
 func TestFileRemnantRerunConverges(t *testing.T) {
 	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true,
 		kids: []bd.Bead{kid("ws-b1", contract.KindBuild, "open"), kid("ws-b2", contract.KindBuild, "in_progress")}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	rr := r.rem
 	for range 2 {
@@ -199,22 +211,26 @@ func TestFileRemnantRerunConverges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if rr.spawns != 1 || strings.Count(rr.remnant.Description, "Child: ws-b1") != 1 || strings.Count(rr.remnant.Description, "Stranded:") != 1 {
-		t.Errorf("spawns %d body %q, want one Remnant and no duplicate lines", rr.spawns, rr.remnant.Description)
+	if rr.spawns() != 1 || strings.Count(rr.remnant().Description, "Child: ws-b1") != 1 || strings.Count(rr.remnant().Description, "Stranded:") != 1 {
+		t.Errorf("spawns %d body %q, want one Remnant and no duplicate lines", rr.spawns(), rr.remnant().Description)
 	}
 }
 
-// A Chart's Landing keeps the stale-pin Signal; a Checkpoint's does not.
+// A nested Chart's Landing keeps the stale-pin Signal; a Checkpoint's does not.
 func TestLandedCloseStalePinSignalIsChartOnly(t *testing.T) {
 	for kind, want := range map[contract.Kind]int{contract.KindChart: 1, contract.KindCheckpoint: 0} {
 		r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip"}
-		stubJinbeSeams(t, r)
-		cp := bd.Bead{ID: "ws-cp", Kind: kind, Title: "Ship"}
-		if err := landedClose(openLanding("oldtip"), cp, "checkpoint/ws-cp", "landsha", git.LandStrategyGitlab, legs{head: func(string) (string, error) { return "newhead", nil }}); err != nil {
+		cp := bd.Bead{ID: "ws-cp", Kind: kind, Title: "Ship", Status: "in_progress"}
+		g := seedJinbe(t, r, openLanding("oldtip"), cp)
+		lg := legs{head: func(string) (string, error) { return "newhead", nil }}
+		if kind == contract.KindChart {
+			lg.repo = "/ws/kid"
+		}
+		if err := landedClose(g.Bead("ws-land"), cp, "checkpoint/ws-cp", "landsha", git.LandStrategyGitlab, lg); err != nil {
 			t.Fatalf("%s: %v", kind, err)
 		}
-		if len(r.signals) != want {
-			t.Errorf("%s: signals = %v, want %d", kind, r.signals, want)
+		if sigs, err := g.Edges("ws-land", bd.Up, "discovered-from"); err != nil || len(sigs) != want {
+			t.Errorf("%s: signals = %v err %v, want %d", kind, sigs, err, want)
 		}
 	}
 }
@@ -223,17 +239,20 @@ func TestLandedCloseStalePinSignalIsChartOnly(t *testing.T) {
 // stale-pin Signal and a plain close, with no Remnant filed.
 func TestNestedCheckpointLandFilesStalePinNotRemnant(t *testing.T) {
 	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip"}
-	stubJinbeSeams(t, r)
-	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Title: "Ship"}
+	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Title: "Ship", Status: "in_progress"}
+	g := seedJinbe(t, r, openLanding("oldtip"), cp)
 	lg := legs{repo: "/ws/kid", head: func(string) (string, error) { return "newhead", nil }}
-	if err := landedClose(openLanding("oldtip"), cp, "checkpoint/ws-cp", "landsha", git.LandStrategyGitlab, lg); err != nil {
+	if err := landedClose(g.Bead("ws-land"), cp, "checkpoint/ws-cp", "landsha", git.LandStrategyGitlab, lg); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.signals) != 1 {
-		t.Errorf("signals = %v, want the stale-pin Signal", r.signals)
+	if sigs, err := g.Edges("ws-land", bd.Up, "discovered-from"); err != nil || len(sigs) != 1 {
+		t.Errorf("signals = %v err %v, want the stale-pin Signal", sigs, err)
 	}
-	if err := fileRemnant(cp, "checkpoint/ws-cp", "landsha", openLanding("oldtip"), true, lg); err != nil || r.rem.remnant != nil {
-		t.Errorf("fileRemnant = %v, remnant %v; want none for a nested container", err, r.rem.remnant)
+	if err := fileRemnant(cp, "checkpoint/ws-cp", "landsha", g.Bead("ws-land"), true, "ws-cp", lg); err != nil {
+		t.Fatal(err)
+	}
+	if rem, ok, err := bd.RemnantOf("ws-cp"); err != nil || ok {
+		t.Errorf("Remnant %v %v %v; want none for a nested container", rem.ID, ok, err)
 	}
 }
 
@@ -256,17 +275,17 @@ func TestCloseLandedForceClosesOverHoldErrand(t *testing.T) {
 			if err := reconcileCheckpoint(cp); err != nil {
 				t.Fatal(err)
 			}
-			if rr.remnant != nil {
-				t.Errorf("Remnant filed %q, want none", rr.remnant.Description)
+			if rr.remnant() != nil {
+				t.Errorf("Remnant filed %q, want none", rr.remnant().Description)
 			}
-			if want := []string{"ws-land", "ws-cp"}; !slices.Equal(r.closed, want) {
-				t.Errorf("closed %v, want the Landing then the Checkpoint %v", r.closed, want)
+			if want := []string{"ws-land", "ws-cp"}; !slices.Equal(r.closed(), want) {
+				t.Errorf("closed %v, want the Landing then the Checkpoint %v", r.closed(), want)
 			}
-			if len(r.reasons) != 2 || r.reasons[0] != "landed: landsha" || r.reasons[1] != "landed: landsha" {
-				t.Errorf("reasons %v, want landed: landsha for both", r.reasons)
+			if len(r.reasons()) != 2 || r.reasons()[0] != "landed: landsha" || r.reasons()[1] != "landed: landsha" {
+				t.Errorf("reasons %v, want landed: landsha for both", r.reasons())
 			}
-			if slices.Contains(r.closed, "ws-hold") {
-				t.Errorf("closed %v, want the Hold Errand left open", r.closed)
+			if slices.Contains(r.closed(), "ws-hold") {
+				t.Errorf("closed %v, want the Hold Errand left open", r.closed())
 			}
 		})
 	}

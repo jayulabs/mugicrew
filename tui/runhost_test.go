@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/liveness"
@@ -19,28 +20,27 @@ import (
 // spawnFixture is a claimed run-now effort with its real hold, the host Start
 // stubbed, and the common dir and unclaim redirected.
 type spawnFixture struct {
-	r        dispatch.Inflight
-	common   string
-	started  *exec.Cmd
-	unclaims []string
+	r       dispatch.Inflight
+	common  string
+	started *exec.Cmd
 }
 
 func newSpawnFixture(t *testing.T, startErr error) *spawnFixture {
 	t.Helper()
 	t.Setenv("BEADS_DIR", t.TempDir())
 	f := &spawnFixture{common: t.TempDir()}
-	b := bd.Bead{ID: "mc-r"}
+	b := bd.Bead{ID: "mc-r", Status: "in_progress", Assignee: bdtest.Actor} // this process's claim
+	graph(t).Seed(b)
 	hold, err := liveness.Acquire(b.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hold.Release)
 	f.r = dispatch.Inflight{ID: "e1", Bead: b, Hold: hold}
-	origCommon, origStart, origUnclaim := commonDir, startHost, hitlUnclaim
-	t.Cleanup(func() { commonDir, startHost, hitlUnclaim = origCommon, origStart, origUnclaim })
+	origCommon, origStart := commonDir, startHost
+	t.Cleanup(func() { commonDir, startHost = origCommon, origStart })
 	commonDir = func() (string, error) { return f.common, nil }
 	startHost = func(c *exec.Cmd) error { f.started = c; return startErr }
-	hitlUnclaim = func(id string) error { f.unclaims = append(f.unclaims, id); return nil }
 	return f
 }
 
@@ -85,8 +85,8 @@ func TestSpawnRunHostHandsOverTheHold(t *testing.T) {
 	if !f.holdClosed() {
 		t.Error("the TUI kept its copy of the hold after Start")
 	}
-	if len(f.unclaims) != 0 {
-		t.Errorf("unclaimed %v after a good start", f.unclaims)
+	if b := graph(t).Bead("mc-r"); b.Status != "in_progress" || b.Assignee != bdtest.Actor {
+		t.Errorf("mc-r = %q held by %q after a good start, want this process's claim still held", b.Status, b.Assignee)
 	}
 }
 
@@ -115,8 +115,8 @@ func TestSpawnRunHostStartFailure(t *testing.T) {
 	if _, _, err := spawnRunHost(f.r); err == nil || !strings.Contains(err.Error(), "fork: nope") {
 		t.Fatalf("err = %v, want the Start error", err)
 	}
-	if !slices.Equal(f.unclaims, []string{"mc-r"}) {
-		t.Errorf("unclaims = %v, want mc-r", f.unclaims)
+	if b := graph(t).Bead("mc-r"); b.Status != "open" || b.Assignee != "" {
+		t.Errorf("mc-r = %q held by %q, want it released to open and unassigned", b.Status, b.Assignee)
 	}
 	if !f.holdClosed() {
 		t.Error("hold not released")
@@ -189,6 +189,7 @@ func TestRunHostCmdReadsAliveUnderLiveness(t *testing.T) {
 // copy is the one released (Spec D11). A fake bd on PATH blocks inside the claim
 // so the test can read the lock at that moment.
 func TestRunNowClaimHoldsTheLockFromBeforeTheClaim(t *testing.T) {
+	t.Cleanup(bd.Use(bd.CLI())) // its subject is the bd process, not the Core
 	dir := t.TempDir()
 	t.Setenv("BEADS_DIR", dir)
 	bin := t.TempDir()

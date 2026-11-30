@@ -23,7 +23,7 @@ to main; no push or bd/Dolt remote sync.
 The spine: Signal → Chart (defog) → Spec → Checkpoint → Build. HITL is
 authorization, not authorship: the human approves, the crew writes.
 
-Crew docs: Read by path from {{CREWDOCS}} when your prompt names one:
+Crew docs: when your prompt names one, open {{CREWDOCS}}/<name> with the Read tool, one file per call, never through Bash (cat, cd, $VAR, &&): Bash reads prompt the human.
 - grilling.md: interview
 - domain-modeling.md: glossary, ADRs
 - ADR-FORMAT.md, GLOSSARY-FORMAT.md: formats

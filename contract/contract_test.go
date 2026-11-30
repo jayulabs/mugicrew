@@ -46,6 +46,7 @@ func TestDraftInstruction(t *testing.T) {
 		"mugicrew latch jira <KEY> --blocks <bead> --drafted-by ws-spec",
 			"mugicrew latch mr <ref> --blocks <bead> --drafted-by ws-spec",
 			"GitLab-landing Workspaces only",
+			"--until deployed:<env>",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("DraftInstruction missing %q:\n%s", want, got)

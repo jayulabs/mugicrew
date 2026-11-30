@@ -291,6 +291,7 @@ func fgSt(c lipgloss.Color) lipgloss.Style { return lipgloss.NewStyle().Foregrou
 // applyTheme reassigns every style var, table and bubbles style from p, in
 // dependency order: bases, derived copies, tables, help styles, then mdrender.
 func applyTheme(p palette) {
+	themeGen.Add(1)
 	// bases
 	accent, hintBg, dim = p.Accent, p.HintBg, p.Dim
 	dimSt, warnSt, aliveSt, afkSt = fgSt(dim), fgSt(p.Warn), fgSt(p.Alive), fgSt(p.AFK)

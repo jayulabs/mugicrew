@@ -24,3 +24,6 @@ CGO_ENABLED=0 go test ./...
 ```
 
 The `git` package's tests need `git` on `PATH`.
+
+A test must not print the process environment or an env handoff file: on a
+failure it names the variables involved, without values.

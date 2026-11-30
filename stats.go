@@ -18,10 +18,6 @@ import (
 // at a temp file.
 var statsLog = eventlog.Resolve
 
-// statsLineage reads the bead lineage the stats verb scopes a bead by, a var so
-// tests inject a fixture graph.
-var statsLineage = bd.LoadLineage
-
 const statsUsage = "usage: mugicrew stats [<bead>] [--spine] [--since <dur|date>] [--by crewmate|model|profile|kind|day] [--kind <kind>] [--mode afk|hitl] [--json]"
 
 // exitCode is an error main exits with code (default 1): 2 is --spine without a
@@ -95,7 +91,7 @@ func runStats(argv []string, w io.Writer) error {
 	var scope map[string]string
 	var stages []bd.Stage // --spine: one row per stage, in spine order
 	if bead != "" {
-		lin, err := statsLineage()
+		lin, err := bd.LoadLineage()
 		if err != nil {
 			return err
 		}

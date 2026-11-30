@@ -410,6 +410,13 @@ func (g graphData) withWaiters(sc map[string]bool) map[string]bool {
 
 // subtree is id and every bead under it by Parent, up to 8 levels.
 func subtree(beads []bd.Bead, id string) map[string]bool {
+	sc, _ := subtreeCounted(beads, id)
+	return sc
+}
+
+// subtreeCounted is subtree plus its ancestor hops: one per step up a Parent chain.
+func subtreeCounted(beads []bd.Bead, id string) (map[string]bool, int) {
+	hops := 0
 	at := make(map[string]int, len(beads))
 	for i, b := range beads {
 		at[b.ID] = i
@@ -417,6 +424,7 @@ func subtree(beads []bd.Bead, id string) map[string]bool {
 	sc := map[string]bool{}
 	for i := range beads {
 		for b, n := &beads[i], 0; n < 8; n++ {
+			hops++
 			if b.ID == id {
 				sc[beads[i].ID] = true
 				break
@@ -428,7 +436,7 @@ func subtree(beads []bd.Bead, id string) map[string]bool {
 			b = &beads[j]
 		}
 	}
-	return sc
+	return sc, hops
 }
 
 // isShellKey is a key the shell owns even while focused: a tab switch, quit, loop, f5, ?.

@@ -100,11 +100,26 @@ func (g graphData) heldHint(b *bd.Bead) string {
 	return strings.Join(parts, " · ")
 }
 
+// chartRemnant is whether b is a Chart's Remnant: a kind:remnant child of a Chart (ADR 0434
+// point 1), found by its parent rather than a related edge.
+func (g graphData) chartRemnant(b *bd.Bead) bool {
+	return b.Kind == contract.KindRemnant && b.Parent != "" && g.beadByID(b.Parent).Kind == contract.KindChart
+}
+
+// landedIDs are the landed containers the Remnant b belongs to: its related Checkpoint, or
+// its parent Chart.
+func (g graphData) landedIDs(b *bd.Bead) []string {
+	if g.chartRemnant(b) {
+		return []string{b.Parent}
+	}
+	return b.Related
+}
+
 // respinWait is the title of the open Renumber Checkpoint caused-by the Remnant b's
-// landed Checkpoint, "" when none holds its respin (ADR 0408 §1). It is no blocker: the
+// landed container, "" when none holds its respin (ADR 0408 §1). It is no blocker: the
 // Remnant stays takeable.
 func (g graphData) respinWait(b *bd.Bead) string {
-	for _, id := range b.Related {
+	for _, id := range g.landedIDs(b) {
 		for _, c := range g.beads {
 			if c.Kind == contract.KindCheckpoint && c.CausedBy == id && c.Unclosed() {
 				return c.Title
@@ -143,9 +158,10 @@ func (m Model) dropRemnantKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 	}
 	body := []string{"Drop deletes these refs and re-files nothing:", ""}
 	var refs []string
-	for _, id := range b.Related {
-		if g.beadByID(id).Kind == contract.KindCheckpoint {
-			refs = append(refs, git.BranchName(string(contract.KindCheckpoint), id))
+	chart := g.chartRemnant(&b)
+	for _, id := range g.landedIDs(&b) {
+		if k := g.beadByID(id).Kind; k == contract.KindCheckpoint || k == contract.KindChart {
+			refs = append(refs, git.BranchName(string(k), id))
 		}
 	}
 	refs = append(refs, bd.ParseRemnantBody(b.Description).KeptBranches()...)
@@ -154,7 +170,11 @@ func (m Model) dropRemnantKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 			body = append(body, "  "+ref)
 		}
 	}
-	body = append(body, "", "The stranded work is gone for good; nothing is offshot or respun.")
+	if chart {
+		body = append(body, "", "The landed Chart then specs without the stranded work; nothing is offshot or respun.")
+	} else {
+		body = append(body, "", "The stranded work is gone for good; nothing is offshot or respun.")
+	}
 	return m.push(confirmDialog("Drop "+b.Title+"?", body, b.ID, func(m Model, d dialog) (Model, tea.Cmd) {
 		id := d.id
 		return into(m.startAct(id, "dropping", func() writeDoneMsg {
@@ -162,4 +182,38 @@ func (m Model) dropRemnantKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 			return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) { return m.doneOrErr("drop", "dropped "+b.Title, err) }}
 		}))
 	})), nil
+}
+
+// remnantFields writes a Remnant's detail lines to h: the landed tip, the stranded range,
+// each kept ref, child and errand, then the respin hold. Shared by the Execute and Defog panes.
+func remnantFields(h *strings.Builder, b *bd.Bead, respin string) {
+	field := func(k, v string) { h.WriteString(labelField(k, v) + "\n") }
+	rb := bd.ParseRemnantBody(b.Description)
+	if tip := rb.LandedTip(); tip != "" {
+		field("landed tip", tip)
+	}
+	if l, ok := strings.CutPrefix(rb.StrandedLine(), "Stranded: "); ok {
+		field("stranded", l)
+	}
+	for _, e := range rb.Kept() {
+		field("kept", e.Value)
+	}
+	for _, c := range rb.Children() {
+		field("child", c.Value)
+	}
+	for _, e := range rb.Errands() {
+		field("errand", e)
+	}
+	for _, e := range rb.StrandedBeads() {
+		field("stranded bead", e)
+	}
+	for _, e := range rb.StrandedPaths() {
+		field("stranded path", e)
+	}
+	if u := rb.StrandedUnknown(); u != "" {
+		field("stranded list", "unknown ("+u+")")
+	}
+	if respin != "" {
+		field("respin", respin)
+	}
 }

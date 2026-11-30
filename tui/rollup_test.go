@@ -370,3 +370,32 @@ func TestRollupWorkspaceMRKeepsBareName(t *testing.T) {
 		t.Errorf("got %v / %q", r.Qualifiers, r.Why)
 	}
 }
+
+// A Landing whose body carries No answer: logged reads "remote not answering" in place of
+// retrying, from the body line and not the latest event; the detail line names Landing and remote.
+func TestRollupRemoteNotAnswering(t *testing.T) {
+	oRemote := landRemote
+	landRemote = func(bd.Bead) string { return "origin" }
+	t.Cleanup(func() { landRemote = oRemote })
+	for _, c := range []struct{ name, body, ev, want string }{
+		{"line wins over a failed event", "No answer: logged\n", "land.failed", "landing · remote not answering"},
+		{"line with no event", "No answer: logged\n", "", "landing · remote not answering"},
+		{"no line, no_answer event only", "", "land.no_answer", "landing"},
+		{"no line, failed", "", "land.failed", "landing · retrying"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := graphData{
+				beads:  []bd.Bead{dbead("cp", contract.KindCheckpoint, "open", "", 1, isContainer), dbead("l", contract.KindLanding, "open", "cp", 1, landBody(c.body))},
+				cpTips: map[string]string{"cp": "aaaa1111"},
+				landEv: map[string]string{"l": c.ev},
+			}
+			if got := g.rollup(g.beadByID("cp")).label(); got != c.want {
+				t.Errorf("rollup = %q, want %q", got, c.want)
+			}
+		})
+	}
+	g := graphData{beads: []bd.Bead{dbead("cp", contract.KindCheckpoint, "open", "", 1, isContainer), dbead("l", contract.KindLanding, "open", "cp", 1, landBody("No answer: logged\n"))}}
+	if got := g.stabilizing(g.beadByID("cp")); !slices.Equal(got, []string{"Landing l waiting: remote origin not answering"}) {
+		t.Errorf("stabilizing = %q", got)
+	}
+}

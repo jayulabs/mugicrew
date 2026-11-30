@@ -113,11 +113,13 @@ func TestMenuItemRunsLikeItsKey(t *testing.T) {
 			plain.menu = nil
 			plain.status = ""
 			*calls = nil
+			graph(t).Replace(base.beads...) // each press meets the fixture's graph afresh
 			viaKey, cmd := send(t, plain, keyMsgOf(k))
 			viaKey = settle(t, viaKey, cmd)
 			want, wantCalls := viaKey.status, slices.Clone(*calls)
 			base.status = ""
 			*calls = nil
+			graph(t).Replace(base.beads...)
 			via, cmd := send(t, base, tea.MouseMsg{X: base.menu.x + 2, Y: base.menu.y + 1 + i + base.menu.rules*b2i(i == len(base.menu.items)-1 && hasGoto(base.menu.items)), Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 			via = settle(t, via, cmd)
 			if (via.menu != nil) != isStepItem(it) { // only a step item keeps the menu open (ADR 0412 §7)
@@ -544,29 +546,28 @@ func TestMenuStepItemsStopAtTheBounds(t *testing.T) {
 
 // A click on a step item and its key both write the priority and leave the same menu open, highlight kept; repeated steps repeat.
 func TestMenuStepStaysOpen(t *testing.T) {
-	m, calls := defogVerbModel(t)
+	m, _ := defogVerbModel(t)
 	m = stepMenu(t, m, 2)
 	c0 := *m.menu
 	r := stepIndex(m.menu, "+")
 	for name, act := range map[string]tea.Msg{"click": menuItemClick(m, r), "key": runeKey("+")} {
-		*calls = nil
+		graph(t).Mutate(c0.bead, func(b *bd.Bead) { b.Priority = 2 }) // each press replays on the same fixture
 		n, cmd := send(t, m, act)
 		n = settle(t, n, cmd)
 		if n.menu == nil || n.menu.bead != c0.bead || n.menu.x != c0.x || n.menu.y != c0.y {
 			t.Fatalf("%s: menu %+v, want open at %d,%d on %s", name, n.menu, c0.x, c0.y, c0.bead)
 		}
-		if !slices.Contains(*calls, "updateBead "+c0.bead+" [--priority 1]") {
-			t.Fatalf("%s: calls %v", name, *calls)
+		if got := graph(t).Bead(c0.bead).Priority; got != 1 {
+			t.Fatalf("%s: priority on the graph P%d, want P1", name, got)
 		}
 		if n.menu.items[n.menu.cur].Help().Key != "+" {
 			t.Errorf("%s: highlight on %q", name, n.menu.items[n.menu.cur].Help().Key)
 		}
 		// again: steps from P1 to P0, where raise drops out and the highlight clamps.
-		*calls = nil
 		n, cmd = send(t, n, menuItemClick(n, r))
 		n = settle(t, n, cmd)
-		if !slices.Contains(*calls, "updateBead "+c0.bead+" [--priority 0]") {
-			t.Fatalf("%s: second step calls %v", name, *calls)
+		if got := graph(t).Bead(c0.bead).Priority; got != 0 {
+			t.Fatalf("%s: second step left P%d on the graph, want P0", name, got)
 		}
 		if n.menu == nil || stepIndex(n.menu, "+") >= 0 || n.menu.cur >= len(n.menu.items) || n.menu.mh != c0.mh-1 {
 			t.Errorf("%s: at P0 menu %v cur %d", name, menuKeys(n.menu), n.menu.cur)

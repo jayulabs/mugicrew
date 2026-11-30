@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
-	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/session"
@@ -15,9 +15,9 @@ import (
 // A run-now orphan drop checks the child tree of a nested effort through the
 // container's context: label, since a leaf never carries one (Spec FR3).
 func TestDropKeptTreeRefusesDirtyChildTree(t *testing.T) {
-	origDirty, origDrop, origSess, origShow, origList, origProbe := treeDirty, dropOrphan, readSessions, contexts.ShowBead, listAll, probeLiveness
+	origDirty, origDrop, origSess, origProbe := treeDirty, dropOrphan, readSessions, probeLiveness
 	t.Cleanup(func() {
-		treeDirty, dropOrphan, readSessions, contexts.ShowBead, listAll, probeLiveness = origDirty, origDrop, origSess, origShow, origList, origProbe
+		treeDirty, dropOrphan, readSessions, probeLiveness = origDirty, origDrop, origSess, origProbe
 	})
 	_, kid := contextstest.Workspace(t)
 	tmp, err := filepath.EvalSymlinks(t.TempDir()) // the spelling git reports, as the mint now gives
@@ -26,12 +26,9 @@ func TestDropKeptTreeRefusesDirtyChildTree(t *testing.T) {
 	}
 	host := filepath.Join(tmp, "mugicrew-wt-7", "wt")
 	contextstest.Git(t, kid, "worktree", "add", "-q", "-b", "effort/lf", filepath.Join(host, "kid"))
-	contexts.ShowBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Labels: []string{contextstest.Label}}, nil
-	}
+	bdtest.New(t, bd.Bead{ID: "cp1", Labels: []string{contextstest.Label}})
 	treeDirty = func(p string) (bool, error) { return p == filepath.Join(host, "kid"), nil }
 	readSessions = func() (map[string]session.Info, error) { return nil, nil }
-	listAll = func() ([]bd.Bead, error) { return nil, nil }
 	probeLiveness = func([]string) map[string]bool { return nil }
 	dropped := false
 	dropOrphan = func(string) error { dropped = true; return nil }

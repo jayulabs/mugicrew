@@ -18,9 +18,6 @@ import (
 	"jayulabs.org/mugicrew/git"
 )
 
-// showBead is the bd read behind the focus line, swapped by tests.
-var showBead = bd.Show
-
 // Sanji is the concrete prototyping crewmate. It carries no state; the harness
 // arrives on the ctx (spec §4), mirroring Nami and Zoro.
 type Sanji struct{}
@@ -45,7 +42,7 @@ func (Sanji) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchComman
 	if bead.Kind != contract.KindPrototype {
 		return nil, fmt.Errorf("sanji.Launch: kind %q is not a launchable HITL kind", bead.Kind)
 	}
-	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(prototypePrompt(bead.ID, git.TempWorktreePath(bead.ID)), bead.ID, showBead))
+	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(prototypePrompt(bead.ID, git.TempWorktreePath(bead.ID)), bead.ID, bd.Show))
 	if err != nil {
 		return nil, err
 	}

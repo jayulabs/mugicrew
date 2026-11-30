@@ -26,6 +26,7 @@ import (
 	"jayulabs.org/mugicrew/agentprofile"
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
@@ -150,24 +151,27 @@ func TestIsCheckpointCandidate(t *testing.T) {
 	}
 }
 
-// stubLoopReads restores the live view's reads after the test and stubs them so every
-// container has one closed member, its trailer is not landed, and nothing blocks it.
-func stubLoopReads(t *testing.T) {
+// stubLoopReads seeds a per-test graph of beads and stubs the git reads, so every container
+// among them has one closed member, its trailer is not landed, and nothing blocks it. It
+// returns the fake for a test that asserts the graph's end state or Calls().
+func stubLoopReads(t *testing.T, beads ...bd.Bead) *bdtest.Fake {
 	t.Helper()
-	oKids, oLanded := listChildren, landedBase
-	t.Cleanup(func() { listChildren, landedBase = oKids, oLanded })
-	listChildren = func(id string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: id + ".1", Kind: contract.KindBuild, Status: "closed", Parent: id}}, nil
-	}
+	oLanded := landedBase
+	t.Cleanup(func() { landedBase = oLanded })
 	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
+	g := bdtest.New(t, beads...)
+	for _, b := range beads {
+		if e, err := registry.Lookup(b.Kind); err == nil && e.Container {
+			g.Seed(bd.Bead{ID: b.ID + ".1", Kind: contract.KindBuild, Status: "closed", Parent: b.ID})
+		}
+	}
+	return g
 }
 
 // A paused bead is out of candidacy for every candidate kind, whatever its cause,
 // and only the bead itself is read — an unpaused sibling still dispatches (ADR
 // 0055 §3).
 func TestCandidatesSkipPausedBeads(t *testing.T) {
-	stubLoopReads(t)
-
 	body := "Destination: ship it"
 	var ready, want []bd.Bead
 	for _, k := range []contract.Kind{contract.KindResearch, contract.KindChart, contract.KindCheckpoint} {
@@ -178,6 +182,7 @@ func TestCandidatesSkipPausedBeads(t *testing.T) {
 		live := bd.Bead{ID: string(k) + "-live", Kind: k, Status: "open", Description: body}
 		ready, want = append(ready, live), append(want, live)
 	}
+	stubLoopReads(t, ready...)
 	got, err := (&Loop{}).candidates(ready, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -192,14 +197,12 @@ func TestCandidatesSkipPausedBeads(t *testing.T) {
 // Checkpoint has no at-head Approval nor a landed trailer, and the open Surgery
 // keeps its Review from being due, so Jinbe's arm reads false.
 func TestCandidatesSkipOpenSurgeryCheckpoint(t *testing.T) {
-	stubLoopReads(t)
 	surgery := bd.Bead{ID: "ws-surg", Kind: contract.KindSurgery, Status: "in_progress", Parent: "ws-cp"}
-	listChildren = func(string) ([]bd.Bead, error) { return []bd.Bead{surgery}, nil }
-
 	ready := []bd.Bead{
 		{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open"},
 		surgery,
 	}
+	stubLoopReads(t, ready...)
 	if got, err := (&Loop{}).candidates(ready, nil); err != nil || len(got) != 0 {
 		t.Errorf("candidates = %v, %v; want none, no error", bd.IDs(got), err)
 	}
@@ -209,19 +212,15 @@ func TestCandidatesSkipOpenSurgeryCheckpoint(t *testing.T) {
 // idle (ADR 0160); it is admitted once the Surgery closes. A Critique already in
 // progress is not in the ready frontier, so it is never re-read.
 func TestCandidatesHoldCritiqueWhileSurgeryOpen(t *testing.T) {
-	stubLoopReads(t)
 	critique := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "open", Parent: "ws-cp"}
+	g := stubLoopReads(t, bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open"}, critique)
 	for _, status := range []string{"open", "in_progress"} {
-		listChildren = func(string) ([]bd.Bead, error) {
-			return []bd.Bead{{ID: "ws-surg", Kind: contract.KindSurgery, Status: status}}, nil
-		}
+		g.Seed(bd.Bead{ID: "ws-surg", Kind: contract.KindSurgery, Status: status, Parent: "ws-cp"})
 		if got, err := (&Loop{}).candidates([]bd.Bead{critique}, nil); err != nil || len(got) != 0 {
 			t.Errorf("%s Surgery: candidates = %v, %v; want none", status, bd.IDs(got), err)
 		}
 	}
-	listChildren = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-surg", Kind: contract.KindSurgery, Status: "closed"}}, nil
-	}
+	g.Seed(bd.Bead{ID: "ws-surg", Kind: contract.KindSurgery, Status: "closed", Parent: "ws-cp"})
 	if got, err := (&Loop{}).candidates([]bd.Bead{critique}, nil); err != nil || len(got) != 1 {
 		t.Errorf("Surgery closed: candidates = %v, %v; want the Critique", bd.IDs(got), err)
 	}
@@ -256,48 +255,40 @@ func TestMain(m *testing.M) {
 		}
 		return realStrategy()
 	}
-	pausedBeads = func() ([]bd.Bead, error) { return nil, nil }
-	showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id}, nil }
-	listChildren = func(string) ([]bd.Bead, error) { return nil, nil } // never read a real bd or git
 	effortRefsAcross = func() (*git.EffortSet, error) { return git.NewEffortSet(), nil }
 	headOf = func(string) (string, error) { return "", errors.New("headOf reached unstubbed") }
-	splitBlockers = func(string) ([]bd.Bead, []bd.Bead, error) { return nil, nil, nil }
 	landedBase = func(string) (string, error) {
 		return "", errors.New("landedBase reached unstubbed: it would read the real repo")
 	}
-	openBeads = func() ([]bd.Bead, error) { return nil, nil }
-	refuseLegacyTasks = func(string) error { return nil }
 	// Run starts a backup push at once: never take the repo's backup lock or reach a live bd sql-server.
 	backupSync = func(_, _ string) (backup.Outcome, error) { return backup.NoRemote, nil }
-	// Drop bd from PATH (any dir holding an entry named bd, executable or not) so an unstubbed bd call fails here as in the nix sandbox.
-	var keep []string
-	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
-		if _, err := os.Stat(filepath.Join(d, "bd")); err != nil {
-			keep = append(keep, d)
-		}
+	// A test that seeds a ready bead without stubbing runEffort would run the real dispatch.Dispatch,
+	// whose Backstop forks this binary as `loop.test integrate` and runs the suite as a child
+	// (CREW.md's backstop fork trap): refuse and fail the test instead. claimBead has no default.
+	runEffort = func(_ contract.Ctx, _ contract.Crewmate, b bd.Bead, _ io.Writer, _ string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
+		panic("runEffort called unstubbed for " + b.ID + ": install a runEffort stub")
 	}
-	os.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
-	os.Exit(m.Run())
+	// Every test runs on the sealed floor behind the failing-bd fence (ADR 0465): none reaches the
+	// live Bead Graph, and one that runs bd fails the binary with the leak verdict.
+	bd.PinActor(bdtest.Actor)
+	guardDir, guardLog, restorePath := bdtest.FenceBd("loop")
+	restoreCore := bd.Use(bdtest.Floor())
+	code := m.Run()
+	restoreCore()
+	restorePath()
+	logged, _ := os.ReadFile(guardLog)
+	if msg := bdtest.LeakVerdict("loop", string(logged)); msg != "" {
+		fmt.Fprintln(os.Stderr, msg)
+		code = 1
+	}
+	os.RemoveAll(guardDir)
+	os.Exit(code)
 }
 
 // Inherited pause (ADR 0081): a member under a manual-paused container is skipped
 // in every arm, at any depth, reaching the paused ancestor through the known rows
 // or one show; a container's failing pause stays local.
 func TestCandidatesSkipInheritedPause(t *testing.T) {
-	stubLoopReads(t)
-	oShow := showBead
-	t.Cleanup(func() { showBead = oShow })
-	// ws-mid is in no set the tick holds, so the walk shows it.
-	showBead = func(id string) (bd.Bead, error) {
-		switch id {
-		case "ws-mid":
-			return bd.Bead{ID: id, Parent: "mc-paused"}, nil
-		case "ws-ichart", "ws-icp": // member chain heads under the paused Initiative (Spec FR29)
-			return bd.Bead{ID: id, Parent: "mc-init"}, nil
-		}
-		return bd.Bead{}, fmt.Errorf("unexpected show %s", id)
-	}
-
 	known := []bd.Bead{
 		{ID: "mc-paused", Kind: contract.KindChart, Labels: []string{"paused:manual"}},
 		{ID: "mc-failing", Kind: contract.KindChart, Labels: []string{"paused:failing"}},
@@ -315,6 +306,12 @@ func TestCandidatesSkipInheritedPause(t *testing.T) {
 	ready = append(ready,
 		bd.Bead{ID: "defog-under-initiative", Kind: contract.KindResearch, Status: "open", Description: body, Parent: "ws-ichart"},
 		bd.Bead{ID: "build-under-initiative", Kind: contract.KindBuild, Status: "open", Description: body, Parent: "ws-icp"})
+	// ws-mid is in no set the tick holds, so the walk shows it; ws-ichart and ws-icp are member
+	// chain heads under the paused Initiative (Spec FR29).
+	stubLoopReads(t, append(append(slices.Clone(ready), known...),
+		bd.Bead{ID: "ws-mid", Parent: "mc-paused"},
+		bd.Bead{ID: "ws-ichart", Parent: "mc-init"},
+		bd.Bead{ID: "ws-icp", Parent: "mc-init"})...)
 	got, err := (&Loop{}).candidates(ready, known)
 	if err != nil {
 		t.Fatal(err)
@@ -327,25 +324,26 @@ func TestCandidatesSkipInheritedPause(t *testing.T) {
 // An own-paused bead is skipped before any ancestor walk: a show that would fail
 // on its walk never fails the tick for a bead skipped anyway.
 func TestCandidatesOwnPauseSkipsWalk(t *testing.T) {
-	oShow := showBead
-	t.Cleanup(func() { showBead = oShow })
-	showBead = func(id string) (bd.Bead, error) { return bd.Bead{}, fmt.Errorf("unexpected show %s", id) }
 	known := []bd.Bead{{ID: "mc-paused", Labels: []string{"paused:manual"}}}
 	ready := []bd.Bead{{ID: "ws-own", Kind: contract.KindResearch, Parent: "mc-unknown", Labels: []string{"paused:manual"}}}
+	g := stubLoopReads(t, ready...)
+	g.FailOn("Show", "*", errors.New("unexpected show"))
 	if got, err := (&Loop{}).candidates(ready, known); err != nil || len(got) != 0 {
 		t.Errorf("candidates = %v, %v; want none, no error", bd.IDs(got), err)
+	}
+	if shows := slices.DeleteFunc(g.Calls(), func(c string) bool { return !strings.HasPrefix(c, "Show") }); len(shows) != 0 {
+		t.Errorf("an own-paused bead walked its ancestors: %v", shows)
 	}
 }
 
 // A failed paused-list read fails the tick — never a silent "nothing paused" —
 // and nothing is claimed.
 func TestTickFailsOnPausedListError(t *testing.T) {
-	oReady, oIP, oPaused, oClaim := readyBeads, inProgressBeads, pausedBeads, claimBead
-	t.Cleanup(func() { readyBeads, inProgressBeads, pausedBeads, claimBead = oReady, oIP, oPaused, oClaim })
-	readyBeads = func() ([]bd.Bead, error) { return []bd.Bead{{ID: "mc-r", Kind: contract.KindResearch}}, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	oClaim := claimBead
+	t.Cleanup(func() { claimBead = oClaim })
+	g := bdtest.New(t, bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open"})
 	boom := errors.New("bd list: boom")
-	pausedBeads = func() ([]bd.Bead, error) { return nil, boom }
+	g.FailOn("List", "*", boom) // the in-progress and paused lists are Lists; the tick fails on the first
 	claimBead = func(bd.Bead) (*liveness.Hold, error) {
 		t.Error("a failed paused read must claim nothing")
 		return nil, nil
@@ -446,20 +444,12 @@ func TestReadmitErrandHeldRollback(t *testing.T) {
 // A re-admitted Checkpoint's open members are loop candidates, and so is the
 // drained Checkpoint itself for its Review spawn (FR 16): only the land waits.
 func TestReadmittedCheckpointMembersAreCandidates(t *testing.T) {
-	stubLoopReads(t)
-	listChildren = func(id string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-cp.1", Kind: contract.KindBuild, Status: "closed", Parent: id}}, nil
-	}
-	oBlockers := splitBlockers
-	t.Cleanup(func() { splitBlockers = oBlockers })
-	splitBlockers = func(string) ([]bd.Bead, []bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-errand", Kind: contract.KindErrand, Status: "open"}}, nil, nil
-	}
 	open := []bd.Bead{
 		{ID: "ws-errand", Kind: contract.KindErrand, Status: "open"},
 		{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Container: true, BlockedBy: []string{"ws-errand"}},
 		{ID: "ws-cp.1", Kind: contract.KindBuild, Status: "open", Parent: "ws-cp"},
 	}
+	stubLoopReads(t, open...)
 	got, err := (&Loop{}).candidates(Readmit(nil, open), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -633,24 +623,22 @@ func TestByEffectivePriority(t *testing.T) {
 // With one free pool slot the tick dispatches a P2 slice of a P0 Checkpoint
 // ahead of a P2 slice of a P4 Checkpoint, whatever bd ready's order.
 func TestTickDispatchesHigherPriorityContainerFirst(t *testing.T) {
-	oReady, oIP, oOpen, oClaim, oRun, oOrph, oTrees := readyBeads, inProgressBeads, openBeads, claimBead, runEffort, readOrphans, effortTrees
+	oClaim, oRun, oOrph, oTrees := claimBead, runEffort, readOrphans, effortTrees
 	effortTrees = func() (map[string]string, bool) { return nil, true }
 	t.Cleanup(func() {
 		effortTrees = oTrees
-		readyBeads, inProgressBeads, openBeads, claimBead, runEffort, readOrphans = oReady, oIP, oOpen, oClaim, oRun, oOrph
+		claimBead, runEffort, readOrphans = oClaim, oRun, oOrph
 	})
 	readOrphans = func([]liveness.Effort, []int) map[string]bool { return nil } // every busy claim is hosted
 	k0 := bd.Bead{ID: "k0", Kind: contract.KindCheckpoint, Status: "open", Priority: 0}
 	k4 := bd.Bead{ID: "k4", Kind: contract.KindCheckpoint, Status: "open", Priority: 4}
 	low := bd.Bead{ID: "low", Kind: contract.KindBuild, Status: "open", Parent: "k4", Priority: 2}
 	high := bd.Bead{ID: "high", Kind: contract.KindBuild, Status: "open", Parent: "k0", Priority: 2}
-	var busy []bd.Bead
+	busy := []bd.Bead{{ID: "kx", Kind: contract.KindInitiative, Status: "open"}}
 	for i := range Pool(".") - 1 {
 		busy = append(busy, bd.Bead{ID: fmt.Sprintf("busy%d", i), Kind: contract.KindBuild, Status: "in_progress", Parent: "kx"})
 	}
-	readyBeads = func() ([]bd.Bead, error) { return []bd.Bead{low, high}, nil }
-	openBeads = func() ([]bd.Bead, error) { return []bd.Bead{k0, k4, low, high}, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return busy, nil }
+	stubLoopReads(t, append([]bd.Bead{k0, k4, low, high}, busy...)...)
 	var claimed []string
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		claimed = append(claimed, b.ID)
@@ -669,14 +657,14 @@ func TestTickDispatchesHigherPriorityContainerFirst(t *testing.T) {
 // A dead loop's claims stop holding pool slots: with the whole pool in_progress
 // but orphaned, the tick fills every slot, and writes nothing for the orphans.
 func TestTickFillsSlotsOrphansFree(t *testing.T) {
-	oReady, oIP, oOpen, oClaim, oRun, oOrph, oTrees := readyBeads, inProgressBeads, openBeads, claimBead, runEffort, readOrphans, effortTrees
+	oClaim, oRun, oOrph, oTrees := claimBead, runEffort, readOrphans, effortTrees
 	effortTrees = func() (map[string]string, bool) { return nil, true }
 	t.Cleanup(func() {
 		effortTrees = oTrees
-		readyBeads, inProgressBeads, openBeads, claimBead, runEffort, readOrphans = oReady, oIP, oOpen, oClaim, oRun, oOrph
+		claimBead, runEffort, readOrphans = oClaim, oRun, oOrph
 	})
 	k := bd.Bead{ID: "k", Kind: contract.KindCheckpoint, Status: "open"}
-	var busy, cands []bd.Bead
+	busy, cands := []bd.Bead{{ID: "kx", Kind: contract.KindInitiative, Status: "open"}}, []bd.Bead(nil)
 	orphaned := map[string]bool{}
 	for i := range Pool(".") {
 		id := fmt.Sprintf("dead%d", i)
@@ -686,9 +674,7 @@ func TestTickFillsSlotsOrphansFree(t *testing.T) {
 	}
 	reads := 0
 	readOrphans = func([]liveness.Effort, []int) map[string]bool { reads++; return orphaned }
-	readyBeads = func() ([]bd.Bead, error) { return cands, nil }
-	openBeads = func() ([]bd.Bead, error) { return append([]bd.Bead{k}, cands...), nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return busy, nil }
+	g := stubLoopReads(t, append(append([]bd.Bead{k}, cands...), busy...)...)
 	var claimed []string
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		claimed = append(claimed, b.ID)
@@ -706,8 +692,8 @@ func TestTickFillsSlotsOrphansFree(t *testing.T) {
 		t.Errorf("orphan reading ran %d times, want once per tick", reads)
 	}
 	for _, b := range busy {
-		if len(b.Labels) != 0 || b.Status != "in_progress" {
-			t.Errorf("orphan %s was touched: %+v", b.ID, b)
+		if got := g.Bead(b.ID); !reflect.DeepEqual(got, b) {
+			t.Errorf("orphan %s was touched: %+v", b.ID, got)
 		}
 	}
 }
@@ -715,18 +701,15 @@ func TestTickFillsSlotsOrphansFree(t *testing.T) {
 // LiveAFK keeps only the active AFK efforts the probe finds alive, asking it about
 // nothing else (ADR 0068 §5).
 func TestLiveAFK(t *testing.T) {
-	list := func() ([]bd.Bead, error) {
-		return []bd.Bead{
-			{ID: "live", Kind: contract.KindBuild, Status: "in_progress"},
-			{ID: "dead", Kind: contract.KindBuild, Status: "in_progress"},
-			{ID: "hitl", Kind: contract.KindGrilling, Status: "in_progress"},
-			{ID: "open", Kind: contract.KindBuild, Status: "open"},
-		}, nil
-	}
+	bdtest.New(t,
+		bd.Bead{ID: "live", Kind: contract.KindBuild, Status: "in_progress"},
+		bd.Bead{ID: "dead", Kind: contract.KindBuild, Status: "in_progress"},
+		bd.Bead{ID: "hitl", Kind: contract.KindGrilling, Status: "in_progress"},
+		bd.Bead{ID: "open", Kind: contract.KindBuild, Status: "open"})
 	var asked []string
 	alive := func(ids []string) map[string]bool { asked = ids; return map[string]bool{"live": true} }
-	got, err := LiveAFK(list, alive)()
-	if err != nil || strings.Join(bd.IDs(got), ",") != "live" || strings.Join(asked, ",") != "live,dead" {
+	got, err := LiveAFK(bd.ListAll, alive)()
+	if err != nil || strings.Join(bd.IDs(got), ",") != "live" || !slices.Equal(slices.Sorted(slices.Values(asked)), []string{"dead", "live"}) {
 		t.Errorf("LiveAFK = %v, %v (asked %v); want [live], asked [live dead]", bd.IDs(got), err, asked)
 	}
 }
@@ -738,25 +721,21 @@ func TestLiveAFK(t *testing.T) {
 // same reader for its effort.busy classification.
 func TestLoopPassesLiveAFKReader(t *testing.T) {
 	captureEvents(t)
-	oReady, oIP, oClaim, oRun, oUn, oLive, oOn := readyBeads, inProgressBeads, claimBead, runEffort, unpauseBead, liveAFK, git.WorktreeOn
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, claimBead, runEffort, unpauseBead, liveAFK, git.WorktreeOn = oReady, oIP, oClaim, oRun, oUn, oLive, oOn
-	})
+	oClaim, oRun, oOn := claimBead, runEffort, git.WorktreeOn
+	t.Cleanup(func() { claimBead, runEffort, git.WorktreeOn = oClaim, oRun, oOn })
 	git.WorktreeOn = func(string) (git.Holder, bool, error) { return git.Holder{Path: "/tmp/mugicrew-wt-7/wt"}, true, nil }
 	runNow := bd.Bead{ID: "tui", Kind: contract.KindChartConflict, Parent: "mc-c", Status: "in_progress"}
-	liveAFK = LiveAFK(func() ([]bd.Bead, error) { return []bd.Bead{runNow}, nil }, func(ids []string) map[string]bool {
-		return map[string]bool{"tui": true}
-	})
-	readyBeads = func() ([]bd.Bead, error) {
-		return []bd.Bead{
-			{ID: "p", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c", Labels: []string{"paused:" + bd.PausedForeignHold}},
-			{ID: "r", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c"},
-		}, nil
+	// The run-now tree is alive through its held effort lock.
+	t.Setenv("BEADS_DIR", t.TempDir())
+	hold, err := liveness.Acquire("tui")
+	if err != nil {
+		t.Fatal(err)
 	}
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	t.Cleanup(hold.Release)
+	g := bdtest.New(t, runNow, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"},
+		bd.Bead{ID: "p", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c", Labels: []string{"paused:" + bd.PausedForeignHold}},
+		bd.Bead{ID: "r", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c"})
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
-	var lifted []string
-	unpauseBead = func(id, _ string) error { lifted = append(lifted, id); return nil }
 	var runOK bool
 	runEffort = func(_ contract.Ctx, _ contract.Crewmate, _ bd.Bead, _ io.Writer, _ string, in dispatch.InflightFunc) (dispatch.Outcome, error) {
 		got, err := in()
@@ -768,8 +747,8 @@ func TestLoopPassesLiveAFKReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.wg.Wait()
-	if len(lifted) != 0 {
-		t.Errorf("lifted %v; a sibling's run-now tree must not account for p's held effort branch", lifted)
+	if got := pausesOf(g, "p"); !slices.Equal(got, []string{"p foreign-hold"}) {
+		t.Errorf("pauses on p = %v; a sibling's run-now tree must not account for p's held effort branch, so the hold stays", got)
 	}
 	if !runOK {
 		t.Error("dispatch did not pass the live-AFK reader to Dispatch")
@@ -778,6 +757,21 @@ func TestLoopPassesLiveAFKReader(t *testing.T) {
 
 // captureEvents captures events (eventlogtest.Capture), and fails the test if
 // anything reaches stderr meanwhile.
+// seedParents seeds a graph holding each distinct parent of bs, as an open container: the
+// tick's inherited-pause walk shows a candidate's parent, and a bead absent from the graph is an error.
+func seedParents(t *testing.T, bs ...bd.Bead) *bdtest.Fake {
+	t.Helper()
+	var parents []bd.Bead
+	seen := map[string]bool{}
+	for _, b := range bs {
+		if b.Parent != "" && !seen[b.Parent] {
+			seen[b.Parent] = true
+			parents = append(parents, bd.Bead{ID: b.Parent, Kind: contract.KindCheckpoint, Status: "open"})
+		}
+	}
+	return bdtest.New(t, parents...)
+}
+
 func captureEvents(t *testing.T) *[]eventlogtest.Event {
 	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
@@ -794,13 +788,10 @@ func captureEvents(t *testing.T) *[]eventlogtest.Event {
 	return eventlogtest.Capture(t)
 }
 
-// noBD makes every bd shell-out fail, as a real bd outage would.
-func noBD(t *testing.T) { t.Setenv("PATH", t.TempDir()) }
-
 // A failed tick is a loop.tick_failed event at Error carrying err.
 func TestTickFailureIsAnEvent(t *testing.T) {
 	evs := captureEvents(t)
-	noBD(t)
+	bdtest.New(t).FailOn("Ready", "*", errors.New("bd ready: outage"))
 	(&Loop{}).poll()
 	if len(*evs) != 1 || (*evs)[0].Name != "loop.tick_failed" || (*evs)[0].Level != slog.LevelError || (*evs)[0].Attrs["err"] == "" {
 		t.Errorf("events = %+v, want one Error loop.tick_failed with err", *evs)
@@ -827,8 +818,8 @@ func (idleCrew) Launch(contract.Ctx, contract.Bead) (contract.LaunchCommand, err
 // effort.* from the loop, which no longer reports a Run itself.
 func TestClaimFailureIsAnEvent(t *testing.T) {
 	evs := captureEvents(t)
-	noBD(t)
 	b := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
+	bdtest.New(t, b).FailOn("Claim", b.ID, errors.New("bd update: outage"))
 	(&Loop{Crew: map[string]contract.Crewmate{ownerOf(b): idleCrew{}}}).dispatch(b)
 	if len(*evs) != 1 || (*evs)[0].Name != "claim.failed" || (*evs)[0].Level != slog.LevelError ||
 		(*evs)[0].Attrs["by"] != ownerOf(b) || (*evs)[0].Attrs["err"] == "" {
@@ -852,30 +843,44 @@ func TestNoStdlibLog(t *testing.T) {
 	}
 }
 
+// polls is the seeded graph a blockingLoop runs on; Load counts the loop's polls, the
+// Ready calls the fake has logged.
+type polls struct{ *bdtest.Fake }
+
+func (p polls) Load() int32 {
+	n := int32(0)
+	for _, c := range p.Calls() {
+		if c == "Ready" {
+			n++
+		}
+	}
+	return n
+}
+
 // blockingLoop is a Loop whose first tick dispatches one research leaf to an effort
-// that blocks until release closes; ticks counts polls. The bd/claim/dispatch seams
-// are stubbed, so no live bd runs.
-func blockingLoop(t *testing.T) (l *Loop, b bd.Bead, started chan string, release chan struct{}, ticks *atomic.Int32) {
+// that blocks until release closes; polls counts the loop's reads of the ready list. The
+// graph is a seeded fake: b is its one ready bead, and the claimBead stub claims it
+// there, so only the first tick sees it ready. The claim and dispatch seams are stubbed.
+func blockingLoop(t *testing.T) (l *Loop, b bd.Bead, started chan string, release chan struct{}, p polls) {
 	t.Helper()
 	cwd, _ := os.Getwd()
-	oRoot, oReady, oIP, oClaim, oRun, oPause := git.RepoRoot, readyBeads, inProgressBeads, claimBead, runEffort, pauseBead
+	oRoot, oClaim, oRun := git.RepoRoot, claimBead, runEffort
 	release = make(chan struct{})
 	t.Cleanup(func() {
 		os.Chdir(cwd)
-		git.RepoRoot, readyBeads, inProgressBeads, claimBead, runEffort, pauseBead = oRoot, oReady, oIP, oClaim, oRun, oPause
+		git.RepoRoot, claimBead, runEffort = oRoot, oClaim, oRun
 	})
-	pauseBead = func(string, string) error { return nil } // a force stop's abandon pause never reaches a live bd
+	t.Cleanup(func() { // an effort the test left blocked is released; one it already released is not closed twice
+		defer func() { recover() }()
+		close(release)
+	})
 	git.RepoRoot = func() (string, error) { return cwd, nil }
 	b = bd.Bead{ID: "mc-r", Title: "Research: r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
-	ticks = &atomic.Int32{}
-	readyBeads = func() ([]bd.Bead, error) {
-		if ticks.Add(1) == 1 {
-			return []bd.Bead{b}, nil
-		}
+	p = polls{bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"}, b)} // the ancestor walk shows b's parent
+	claimBead = func(c bd.Bead) (*liveness.Hold, error) {
+		p.Mutate(c.ID, func(x *bd.Bead) { *x = bdtest.Claimed(*x) })
 		return nil, nil
 	}
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
-	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
 	started = make(chan string, 1)
 	runEffort = func(_ contract.Ctx, _ contract.Crewmate, _ bd.Bead, _ io.Writer, id string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
 		started <- id
@@ -887,10 +892,14 @@ func blockingLoop(t *testing.T) (l *Loop, b bd.Bead, started chan string, releas
 }
 
 // run starts l.Run in a goroutine, returning its error and the State sequence it
-// reports (buffered, so onState never blocks the loop).
-func run(l *Loop, sig <-chan os.Signal) (<-chan error, <-chan State) {
-	errc, states := make(chan error, 1), make(chan State, 16)
+// reports (buffered, so onState never blocks the loop). Run is stopped and joined
+// when t ends (see stopAtEnd).
+func run(t *testing.T, l *Loop, sig chan os.Signal) (<-chan error, <-chan State) {
+	t.Helper()
+	errc, states, done := make(chan error, 1), make(chan State, 16), make(chan struct{})
+	stopAtEnd(t, sig, states, done)
 	go func() {
+		defer close(done)
 		r, err := l.Run(sig, func(s State) { states <- s })
 		if r != nil {
 			err = fmt.Errorf("Run returned Restart %+v", r)
@@ -900,6 +909,66 @@ func run(l *Loop, sig <-chan os.Signal) (<-chan error, <-chan State) {
 	return errc, states
 }
 
+// stopAtEnd registers the cleanup that keeps a loop from outliving its test: it
+// force-stops the loop (an abandoning stop, not a drain), reads States so Run never
+// blocks on a channel nobody reads, and waits for done, which closes when Run has
+// returned. It is a no-op for a loop the test already stopped or drained, and it
+// leaves Run's result on the helper's channel. Registered at loop start, it runs
+// before the cleanups of the seam stubs installed earlier.
+func stopAtEnd(t *testing.T, sig chan<- os.Signal, states <-chan State, done <-chan struct{}) {
+	t.Cleanup(func() {
+		quit := make(chan struct{})
+		defer close(quit)
+		go func() { // the first TERM stops, the next forces (StopWindow is 0)
+			for {
+				select {
+				case <-quit:
+					return
+				case <-done:
+					return
+				case sig <- syscall.SIGTERM:
+				}
+			}
+		}()
+		go func() {
+			for {
+				select {
+				case <-quit:
+					return
+				case <-states:
+				}
+			}
+		}()
+		<-done // go test's own timeout is the backstop
+	})
+}
+
+// A loop a test starts through run is stopped and joined when the test ends, and an
+// effort the test left blocked is released, even when the test never stopped it.
+func TestLoopStoppedAndEffortReleasedWhenTestEnds(t *testing.T) {
+	var errc <-chan error
+	released := make(chan struct{})
+	t.Run("leaks", func(t *testing.T) {
+		l, _, started, _, _ := blockingLoop(t)
+		inner := runEffort
+		runEffort = func(c contract.Ctx, m contract.Crewmate, b bd.Bead, w io.Writer, id string, f dispatch.InflightFunc) (dispatch.Outcome, error) {
+			defer close(released)
+			return inner(c, m, b, w, id, f)
+		}
+		errc, _ = run(t, l, make(chan os.Signal, 2))
+		<-started // the effort is blocked; the subtest ends without stopping the loop
+	})
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrForced) {
+			t.Errorf("Run = %v; want ErrForced", err)
+		}
+	default:
+		t.Error("Run had not returned when the subtest ended")
+	}
+	<-released
+}
+
 // The first stop signal ends polling at once, reports the in-flight beads as
 // draining, and Run returns only once the in-flight effort has finished (ADR 0050).
 // The State sequence is on, draining [b], draining [], each carrying the Rev.
@@ -907,7 +976,7 @@ func TestStopDrainsInflight(t *testing.T) {
 	evs := captureEvents(t)
 	l, b, started, release, ticks := blockingLoop(t)
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	if s := <-states; !reflect.DeepEqual(s, State{State: "on", Rev: l.Rev}) {
 		t.Fatalf("first State = %+v; want on @%s", s, l.Rev)
 	}
@@ -948,15 +1017,10 @@ func TestStopDrainsInflight(t *testing.T) {
 // loop.forced, and Run returns without waiting (ADR 0050, 0082).
 func TestSecondStopForces(t *testing.T) {
 	evs := captureEvents(t)
-	l, b, started, release, _ := blockingLoop(t)
+	l, b, started, release, g := blockingLoop(t)
 	defer close(release)
-	var writes []string
-	pauseBead = func(id, cause string) error {
-		writes = append(writes, fmt.Sprintf("%s %s after %v", id, cause, eventlogtest.Names(*evs)))
-		return nil
-	}
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	id := <-started
 	sig <- syscall.SIGINT
 	sig <- syscall.SIGINT
@@ -966,8 +1030,8 @@ func TestSecondStopForces(t *testing.T) {
 	if got := []State{<-states, <-states}; !reflect.DeepEqual(got, []State{{State: "on", Rev: l.Rev}, {State: "draining", Inflight: []bd.Bead{b}, Rev: l.Rev}}) || len(states) != 0 {
 		t.Fatalf("States = %+v (+%d more); want on, draining [%s]", got, len(states), b.ID)
 	}
-	if want := []string{b.ID + " abandoned after [loop.draining]"}; !slices.Equal(writes, want) {
-		t.Fatalf("pause writes = %q; want %q (before effort.abandoned)", writes, want)
+	if !g.Bead(b.ID).HasLabel("paused:" + bd.PausedAbandoned) {
+		t.Fatalf("labels = %v; want paused:%s on the abandoned bead", g.Bead(b.ID).Labels, bd.PausedAbandoned)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"loop.draining", "effort.abandoned", "loop.forced"}) {
 		t.Fatalf("events = %v; want draining, abandoned, forced", got)
@@ -981,41 +1045,30 @@ func TestSecondStopForces(t *testing.T) {
 	}
 }
 
-// A failing or hung abandon pause never blocks the force: ErrForced still comes
-// back, and effort.abandoned says paused=false with the error (ADR 0082 §3).
+// A failing abandon pause never blocks the force: ErrForced still comes back, and
+// effort.abandoned says paused=false with the error (ADR 0082 §3). A hung pause is
+// dispatch's Abandon test.
 func TestForceWithFailedPause(t *testing.T) {
-	oTimeout := dispatch.AbandonTimeout
-	t.Cleanup(func() { dispatch.AbandonTimeout = oTimeout })
-	dispatch.AbandonTimeout = 20 * time.Millisecond
-	hang := make(chan struct{})
-	defer close(hang)
-	for name, c := range map[string]struct {
-		pause func(string, string) error
-		err   string
-	}{
-		"fails": {func(string, string) error { return errors.New("bd down") }, "bd down"},
-		"hangs": {func(string, string) error { <-hang; return nil }, "pause timed out after 20ms"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			evs := captureEvents(t)
-			l, _, started, release, _ := blockingLoop(t)
-			defer close(release)
-			pauseBead = c.pause
-			sig := make(chan os.Signal, 2)
-			errc, _ := run(l, sig)
-			<-started
-			sig <- syscall.SIGINT
-			sig <- syscall.SIGINT
-			if err := <-errc; !errors.Is(err, ErrForced) {
-				t.Fatalf("forced Run = %v; want ErrForced", err)
-			}
-			if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"loop.draining", "effort.abandoned", "loop.forced"}) {
-				t.Fatalf("events = %v; want draining, abandoned, forced", got)
-			}
-			if a := (*evs)[1].Attrs; a["paused"] != false || a["error"] != c.err {
-				t.Fatalf("effort.abandoned attrs = %v; want paused=false error=%q", a, c.err)
-			}
-		})
+	evs := captureEvents(t)
+	l, b, started, release, g := blockingLoop(t)
+	defer close(release)
+	g.FailOn("AddLabels", b.ID, errors.New("bd down"))
+	sig := make(chan os.Signal, 2)
+	errc, _ := run(t, l, sig)
+	<-started
+	sig <- syscall.SIGINT
+	sig <- syscall.SIGINT
+	if err := <-errc; !errors.Is(err, ErrForced) {
+		t.Fatalf("forced Run = %v; want ErrForced", err)
+	}
+	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"loop.draining", "effort.abandoned", "loop.forced"}) {
+		t.Fatalf("events = %v; want draining, abandoned, forced", got)
+	}
+	if a := (*evs)[1].Attrs; a["paused"] != false || a["error"] != "bd down" {
+		t.Fatalf("effort.abandoned attrs = %v; want paused=false error=%q", a, "bd down")
+	}
+	if g.Bead(b.ID).HasLabel("paused:" + bd.PausedAbandoned) {
+		t.Fatal("the failed pause left a paused:abandoned label")
 	}
 }
 
@@ -1023,28 +1076,22 @@ func TestForceWithFailedPause(t *testing.T) {
 // stay unclaimed.
 func TestStopMidTickClaimsNoMore(t *testing.T) {
 	captureEvents(t)
-	l, b, _, release, _ := blockingLoop(t)
+	l, b, _, release, g := blockingLoop(t)
 	defer close(release)
-	build := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Status: "open", Parent: "mc-k"}
+	build := bd.Bead{ID: "mc-s", Kind: contract.KindBuild, Status: "open", Parent: "mc-c"} // after b in the ready order
+	g.Seed(build)
 	l.Crew[ownerOf(build)] = idleCrew{}
-	first := true
-	readyBeads = func() ([]bd.Bead, error) {
-		if first {
-			first = false
-			return []bd.Bead{b, build}, nil
-		}
-		return nil, nil
-	}
 	sig := make(chan os.Signal, 2)
 	var claimed []string
 	claimBead = func(c bd.Bead) (*liveness.Hold, error) {
 		claimed = append(claimed, c.ID)
-		sig <- syscall.SIGTERM            // stop…
-		sig <- syscall.SIGTERM            // …and force, so Run returns without waiting on the effort
-		time.Sleep(20 * time.Millisecond) // let the stop land before the next candidate
+		g.Mutate(c.ID, func(x *bd.Bead) { *x = bdtest.Claimed(*x) })
+		sig <- syscall.SIGTERM // stop…
+		sig <- syscall.SIGTERM // …and force, so Run returns without waiting on the effort
+		<-l.gen.Load().force   // the signal goroutine has acted on both, before the next candidate
 		return nil, nil
 	}
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	if err := <-errc; !errors.Is(err, ErrForced) {
 		t.Fatalf("Run = %v; want ErrForced", err)
 	}
@@ -1057,25 +1104,45 @@ func TestStopMidTickClaimsNoMore(t *testing.T) {
 }
 
 // holdLoop stubs the claim and effort seams so each l.dispatch(b) reports the next
-// scripted cut outcome, and records the loop's pause writes.
-func holdLoop(t *testing.T, cuts ...dispatch.Cut) (l *Loop, b bd.Bead, pauses *[]string) {
+// scripted cut outcome, on a graph seeded with b and its parent: the loop's pause writes land
+// as paused:* labels there (read them with pausesOf, count the writes with labelWrites).
+func holdLoop(t *testing.T, cuts ...dispatch.Cut) (l *Loop, b bd.Bead, g *bdtest.Fake) {
 	t.Helper()
-	oClaim, oRun, oPause := claimBead, runEffort, pauseBead
-	t.Cleanup(func() { claimBead, runEffort, pauseBead = oClaim, oRun, oPause })
+	oClaim, oRun := claimBead, runEffort
+	t.Cleanup(func() { claimBead, runEffort = oClaim, oRun })
 	b = bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
+	g = bdtest.New(t, b, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"})
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
 	i := 0
 	runEffort = func(contract.Ctx, contract.Crewmate, bd.Bead, io.Writer, string, dispatch.InflightFunc) (dispatch.Outcome, error) {
 		i++
 		return dispatch.Outcome{Cut: cuts[i-1], Branch: "chart/mc-c", Holder: git.Holder{Path: "/home/u/stray"}}, nil
 	}
-	pauses = &[]string{}
-	pauseBead = func(id, cause string) error {
-		*pauses = append(*pauses, id+" "+cause)
-		return nil
-	}
 	l = &Loop{Crew: map[string]contract.Crewmate{ownerOf(b): idleCrew{}}}
 	return
+}
+
+// pausesOf is the paused:* causes on ids' beads in the graph, as "id cause", in id then rank order.
+func pausesOf(g *bdtest.Fake, ids ...string) []string {
+	var out []string
+	for _, id := range ids {
+		for _, c := range bd.PausedCauses(g.Bead(id)) {
+			out = append(out, id+" "+c)
+		}
+	}
+	return out
+}
+
+// labelWrites is how many AddLabels calls the graph saw on id: a repeated pause is one more
+// write that leaves the same labels, so only the call count tells it from a single one.
+func labelWrites(g *bdtest.Fake, id string) int {
+	n := 0
+	for _, c := range g.Calls() {
+		if c == "AddLabels "+id {
+			n++
+		}
+	}
+	return n
 }
 
 // 3 consecutive foreign holds pause the bead once: paused:foreign-hold, and
@@ -1084,10 +1151,10 @@ func holdLoop(t *testing.T, cuts ...dispatch.Cut) (l *Loop, b bd.Bead, pauses *[
 func TestThreeHoldsPause(t *testing.T) {
 	evs := captureEvents(t)
 	h := dispatch.CutHeld
-	l, b, pauses := holdLoop(t, h, h, h, h, h)
+	l, b, g := holdLoop(t, h, h, h, h, h)
 	play(l, b, 5)
-	if want := []string{"mc-r foreign-hold"}; !slices.Equal(*pauses, want) {
-		t.Fatalf("pauses = %q, want %q", *pauses, want)
+	if want := []string{"mc-r foreign-hold"}; !slices.Equal(pausesOf(g, b.ID), want) || labelWrites(g, b.ID) != 1 {
+		t.Fatalf("pauses = %q in %d writes, want %q in one", pausesOf(g, b.ID), labelWrites(g, b.ID), want)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.paused"}) {
 		t.Fatalf("events = %v, want one effort.paused", got)
@@ -1102,10 +1169,10 @@ func TestThreeHoldsPause(t *testing.T) {
 func TestHoldCountResets(t *testing.T) {
 	h := dispatch.CutHeld
 	for _, reset := range []dispatch.Cut{dispatch.CutOK, dispatch.CutBusy, dispatch.CutFailed} {
-		l, b, pauses := holdLoop(t, h, h, reset, h, h)
+		l, b, g := holdLoop(t, h, h, reset, h, h)
 		play(l, b, 5)
-		if len(*pauses) != 0 {
-			t.Errorf("cut %v between holds: pauses = %q, want none", reset, *pauses)
+		if got := pausesOf(g, b.ID); len(got) != 0 {
+			t.Errorf("cut %v between holds: pauses = %q, want none", reset, got)
 		}
 	}
 }
@@ -1132,9 +1199,9 @@ var (
 
 // failLoop is holdLoop with each l.dispatch(b) returning the next scripted step,
 // errors included.
-func failLoop(t *testing.T, steps ...step) (l *Loop, b bd.Bead, pauses *[]string) {
+func failLoop(t *testing.T, steps ...step) (l *Loop, b bd.Bead, g *bdtest.Fake) {
 	t.Helper()
-	l, b, pauses = holdLoop(t)
+	l, b, g = holdLoop(t)
 	i := 0
 	runEffort = func(contract.Ctx, contract.Crewmate, bd.Bead, io.Writer, string, dispatch.InflightFunc) (dispatch.Outcome, error) {
 		i++
@@ -1160,10 +1227,10 @@ func play(l *Loop, b bd.Bead, n int) {
 // failing, failures 3, the last error} (ADR 0078 §2). The count then restarts.
 func TestThreeFailuresPause(t *testing.T) {
 	evs := captureEvents(t)
-	l, b, pauses := failLoop(t, stepCutErr, stepCutErr, stepFailed, stepCutErr, stepFailed)
+	l, b, g := failLoop(t, stepCutErr, stepCutErr, stepFailed, stepCutErr, stepFailed)
 	play(l, b, 5)
-	if want := []string{"mc-r failing"}; !slices.Equal(*pauses, want) {
-		t.Fatalf("pauses = %q, want %q", *pauses, want)
+	if want := []string{"mc-r failing"}; !slices.Equal(pausesOf(g, b.ID), want) || labelWrites(g, b.ID) != 1 {
+		t.Fatalf("pauses = %q in %d writes, want %q in one", pausesOf(g, b.ID), labelWrites(g, b.ID), want)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.paused"}) {
 		t.Fatalf("events = %v, want one effort.paused", got)
@@ -1188,19 +1255,16 @@ func TestThreeApprovalFailuresWriteFallbackMarker(t *testing.T) {
 		{"aborts don't count", []step{stepAbort, stepAbort, stepAbort}, false},
 		{"held doesn't count", []step{stepHeld, stepHeld, stepHeld}, false},
 	} {
-		l, b, pauses := failLoop(t, c.steps...)
+		l, b, g := failLoop(t, c.steps...)
 		b.Kind = contract.KindApproval
+		g.Seed(b)
 		l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
-		var marks []string
-		oMark := markBead
-		t.Cleanup(func() { markBead = oMark })
-		markBead = func(id, label string) error { marks = append(marks, id+" "+label); return nil }
 		play(l, b, len(c.steps))
-		if got := slices.Contains(marks, b.ID+" auto-approve:failed"); got != c.mark {
-			t.Errorf("%s: marks = %q, want marker %v", c.name, marks, c.mark)
+		if got := g.Bead(b.ID).HasLabel(registry.AutoApproveFailedLabel); got != c.mark {
+			t.Errorf("%s: labels = %q, want marker %v", c.name, g.Bead(b.ID).Labels, c.mark)
 		}
-		if slices.Contains(*pauses, b.ID+" failing") {
-			t.Errorf("%s: pauses = %q, want no failing pause for an Approval", c.name, *pauses)
+		if got := pausesOf(g, b.ID); slices.Contains(got, b.ID+" failing") {
+			t.Errorf("%s: pauses = %q, want no failing pause for an Approval", c.name, got)
 		}
 	}
 }
@@ -1209,12 +1273,10 @@ func TestThreeApprovalFailuresWriteFallbackMarker(t *testing.T) {
 // human can see why the Approval came back.
 func TestApprovalFallbackLogsLastError(t *testing.T) {
 	evs := captureEvents(t)
-	l, b, _ := failLoop(t, stepFailed, stepCutErr, stepFailed)
+	l, b, g := failLoop(t, stepFailed, stepCutErr, stepFailed)
 	b.Kind = contract.KindApproval
+	g.Seed(b)
 	l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
-	oMark := markBead
-	t.Cleanup(func() { markBead = oMark })
-	markBead = func(string, string) error { return nil }
 	play(l, b, 3)
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.fell_back"}) {
 		t.Fatalf("events = %v, want one effort.fell_back", got)
@@ -1224,14 +1286,38 @@ func TestApprovalFallbackLogsLastError(t *testing.T) {
 	}
 }
 
+// notLanded stubs landedBase to report every Checkpoint unlanded, as the real repo does for one
+// still being built: a graph with an open Checkpoint in its ready list reads it each tick.
+func notLanded(t *testing.T) {
+	t.Helper()
+	oLanded := landedBase
+	t.Cleanup(func() { landedBase = oLanded })
+	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
+}
+
+// writesSince is the label writes the graph saw after its first from calls, as "pause id" (an
+// add) or "unpause id" (a remove), in call order.
+func writesSince(g *bdtest.Fake, from int) []string {
+	var out []string
+	for _, c := range g.Calls()[from:] {
+		if id, ok := strings.CutPrefix(c, "AddLabels "); ok {
+			out = append(out, "pause "+id)
+		} else if id, ok := strings.CutPrefix(c, "RemoveLabel "); ok {
+			out = append(out, "unpause "+id)
+		}
+	}
+	return out
+}
+
 // A latch whose Jira read keeps failing is paused like any bead (Spec mc-8ymw.9 D5).
 func TestThreeFailedLatchChecksPause(t *testing.T) {
-	l, b, pauses := failLoop(t, stepCutErr, stepCutErr, stepFailed)
+	l, b, g := failLoop(t, stepCutErr, stepCutErr, stepFailed)
 	b.Kind = contract.KindLatch
+	g.Seed(b)
 	l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
 	play(l, b, 3)
-	if want := []string{b.ID + " failing"}; !slices.Equal(*pauses, want) {
-		t.Fatalf("pauses = %q, want %q", *pauses, want)
+	if want := []string{b.ID + " failing"}; !slices.Equal(pausesOf(g, b.ID), want) {
+		t.Fatalf("pauses = %q, want %q", pausesOf(g, b.ID), want)
 	}
 }
 
@@ -1239,12 +1325,13 @@ func TestThreeFailedLatchChecksPause(t *testing.T) {
 // failing tally rather than adding to it: two failures, an unmet check, two more
 // failures write no paused:failing.
 func TestUnmetLatchCheckResetsFailingCount(t *testing.T) {
-	l, b, pauses := failLoop(t, stepFailed, stepFailed, stepOK, stepFailed, stepFailed)
+	l, b, g := failLoop(t, stepFailed, stepFailed, stepOK, stepFailed, stepFailed)
 	b.Kind = contract.KindLatch
+	g.Seed(b)
 	l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
 	play(l, b, 5)
-	if len(*pauses) != 0 {
-		t.Fatalf("pauses = %q, want none", *pauses)
+	if got := pausesOf(g, b.ID); len(got) != 0 {
+		t.Fatalf("pauses = %q, want none", got)
 	}
 }
 
@@ -1270,10 +1357,10 @@ func TestFailureCount(t *testing.T) {
 		{"limited doesn't count", []step{stepLimit, stepLimit, stepLimit}, false},
 		{"limited doesn't reset", []step{stepFailed, stepFailed, stepLimit, stepFailed}, true},
 	} {
-		l, b, pauses := failLoop(t, c.steps...)
+		l, b, g := failLoop(t, c.steps...)
 		play(l, b, len(c.steps))
-		if got := slices.Contains(*pauses, "mc-r failing"); got != c.pause {
-			t.Errorf("%s: pauses = %q, want failing pause %v", c.name, *pauses, c.pause)
+		if got := slices.Contains(pausesOf(g, b.ID), "mc-r failing"); got != c.pause {
+			t.Errorf("%s: pauses = %q, want failing pause %v", c.name, pausesOf(g, b.ID), c.pause)
 		}
 	}
 }
@@ -1282,18 +1369,16 @@ func TestFailureCount(t *testing.T) {
 // failure retries the write.
 func TestFailingPauseWriteRetries(t *testing.T) {
 	evs := captureEvents(t)
-	l, b, pauses := failLoop(t, stepFailed, stepFailed, stepFailed, stepFailed)
-	writes := 0
-	pauseBead = func(id, cause string) error {
-		if writes++; writes == 1 {
-			return errors.New("bd down")
-		}
-		*pauses = append(*pauses, id+" "+cause)
-		return nil
+	l, b, g := failLoop(t, stepFailed, stepFailed, stepFailed, stepFailed)
+	g.FailOn("AddLabels", b.ID, errors.New("bd down"))
+	play(l, b, 3) // the third failure's pause write fails: logged, the count kept
+	if got := pausesOf(g, b.ID); len(got) != 0 {
+		t.Fatalf("pauses = %q after a failed write, want none", got)
 	}
-	play(l, b, 4)
-	if want := []string{"mc-r failing"}; writes != 2 || !slices.Equal(*pauses, want) {
-		t.Fatalf("writes = %d, pauses = %q; want 2 writes, %q", writes, *pauses, want)
+	g.Heal("AddLabels", b.ID)
+	play(l, b, 1)
+	if want := []string{"mc-r failing"}; labelWrites(g, b.ID) != 2 || !slices.Equal(pausesOf(g, b.ID), want) {
+		t.Fatalf("writes = %d, pauses = %q; want 2 writes, %q", labelWrites(g, b.ID), pausesOf(g, b.ID), want)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"loop.tick_failed", "effort.paused"}) {
 		t.Fatalf("events = %v, want loop.tick_failed then effort.paused", got)
@@ -1310,43 +1395,41 @@ func TestFailingPauseWriteRetries(t *testing.T) {
 // other. No claim is touched.
 func TestAutoClearForeignHold(t *testing.T) {
 	evs := captureEvents(t)
-	oReady, oIP, oClaim, oHeld, oUn := readyBeads, inProgressBeads, claimBead, foreignHeld, unpauseBead
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, claimBead, foreignHeld, unpauseBead = oReady, oIP, oClaim, oHeld, oUn
-	})
-	paused := func(id, cause string) bd.Bead {
-		return bd.Bead{ID: id, Kind: contract.KindResearch, Parent: "mc-c", Labels: []string{"paused:" + cause}}
+	oClaim, oHeld := claimBead, foreignHeld
+	t.Cleanup(func() { claimBead, foreignHeld = oClaim, oHeld })
+	paused := func(id string, causes ...string) bd.Bead {
+		b := bd.Bead{ID: id, Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
+		for _, c := range causes {
+			b.Labels = append(b.Labels, "paused:"+c)
+		}
+		return b
 	}
-	readyBeads = func() ([]bd.Bead, error) {
-		both := paused("both", bd.PausedForeignHold)
-		both.Labels = append(both.Labels, "paused:"+bd.PausedManual)
-		fboth := paused("fboth", bd.PausedForeignHold)
-		fboth.Labels = append(fboth.Labels, "paused:"+bd.PausedFailing)
-		return []bd.Bead{paused("free", bd.PausedForeignHold), paused("held", bd.PausedForeignHold), paused("man", bd.PausedManual), both, paused("fail", bd.PausedFailing), fboth}, nil
-	}
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	g := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"},
+		paused("free", bd.PausedForeignHold), paused("held", bd.PausedForeignHold), paused("man", bd.PausedManual),
+		paused("both", bd.PausedForeignHold, bd.PausedManual), paused("fail", bd.PausedFailing),
+		paused("fboth", bd.PausedForeignHold, bd.PausedFailing))
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) { t.Errorf("claimed %s", b.ID); return nil, nil }
-	var looked, lifted []string
+	var looked []string
 	foreignHeld = func(b bd.Bead, _ dispatch.InflightFunc) (string, bool, error) {
 		looked = append(looked, b.ID)
 		return "chart/mc-c", b.ID == "held", nil
 	}
-	unpauseBead = func(id, cause string) error { lifted = append(lifted, id+" "+cause); return nil }
 
 	l := &Loop{}
 	if err := l.tick(); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(looked, []string{"free", "held", "both", "fboth"}) {
+	if !slices.Equal(looked, []string{"both", "fboth", "free", "held"}) {
 		t.Errorf("looked up %v, want only the foreign-hold pauses", looked)
 	}
-	if !slices.Equal(lifted, []string{"free foreign-hold", "both foreign-hold", "fboth foreign-hold"}) {
-		t.Errorf("lifted %v, want only the freed beads' foreign-hold", lifted)
+	want := []string{"both manual", "fail failing", "fboth failing", "held foreign-hold", "man manual"}
+	if got := pausesOf(g, "both", "fail", "fboth", "free", "held", "man"); !slices.Equal(got, want) {
+		t.Errorf("pauses left %v, want only the freed beads' foreign-hold lifted: %v", got, want)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.resumed", "effort.resumed", "effort.resumed"}) {
 		t.Fatalf("events = %v, want three effort.resumed", got)
 	}
-	if e := (*evs)[0]; e.Level != slog.LevelInfo || e.Attrs["branch"] != "chart/mc-c" || e.Attrs["cause"] != bd.PausedForeignHold || e.Attrs["bead"] != "free" {
+	if e := (*evs)[0]; e.Level != slog.LevelInfo || e.Attrs["branch"] != "chart/mc-c" || e.Attrs["cause"] != bd.PausedForeignHold || e.Attrs["bead"] != "both" {
 		t.Errorf("effort.resumed = %+v", e)
 	}
 }
@@ -1388,21 +1471,20 @@ func TestAdmitLogsPathAttr(t *testing.T) {
 // reason, launch afk}, then effort.paused {cause profile}, and no effort.failed.
 func TestUnrunnableProfilePausesBeforeClaim(t *testing.T) {
 	evs := captureEvents(t)
-	oClaim, oRun, oPause := claimBead, runEffort, pauseBead
-	t.Cleanup(func() { claimBead, runEffort, pauseBead = oClaim, oRun, oPause })
+	oClaim, oRun := claimBead, runEffort
+	t.Cleanup(func() { claimBead, runEffort = oClaim, oRun })
 	b := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
+	g := bdtest.New(t, b, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"})
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { t.Error("claimed an unrunnable bead"); return nil, nil }
 	runEffort = func(contract.Ctx, contract.Crewmate, bd.Bead, io.Writer, string, dispatch.InflightFunc) (dispatch.Outcome, error) {
 		t.Error("ran an effort on an unrunnable profile")
 		return dispatch.Outcome{}, nil
 	}
-	var pauses []string
-	pauseBead = func(id, cause string) error { pauses = append(pauses, id+" "+cause); return nil }
 	l := &Loop{Ctx: profiledCtx{bad: map[contract.Kind]string{b.Kind: "not declared"}}, Crew: map[string]contract.Crewmate{ownerOf(b): idleCrew{}}}
 	l.dispatch(b)
 	l.wg.Wait()
-	if !slices.Equal(pauses, []string{"mc-r profile"}) {
-		t.Fatalf("pauses = %q, want mc-r profile", pauses)
+	if got := pausesOf(g, b.ID); !slices.Equal(got, []string{"mc-r profile"}) {
+		t.Fatalf("pauses = %q, want mc-r profile", got)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"profile.unusable", "effort.paused"}) {
 		t.Fatalf("events = %v, want profile.unusable then effort.paused", got)
@@ -1423,8 +1505,8 @@ func TestUnrunnableProfilePausesBeforeClaim(t *testing.T) {
 // carrying profile and manual loses only profile.
 func TestAutoClearProfile(t *testing.T) {
 	evs := captureEvents(t)
-	oReady, oIP, oClaim, oUn := readyBeads, inProgressBeads, claimBead, unpauseBead
-	t.Cleanup(func() { readyBeads, inProgressBeads, claimBead, unpauseBead = oReady, oIP, oClaim, oUn })
+	oClaim := claimBead
+	t.Cleanup(func() { claimBead = oClaim })
 	paused := func(id string, k contract.Kind, causes ...string) bd.Bead {
 		b := bd.Bead{ID: id, Kind: k, Status: "open", Parent: "mc-c"}
 		for _, c := range causes {
@@ -1433,31 +1515,26 @@ func TestAutoClearProfile(t *testing.T) {
 		return b
 	}
 	r, s := contract.KindResearch, contract.KindSpec
-	readyBeads = func() ([]bd.Bead, error) {
-		return []bd.Bead{
-			paused("fixed", r, bd.PausedProfile),
-			paused("broken", s, bd.PausedProfile),
-			paused("man", r, bd.PausedManual),
-			paused("fail", r, bd.PausedFailing),
-			paused("both", r, bd.PausedProfile, bd.PausedManual),
-		}, nil
-	}
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	g := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"},
+		paused("fixed", r, bd.PausedProfile),
+		paused("broken", s, bd.PausedProfile),
+		paused("man", r, bd.PausedManual),
+		paused("fail", r, bd.PausedFailing),
+		paused("both", r, bd.PausedProfile, bd.PausedManual))
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) { t.Errorf("claimed %s", b.ID); return nil, nil }
-	var lifted []string
-	unpauseBead = func(id, cause string) error { lifted = append(lifted, id+" "+cause); return nil }
 
 	l := &Loop{Ctx: profiledCtx{bad: map[contract.Kind]string{s: "claude not on PATH"}}}
 	if err := l.tick(); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(lifted, []string{"fixed profile", "both profile"}) {
-		t.Errorf("lifted %v, want only the fixed kinds' profile pause", lifted)
+	want := []string{"both manual", "broken profile", "fail failing", "man manual"}
+	if got := pausesOf(g, "both", "broken", "fail", "fixed", "man"); !slices.Equal(got, want) {
+		t.Errorf("pauses left %v, want only the fixed kinds' profile pause lifted: %v", got, want)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.resumed", "effort.resumed"}) {
 		t.Fatalf("events = %v, want two effort.resumed", got)
 	}
-	if e := (*evs)[0]; e.Level != slog.LevelInfo || e.Attrs["cause"] != bd.PausedProfile || e.Attrs["bead"] != "fixed" {
+	if e := (*evs)[0]; e.Level != slog.LevelInfo || e.Attrs["cause"] != bd.PausedProfile || e.Attrs["bead"] != "both" {
 		t.Errorf("effort.resumed = %+v", e)
 	}
 }
@@ -1484,9 +1561,9 @@ func nix(t *testing.T, l *Loop, eval, build func(ctx context.Context, rev string
 	return func(r string) { main.Store(r) }, evals, builds
 }
 
-// idle stubs bd so the loop ticks with nothing ready.
-func idle(l *Loop) *Loop {
-	readyBeads = func() ([]bd.Bead, error) { return nil, nil }
+// idle empties the graph, so the loop ticks with nothing ready.
+func idle(g polls, l *Loop) *Loop {
+	g.Replace()
 	return l
 }
 
@@ -1501,11 +1578,40 @@ func buildEvents(evs []eventlogtest.Event) []eventlogtest.Event {
 	return out
 }
 
+// firstPoll's channel closes once the loop has read the ready list on g. Run reads
+// the watched binary's identity and runs the first checkUpgrade before it first polls,
+// so a closed channel means both are done. (The first State is no such sign: it is
+// reported before the identity is read.)
+func firstPoll(t *testing.T, g polls) <-chan struct{} {
+	first, quit := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(quit) })
+	go func() {
+		for g.Load() == 0 {
+			select {
+			case <-quit:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+		close(first)
+	}()
+	return first
+}
+
+// waitFor spins until cond holds; a loaded host only slows it, and go test's own
+// timeout is the backstop.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for !cond() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // stopAfterTicks runs l for a few ticks, then stops it.
 func stopAfterTicks(t *testing.T, l *Loop) {
 	t.Helper()
 	sig := make(chan os.Signal, 2)
-	errc, _ := run(l, sig)
+	errc, _ := run(t, l, sig)
 	time.Sleep(20 * time.Millisecond)
 	sig <- syscall.SIGTERM
 	if err := <-errc; err != nil {
@@ -1517,9 +1623,9 @@ func stopAfterTicks(t *testing.T, l *Loop) {
 // build, however the source's main moves (Spec FR22, ADR 0090 §4).
 func TestUnwatchedPinnedLoopNeverChecks(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	close(release)
-	setMain, evals, builds := nix(t, idle(l), newOutPath, noBuild)
+	setMain, evals, builds := nix(t, idle(g, l), newOutPath, noBuild)
 	l.Watch = false
 	setMain("r1")
 	var reads atomic.Int32
@@ -1534,9 +1640,9 @@ func TestUnwatchedPinnedLoopNeverChecks(t *testing.T) {
 // mainline moving (a land, a fetch) triggers no eval or build (Spec FR21).
 func TestWorkspaceMainlineMovingTriggersNothing(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	close(release)
-	_, evals, builds := nix(t, idle(l), newOutPath, noBuild)
+	_, evals, builds := nix(t, idle(g, l), newOutPath, noBuild)
 	mainRev = func(dir string) (string, error) {
 		if dir == l.CommonDir {
 			return "workspace-moved", nil
@@ -1555,12 +1661,12 @@ var noBuild = func(context.Context, string) (string, error) { return "", errors.
 // with no build and no event (ADR 0062 §2), and the loop doesn't re-eval.
 func TestUnchangedOutPathRewritesRev(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
-	setMain, evals, builds := nix(t, idle(l), func(context.Context, string) (string, error) { return "/nix/store/old-mugicrew", nil }, noBuild)
+	setMain, evals, builds := nix(t, idle(g, l), func(context.Context, string) (string, error) { return "/nix/store/old-mugicrew", nil }, noBuild)
 	setMain("r1")
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	if got := []State{<-states, <-states}; !reflect.DeepEqual(got, []State{{State: "on", Rev: "r0"}, {State: "on", Rev: "r1"}}) {
 		t.Fatalf("States = %+v; want on @r0, on @r1", got)
 	}
@@ -1582,15 +1688,15 @@ func TestUnchangedOutPathRewritesRev(t *testing.T) {
 // not retried until main moves (ADR 0062 §3).
 func TestFailedBuildIsStaleUntilMainMoves(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
 	stderr := strings.Repeat("error: long nix log line\n", 400) + "error: builder failed"
-	setMain, evals, builds := nix(t, idle(l),
+	setMain, evals, builds := nix(t, idle(g, l),
 		func(context.Context, string) (string, error) { return "/nix/store/new-mugicrew", nil },
 		func(context.Context, string) (string, error) { return "", errors.New(stderr) })
 	setMain("r1")
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	if got := []State{<-states, <-states}; !reflect.DeepEqual(got, []State{{State: "on", Rev: "r0"}, {State: "on", Rev: "r0", FailedRev: "r1"}}) {
 		t.Fatalf("States = %+v; want on @r0, on @r0 failed r1", got)
 	}
@@ -1625,12 +1731,12 @@ func TestFailedBuildIsStaleUntilMainMoves(t *testing.T) {
 // A failed eval is build.failed too, with no build.started (ADR 0062 §8).
 func TestFailedEvalIsBuildFailed(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
-	setMain, _, builds := nix(t, idle(l), func(context.Context, string) (string, error) { return "", errors.New("error: flake has no mugicrew") }, noBuild)
+	setMain, _, builds := nix(t, idle(g, l), func(context.Context, string) (string, error) { return "", errors.New("error: flake has no mugicrew") }, noBuild)
 	setMain("r1")
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	if got := []State{<-states, <-states}; !reflect.DeepEqual(got, []State{{State: "on", Rev: "r0"}, {State: "on", Rev: "r0", FailedRev: "r1"}}) {
 		t.Fatalf("States = %+v; want on @r0, on @r0 failed r1", got)
 	}
@@ -1647,7 +1753,8 @@ func TestFailedEvalIsBuildFailed(t *testing.T) {
 // build.failed follows.
 func TestBuildInFlightKeepsDispatchingAndStopCancelsIt(t *testing.T) {
 	evs := captureEvents(t)
-	l, b, started, release, _ := blockingLoop(t)
+	l, b, started, release, g := blockingLoop(t)
+	g.Mutate(b.ID, func(x *bd.Bead) { x.Status = "deferred" }) // not ready until the build is under way
 	inBuild, cancelled, never := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() { close(never) })
 	setMain, _, _ := nix(t, l,
@@ -1659,35 +1766,22 @@ func TestBuildInFlightKeepsDispatchingAndStopCancelsIt(t *testing.T) {
 			<-never // a nix child that never exits on its own
 			return "", ctx.Err()
 		})
-	var once atomic.Bool
-	readyBeads = func() ([]bd.Bead, error) { // ready only once the build is under way
+	go func() { // b turns ready once, when the build is under way
 		select {
 		case <-inBuild:
-			if once.CompareAndSwap(false, true) {
-				return []bd.Bead{b}, nil
-			}
-		default:
+			g.Mutate(b.ID, func(x *bd.Bead) { x.Status = "open" })
+		case <-never:
 		}
-		return nil, nil
-	}
+	}()
 	setMain("r1")
 	sig := make(chan os.Signal, 2)
-	errc, _ := run(l, sig)
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no effort dispatched while the build ran")
-	}
+	errc, _ := run(t, l, sig)
+	<-started
 	sig <- syscall.SIGTERM
 	<-cancelled
 	close(release)
-	select {
-	case err := <-errc:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run waited on the cancelled build")
+	if err := <-errc; err != nil {
+		t.Fatal(err)
 	}
 	if got := eventlogtest.Names(buildEvents(*evs)); !slices.Equal(got, []string{"build.started"}) {
 		t.Fatalf("build events = %v; want only build.started", got)
@@ -1715,9 +1809,12 @@ type result struct {
 }
 
 // runFull is run, keeping Run's *Restart.
-func runFull(l *Loop, sig <-chan os.Signal) (<-chan result, <-chan State) {
-	res, states := make(chan result, 1), make(chan State, 16)
+func runFull(t *testing.T, l *Loop, sig chan os.Signal) (<-chan result, <-chan State) {
+	t.Helper()
+	res, states, done := make(chan result, 1), make(chan State, 16), make(chan struct{})
+	stopAtEnd(t, sig, states, done)
 	go func() {
+		defer close(done)
 		r, err := l.Run(sig, func(s State) { states <- s })
 		res <- result{r, err}
 	}()
@@ -1734,22 +1831,17 @@ func newOutPath(context.Context, string) (string, error) { return "/nix/store/ne
 // build.started, build.done, loop.draining restart_to=r1 (ADR 0062 §4–5).
 func TestMainMovingMidBuildRestartsOntoFirst(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
 	var setMain func(string)
-	setMain, evals, builds := nix(t, idle(l), newOutPath, func(_ context.Context, rev string) (string, error) {
+	setMain, evals, builds := nix(t, idle(g, l), newOutPath, func(_ context.Context, rev string) (string, error) {
 		setMain("r2") // main moves again while r1 builds
 		time.Sleep(20 * time.Millisecond)
 		return newBin, nil
 	})
 	setMain("r1")
-	res, states := runFull(l, make(chan os.Signal, 2))
-	var got result
-	select {
-	case got = <-res:
-	case <-time.After(2 * time.Second):
-		t.Fatal("an idle restart drain did not return")
-	}
+	res, states := runFull(t, l, make(chan os.Signal, 2))
+	got := <-res
 	if got.err != nil || !reflect.DeepEqual(got.r, &Restart{Rev: "r1", Bin: newBin}) {
 		t.Fatalf("Run = %+v, %v; want Restart{r1 %s}", got.r, got.err, newBin)
 	}
@@ -1787,7 +1879,7 @@ func restartDraining(t *testing.T) (l *Loop, b bd.Bead, sig chan os.Signal, res 
 	})
 	setMain("r1")
 	sig = make(chan os.Signal, 2)
-	res, states = runFull(l, sig)
+	res, states = runFull(t, l, sig)
 	<-started
 	close(dispatched)
 	want := State{State: "draining", Inflight: []bd.Bead{b}, Rev: "r0", RestartTo: "r1"}
@@ -1846,19 +1938,28 @@ func TestStopDuringRestartDrain(t *testing.T) {
 	}
 }
 
-// stubStragglers restores the tick's listing, show, close and claim seams after
-// the test and lists open as the tick's open listing (and ready as its ready).
-func stubStragglers(t *testing.T, ready, open []bd.Bead) {
+// stubStragglers seeds the tick's graph: every bead in beads, as the fake's Ready and open
+// listings then derive them. It returns the fake, whose end state the sweep's closes are read from.
+func stubStragglers(t *testing.T, beads ...bd.Bead) *bdtest.Fake {
 	t.Helper()
-	oReady, oIP, oOpen, oShow, oClose, oClaim := readyBeads, inProgressBeads, openBeads, showBead, forceCloseBeads, claimBead
-	oGate, oSup := gateTargets, closeBead
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, openBeads, showBead, forceCloseBeads, claimBead = oReady, oIP, oOpen, oShow, oClose, oClaim
-		gateTargets, closeBead = oGate, oSup
-	})
-	readyBeads = func() ([]bd.Bead, error) { return ready, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
-	openBeads = func() ([]bd.Bead, error) { return open, nil }
+	oClaim := claimBead
+	t.Cleanup(func() { claimBead = oClaim })
+	return bdtest.New(t, beads...)
+}
+
+// obsoleteCP is a Checkpoint the sweep closed obsolete, with reason.
+func obsoleteCP(reason string) bd.Bead {
+	return bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "closed", CloseReason: reason}
+}
+
+// callsTo counts the fake's calls whose verb is one of verbs.
+func callsTo(g *bdtest.Fake, verbs ...string) (n int) {
+	for _, c := range g.Calls() {
+		if v, _, _ := strings.Cut(c, " "); slices.Contains(verbs, v) {
+			n++
+		}
+	}
+	return n
 }
 
 // Every listed child of an obsolete:-closed Checkpoint (open Critique, Approval,
@@ -1868,15 +1969,9 @@ func TestTickRetiresStragglersOfObsoleteCheckpoint(t *testing.T) {
 	critique := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "open", Parent: "ws-cp"}
 	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp"}
 	draft := bd.Bead{ID: "ws-draft", Kind: contract.KindCritique, Status: "deferred", Parent: "ws-cp"}
-	stubStragglers(t, []bd.Bead{critique, approval}, []bd.Bead{critique, approval, draft})
-	evs := captureEvents(t)
 	reason := bd.ObsoleteReason + " Spec ws-s superseded"
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "closed", CloseReason: reason}, nil
-	}
-	var closed []string
-	var gotReason string
-	forceCloseBeads = func(ids []string, r string) error { closed, gotReason = ids, r; return nil }
+	g := stubStragglers(t, obsoleteCP(reason), critique, approval, draft)
+	evs := captureEvents(t)
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		t.Errorf("claimed straggler %s", b.ID)
 		return nil, errors.New("no")
@@ -1886,8 +1981,10 @@ func TestTickRetiresStragglersOfObsoleteCheckpoint(t *testing.T) {
 	if err := (&Loop{Crew: crew}).tick(); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"ws-crit", "ws-appr", "ws-draft"}; !reflect.DeepEqual(closed, want) || gotReason != reason {
-		t.Errorf("force-closed %v with %q, want %v with %q", closed, gotReason, want, reason)
+	for _, id := range []string{"ws-crit", "ws-appr", "ws-draft"} {
+		if got := g.Bead(id); got.Status != "closed" || got.CloseReason != reason {
+			t.Errorf("%s = %s %q, want closed with %q", id, got.Status, got.CloseReason, reason)
+		}
 	}
 	var hits []eventlogtest.Event
 	for _, e := range *evs {
@@ -1905,30 +2002,27 @@ func TestTickRetiresStragglersOfObsoleteCheckpoint(t *testing.T) {
 func TestTickSparesMRWatchOfObsoleteCheckpoint(t *testing.T) {
 	critique := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "open", Parent: "ws-cp"}
 	watch := bd.Bead{ID: "ws-watch", Kind: contract.KindMRWatch, Status: "open", Parent: "ws-cp"}
-	stubStragglers(t, []bd.Bead{critique}, []bd.Bead{critique, watch})
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "closed", CloseReason: bd.ObsoleteReason + " x"}, nil
-	}
-	var closed []string
-	forceCloseBeads = func(ids []string, _ string) error { closed = ids; return nil }
+	g := stubStragglers(t, obsoleteCP(bd.ObsoleteReason+" x"), critique, watch)
 	if err := (&Loop{Crew: map[string]contract.Crewmate{ownerOf(critique): idleCrew{}}}).tick(); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"ws-crit"}; !reflect.DeepEqual(closed, want) {
-		t.Errorf("force-closed %v, want %v", closed, want)
+	if got := g.Bead("ws-crit").Status; got != "closed" {
+		t.Errorf("ws-crit = %s, want closed", got)
+	}
+	if got := g.Bead("ws-watch").Status; got != "open" {
+		t.Errorf("ws-watch = %s, want the open Watch spared", got)
 	}
 }
 
 // A child of a land-closed Checkpoint is left alone (Spec FR17).
 func TestTickLeavesChildOfLandedCheckpoint(t *testing.T) {
 	kid := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "deferred", Parent: "ws-cp"}
-	stubStragglers(t, nil, []bd.Bead{kid})
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "closed", CloseReason: "landed"}, nil
-	}
-	forceCloseBeads = func(ids []string, _ string) error { t.Errorf("force-closed %v", ids); return nil }
+	g := stubStragglers(t, obsoleteCP("landed"), kid)
 	if err := (&Loop{}).tick(); err != nil {
 		t.Fatal(err)
+	}
+	if got := g.Bead("ws-crit").Status; got != "deferred" {
+		t.Errorf("ws-crit = %s, want deferred, left alone", got)
 	}
 }
 
@@ -1936,24 +2030,22 @@ func TestTickLeavesChildOfLandedCheckpoint(t *testing.T) {
 func TestTickQuietMakesNoStragglerReads(t *testing.T) {
 	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "in_progress"}
 	kid := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "deferred", Parent: "ws-cp"}
-	stubStragglers(t, nil, []bd.Bead{cp, kid})
-	showBead = func(id string) (bd.Bead, error) { t.Errorf("read %s", id); return bd.Bead{}, nil }
-	forceCloseBeads = func(ids []string, _ string) error { t.Errorf("force-closed %v", ids); return nil }
+	g := stubStragglers(t, cp, kid)
 	if err := (&Loop{}).tick(); err != nil {
 		t.Fatal(err)
+	}
+	if n := callsTo(g, "Show", "Close"); n != 0 {
+		t.Errorf("a quiet tick made %d show or close calls: %v", n, g.Calls())
 	}
 }
 
 // A backstop bd error fails the tick and dispatches nothing (Spec FR16).
 func TestTickFailsOnStragglerError(t *testing.T) {
-	r := bd.Bead{ID: "mc-r", Kind: contract.KindResearch}
+	r := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open"}
 	kid := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "deferred", Parent: "ws-cp"}
-	stubStragglers(t, []bd.Bead{r}, []bd.Bead{r, kid})
+	g := stubStragglers(t, obsoleteCP(bd.ObsoleteReason+" x"), r, kid)
 	boom := errors.New("bd close: boom")
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Status: "closed", CloseReason: bd.ObsoleteReason + " x"}, nil
-	}
-	forceCloseBeads = func([]string, string) error { return boom }
+	g.FailOn("Show", "ws-cp", boom)
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		t.Errorf("claimed %s past a failed backstop", b.ID)
 		return nil, errors.New("no")
@@ -1963,17 +2055,32 @@ func TestTickFailsOnStragglerError(t *testing.T) {
 	}
 }
 
+// A failed force close of the stragglers fails the tick too, and nothing is claimed.
+func TestTickFailsOnStragglerCloseError(t *testing.T) {
+	r := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open"}
+	kid := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "deferred", Parent: "ws-cp"}
+	g := stubStragglers(t, obsoleteCP(bd.ObsoleteReason+" x"), r, kid)
+	boom := errors.New("bd close: boom")
+	g.FailOn("Close", "ws-crit", boom)
+	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
+		t.Errorf("claimed %s past a failed backstop", b.ID)
+		return nil, errors.New("no")
+	}
+	if err := (&Loop{Crew: map[string]contract.Crewmate{ownerOf(r): idleCrew{}}}).tick(); !errors.Is(err, boom) {
+		t.Errorf("tick = %v, want the backstop error", err)
+	}
+	if got := g.Bead("ws-crit").Status; got != "deferred" {
+		t.Errorf("ws-crit = %s, want deferred after the failed close", got)
+	}
+}
+
 // A live pivot whose only gate target is closed is closed superseded:, naming
 // the Checkpoint, with a Warn sweep.straggler (Spec FR13/15, D4).
 func TestTickSupersedesPivotGatingClosedCheckpoint(t *testing.T) {
 	pivot := bd.Bead{ID: "ws-pv", Kind: contract.KindPivot, Status: "open"}
-	stubStragglers(t, []bd.Bead{pivot}, []bd.Bead{pivot})
+	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "closed", BlockedBy: []string{"ws-pv"}}
+	g := stubStragglers(t, pivot, cp)
 	evs := captureEvents(t)
-	gateTargets = func(id string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "closed"}}, nil
-	}
-	var closed, reason string
-	closeBead = func(id, r string) error { closed, reason = id, r; return nil }
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		t.Errorf("claimed straggler %s", b.ID)
 		return nil, errors.New("no")
@@ -1981,8 +2088,8 @@ func TestTickSupersedesPivotGatingClosedCheckpoint(t *testing.T) {
 	if err := (&Loop{Crew: map[string]contract.Crewmate{ownerOf(pivot): idleCrew{}}}).tick(); err != nil {
 		t.Fatal(err)
 	}
-	if closed != "ws-pv" || !strings.HasPrefix(reason, "superseded:") || !strings.Contains(reason, "ws-cp") {
-		t.Errorf("closed %q with %q, want ws-pv superseded: naming ws-cp", closed, reason)
+	if got := g.Bead("ws-pv"); got.Status != "closed" || !strings.HasPrefix(got.CloseReason, "superseded:") || !strings.Contains(got.CloseReason, "ws-cp") {
+		t.Errorf("ws-pv = %s %q, want closed superseded: naming ws-cp", got.Status, got.CloseReason)
 	}
 	var hits int
 	for _, e := range *evs {
@@ -1998,11 +2105,12 @@ func TestTickSupersedesPivotGatingClosedCheckpoint(t *testing.T) {
 // An orphan pivot (no gate target) is left alone (Spec D6).
 func TestTickLeavesOrphanPivot(t *testing.T) {
 	pivot := bd.Bead{ID: "ws-pv", Kind: contract.KindPivot, Status: "open"}
-	stubStragglers(t, nil, []bd.Bead{pivot})
-	gateTargets = func(string) ([]bd.Bead, error) { return nil, nil }
-	closeBead = func(id, _ string) error { t.Errorf("closed orphan %s", id); return nil }
+	g := stubStragglers(t, pivot)
 	if err := (&Loop{}).tick(); err != nil {
 		t.Fatal(err)
+	}
+	if got := g.Bead("ws-pv").Status; got != "open" {
+		t.Errorf("ws-pv = %s, want the orphan left open", got)
 	}
 }
 
@@ -2010,21 +2118,25 @@ func TestTickLeavesOrphanPivot(t *testing.T) {
 func TestTickLiveGatedPivotMakesNoTargetRead(t *testing.T) {
 	pivot := bd.Bead{ID: "ws-pv", Kind: contract.KindPivot, Status: "open"}
 	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", BlockedBy: []string{"ws-pv"}}
-	stubStragglers(t, nil, []bd.Bead{cp, pivot})
-	gateTargets = func(id string) ([]bd.Bead, error) { t.Errorf("read gate targets of %s", id); return nil, nil }
-	closeBead = func(id, _ string) error { t.Errorf("closed %s", id); return nil }
+	g := stubStragglers(t, cp, pivot)
 	if err := (&Loop{}).tick(); err != nil {
 		t.Fatal(err)
+	}
+	if i := g.CallIndex(func(c string) bool { return c == "Edges ws-pv" }); i >= 0 {
+		t.Errorf("read the gate targets of a live gated pivot: %v", g.Calls())
+	}
+	if got := g.Bead("ws-pv").Status; got != "open" {
+		t.Errorf("ws-pv = %s, want open", got)
 	}
 }
 
 // A bd error reading gate targets fails the tick and dispatches nothing (FR16).
 func TestTickFailsOnGateTargetError(t *testing.T) {
-	r := bd.Bead{ID: "mc-r", Kind: contract.KindResearch}
+	r := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open"}
 	pivot := bd.Bead{ID: "ws-pv", Kind: contract.KindPivot, Status: "open"}
-	stubStragglers(t, []bd.Bead{r}, []bd.Bead{r, pivot})
+	g := stubStragglers(t, r, pivot)
 	boom := errors.New("bd dep list: boom")
-	gateTargets = func(string) ([]bd.Bead, error) { return nil, boom }
+	g.FailOn("Edges", "ws-pv", boom)
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		t.Errorf("claimed %s past a failed backstop", b.ID)
 		return nil, errors.New("no")
@@ -2041,7 +2153,7 @@ func TestDispatchHoldsEffortLockUntilGoroutineEnds(t *testing.T) {
 	l, b, started, release, _ := blockingLoop(t)
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) { return liveness.Acquire(b.ID) }
 	sig := make(chan os.Signal, 2)
-	errc, _ := run(l, sig)
+	errc, _ := run(t, l, sig)
 	<-started
 	if !liveness.Held(b.ID) {
 		t.Error("claimed bead reads dead while its effort runs")
@@ -2061,14 +2173,12 @@ func TestDispatchHoldsEffortLockUntilGoroutineEnds(t *testing.T) {
 // lifts the hold next tick, logging effort.resumed {cause context} (ADR 0158).
 func TestPauseContexts(t *testing.T) {
 	evs := captureEvents(t)
-	oDecl, oPause, oUn := declaredContexts, pauseBead, unpauseBead
-	t.Cleanup(func() { declaredContexts, pauseBead, unpauseBead = oDecl, oPause, oUn })
+	oDecl := declaredContexts
+	t.Cleanup(func() { declaredContexts = oDecl })
 	var reads int
 	var declared map[string]string
 	declaredContexts = func(string) map[string]string { reads++; return declared }
-	var acts []string
-	pauseBead = func(id, cause string) error { acts = append(acts, "pause "+id+" "+cause); return nil }
-	unpauseBead = func(id, cause string) error { acts = append(acts, "unpause "+id+" "+cause); return nil }
+	g := bdtest.New(t)
 	ctxp := func(id, label string, paused bool) bd.Bead {
 		b := bd.Bead{ID: id, Status: "open", Labels: []string{"kind:checkpoint"}}
 		if label != "" {
@@ -2077,12 +2187,13 @@ func TestPauseContexts(t *testing.T) {
 		if paused {
 			b.Labels = append(b.Labels, "paused:context")
 		}
+		g.Seed(b)
 		return b
 	}
 
 	// No context: label anywhere: no config read, no write.
 	pauseContexts([]bd.Bead{ctxp("plain", "", false)})
-	if reads != 0 || len(acts) != 0 {
+	if acts := writesSince(g, 0); reads != 0 || len(acts) != 0 {
 		t.Fatalf("no-label tick: reads=%d acts=%v", reads, acts)
 	}
 
@@ -2090,17 +2201,23 @@ func TestPauseContexts(t *testing.T) {
 	declared = map[string]string{"app": "apps/x"}
 	held := ctxp("held", "gone", true)
 	pauseContexts([]bd.Bead{ctxp("bad", "gone", false), ctxp("ok", "app", false), held}, []bd.Bead{held})
-	if !slices.Equal(acts, []string{"pause bad context"}) || reads != 1 {
+	if acts := writesSince(g, 0); !slices.Equal(acts, []string{"pause bad"}) || reads != 1 {
 		t.Fatalf("undeclared: acts=%v reads=%d", acts, reads)
+	}
+	if got := pausesOf(g, "bad", "ok", "held"); !slices.Equal(got, []string{"bad context", "held context"}) {
+		t.Fatalf("pauses = %v, want bad paused:context and held's kept", got)
 	}
 
 	// The three fixes each lift the hold.
-	acts = nil
+	from := len(g.Calls())
 	pauseContexts([]bd.Bead{ctxp("relabelled", "app", true), ctxp("unlabelled", "", true)})
 	declared = map[string]string{"gone": "apps/y"}
 	pauseContexts([]bd.Bead{ctxp("declared", "gone", true)})
-	if want := []string{"unpause relabelled context", "unpause unlabelled context", "unpause declared context"}; !slices.Equal(acts, want) {
-		t.Errorf("lifted %v, want %v", acts, want)
+	if want := []string{"unpause relabelled", "unpause unlabelled", "unpause declared"}; !slices.Equal(writesSince(g, from), want) {
+		t.Errorf("lifted %v, want %v", writesSince(g, from), want)
+	}
+	if got := pausesOf(g, "relabelled", "unlabelled", "declared"); len(got) != 0 {
+		t.Errorf("pauses left %v, want the three holds lifted", got)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"effort.resumed", "effort.resumed", "effort.resumed"}) {
 		t.Fatalf("events = %v", got)
@@ -2123,26 +2240,19 @@ func TestCandidatesSkipContextPausedChildren(t *testing.T) {
 // The tick that first holds an undeclared-context container makes the hold
 // effective at once: neither the container nor its AFK child is claimed (FR 30).
 func TestTickContextHoldIsEffectiveSameTick(t *testing.T) {
-	oReady, oIP, oOpen, oClaim, oDecl, oPause := readyBeads, inProgressBeads, openBeads, claimBead, declaredContexts, pauseBead
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, openBeads, claimBead, declaredContexts, pauseBead = oReady, oIP, oOpen, oClaim, oDecl, oPause
-	})
+	oClaim, oDecl := claimBead, declaredContexts
+	t.Cleanup(func() { claimBead, declaredContexts = oClaim, oDecl })
 	cp := bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open", Labels: []string{"context:gone"}}
 	kid := bd.Bead{ID: "kid", Kind: contract.KindResearch, Status: "open", Description: "Destination: x", Parent: "cp"}
-	ready := []bd.Bead{cp, kid}
-	readyBeads = func() ([]bd.Bead, error) { return slices.Clone(ready), nil }
-	openBeads = func() ([]bd.Bead, error) { return slices.Clone(ready), nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	g := bdtest.New(t, cp, kid)
 	declaredContexts = func(string) map[string]string { return map[string]string{} }
-	var paused []string
-	pauseBead = func(id, cause string) error { paused = append(paused, id+" "+cause); return nil }
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) { t.Errorf("claimed %s", b.ID); return nil, nil }
 
 	if err := (&Loop{}).tick(); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(paused, []string{"cp context"}) {
-		t.Errorf("paused %v, want the container held", paused)
+	if got := pausesOf(g, "cp", "kid"); !slices.Equal(got, []string{"cp context"}) {
+		t.Errorf("paused %v, want the container held", got)
 	}
 }
 
@@ -2151,22 +2261,19 @@ func TestTickContextHoldIsEffectiveSameTick(t *testing.T) {
 // the loop logs loop.resumed {cause limit}, writes on and dispatches in that same
 // tick (Spec D5).
 func TestLimitedEffortHoldsDispatchUntilReset(t *testing.T) {
+	g := seedParents(t, bd.Bead{Parent: "mc-c"})
+	notLanded(t)
 	evs := captureEvents(t)
-	oReady, oIP, oClaim, oRun, oUn, oHeld, oNow := readyBeads, inProgressBeads, claimBead, runEffort, unpauseBead, foreignHeld, now
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, claimBead, runEffort, unpauseBead, foreignHeld, now = oReady, oIP, oClaim, oRun, oUn, oHeld, oNow
-	})
+	oClaim, oRun, oHeld, oNow := claimBead, runEffort, foreignHeld, now
+	t.Cleanup(func() { claimBead, runEffort, foreignHeld, now = oClaim, oRun, oHeld, oNow })
 	t0 := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	clock := t0
 	now = func() time.Time { return clock }
-	freed := bd.Bead{ID: "free", Kind: contract.KindChartConflict, Parent: "mc-c", Labels: []string{"paused:" + bd.PausedForeignHold}}
+	freed := bd.Bead{ID: "free", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c", Labels: []string{"paused:" + bd.PausedForeignHold}}
 	work := bd.Bead{ID: "r", Kind: contract.KindChartConflict, Status: "open", Parent: "mc-c"}
-	readyBeads = func() ([]bd.Bead, error) { return []bd.Bead{freed, work}, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	g.Seed(freed, work)
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
 	foreignHeld = func(bd.Bead, dispatch.InflightFunc) (string, bool, error) { return "chart/mc-c", false, nil }
-	var lifted []string
-	unpauseBead = func(id, _ string) error { lifted = append(lifted, id); return nil }
 	runs := 0
 	var limit *contract.Limit
 	runEffort = func(contract.Ctx, contract.Crewmate, bd.Bead, io.Writer, string, dispatch.InflightFunc) (dispatch.Outcome, error) {
@@ -2178,13 +2285,22 @@ func TestLimitedEffortHoldsDispatchUntilReset(t *testing.T) {
 	}
 	var states []State
 	l := &Loop{Crew: map[string]contract.Crewmate{"nami": nil}, onState: func(s State) { states = append(states, s) }}
+	var lifted []string // the beads the last tick lifted a hold off
 	tick := func(at time.Duration) {
 		t.Helper()
 		clock = t0.Add(at)
+		g.Seed(freed) // held again, so each tick has a hold to lift
+		from := len(g.Calls())
 		if err := l.tick(); err != nil {
 			t.Fatal(err)
 		}
 		l.wg.Wait()
+		lifted = nil
+		for _, w := range writesSince(g, from) {
+			if id, ok := strings.CutPrefix(w, "unpause "); ok {
+				lifted = append(lifted, id)
+			}
+		}
 	}
 
 	limit = &contract.Limit{ResetsAt: t0.Add(10 * time.Minute), Source: "message"}
@@ -2192,7 +2308,6 @@ func TestLimitedEffortHoldsDispatchUntilReset(t *testing.T) {
 	if last := states[len(states)-1]; runs != 1 || last.State != looplock.Limited || !last.ResetsAt.Equal(limit.ResetsAt) || last.LimitSource != "message" {
 		t.Fatalf("runs = %d, last state = %+v; want one run and a limited State at the reset", runs, last)
 	}
-	lifted = nil
 	tick(5 * time.Minute)
 	if runs != 1 || !slices.Equal(lifted, []string{"free"}) {
 		t.Fatalf("held tick: runs = %d, lifted = %v; want no dispatch with housekeeping still running", runs, lifted)
@@ -2232,14 +2347,15 @@ func TestLimitedEffortHoldsDispatchUntilReset(t *testing.T) {
 }
 
 func TestLimitedHoldDispatchesOnlyMechanicalCandidates(t *testing.T) {
-	oReady, oIP, oClaim, oRun, oNow := readyBeads, inProgressBeads, claimBead, runEffort, now
-	t.Cleanup(func() { readyBeads, inProgressBeads, claimBead, runEffort, now = oReady, oIP, oClaim, oRun, oNow })
+	g := seedParents(t, bd.Bead{Parent: "mc-c"})
+	notLanded(t)
+	oClaim, oRun, oNow := claimBead, runEffort, now
+	t.Cleanup(func() { claimBead, runEffort, now = oClaim, oRun, oNow })
 	t0 := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	now = func() time.Time { return t0 }
 	landing := bd.Bead{ID: "land", Kind: contract.KindLanding, Status: "open", Parent: "mc-c"}
 	build := bd.Bead{ID: "build", Kind: contract.KindBuild, Status: "open", Parent: "mc-c"}
-	readyBeads = func() ([]bd.Bead, error) { return []bd.Bead{landing, build}, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	g.Seed(landing, build)
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
 	var ran []string
 	runEffort = func(_ contract.Ctx, _ contract.Crewmate, b bd.Bead, _ io.Writer, _ string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
@@ -2263,8 +2379,9 @@ func TestLimitedHoldDispatchesOnlyMechanicalCandidates(t *testing.T) {
 // candidates than the pool, the first limited return re-holds and later ticks
 // dispatch no claude candidates until the new reset + 1m (Spec FR 19).
 func TestEarlyResumeCostsAtMostOnePoolOfLimitedEfforts(t *testing.T) {
-	oReady, oIP, oClaim, oRun, oNow := readyBeads, inProgressBeads, claimBead, runEffort, now
-	t.Cleanup(func() { readyBeads, inProgressBeads, claimBead, runEffort, now = oReady, oIP, oClaim, oRun, oNow })
+	notLanded(t)
+	oClaim, oRun, oNow := claimBead, runEffort, now
+	t.Cleanup(func() { claimBead, runEffort, now = oClaim, oRun, oNow })
 	t0 := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	clock := t0
 	now = func() time.Time { return clock }
@@ -2272,8 +2389,7 @@ func TestEarlyResumeCostsAtMostOnePoolOfLimitedEfforts(t *testing.T) {
 	for i := range Pool(".") + 2 {
 		cands = append(cands, bd.Bead{ID: fmt.Sprintf("r%d", i), Kind: contract.KindChartConflict, Status: "open", Parent: fmt.Sprintf("mc-c%d", i)})
 	}
-	readyBeads = func() ([]bd.Bead, error) { return slices.Clone(cands), nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	seedParents(t, cands...).Seed(cands...)
 	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
 	var mu sync.Mutex
 	runs := 0
@@ -2313,15 +2429,13 @@ func TestEarlyResumeCostsAtMostOnePoolOfLimitedEfforts(t *testing.T) {
 // paused:context, and the hold lifts when the stamp matches again (ADR 0167); a
 // Workspace with no stamped bead reads no repo table.
 func TestPauseContextsHoldsRepoStampDrift(t *testing.T) {
-	oDecl, oRepos, oPause, oUn := declaredContexts, declaredRepos, pauseBead, unpauseBead
-	t.Cleanup(func() { declaredContexts, declaredRepos, pauseBead, unpauseBead = oDecl, oRepos, oPause, oUn })
+	oDecl, oRepos := declaredContexts, declaredRepos
+	t.Cleanup(func() { declaredContexts, declaredRepos = oDecl, oRepos })
 	declaredContexts = func(string) map[string]string { return map[string]string{"x": "vendor/x"} }
 	var reads int
 	live := map[string]string{"x": "vendor/x"}
 	declaredRepos = func() map[string]string { reads++; return live }
-	var acts []string
-	pauseBead = func(id, cause string) error { acts = append(acts, "pause "+id); return nil }
-	unpauseBead = func(id, cause string) error { acts = append(acts, "unpause "+id); return nil }
+	g := bdtest.New(t)
 	cp := func(id, stamp string, paused bool) bd.Bead {
 		b := bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "open", Labels: []string{"kind:checkpoint", "context:x"}}
 		if stamp != "" {
@@ -2330,6 +2444,7 @@ func TestPauseContextsHoldsRepoStampDrift(t *testing.T) {
 		if paused {
 			b.Labels = append(b.Labels, "paused:context")
 		}
+		g.Seed(b)
 		return b
 	}
 
@@ -2337,13 +2452,17 @@ func TestPauseContextsHoldsRepoStampDrift(t *testing.T) {
 	t.Cleanup(func() { rootHasBranch = oRoot })
 	rootHasBranch = func(string) bool { return false }
 	pauseContexts([]bd.Bead{cp("unstamped", "", false)})
-	if reads != 1 || len(acts) != 0 { // an unstamped labelled container reads the repo table; no root branch, no hold
+	if acts := writesSince(g, 0); reads != 1 || len(acts) != 0 { // an unstamped labelled container reads the repo table; no root branch, no hold
 		t.Fatalf("unstamped tick: reads=%d acts=%v", reads, acts)
 	}
 	reads = 0
+	from := len(g.Calls())
 	pauseContexts([]bd.Bead{cp("same", "vendor/x", false), cp("moved", "vendor/old", false), cp("back", "vendor/x", true)})
-	if want := []string{"pause moved", "unpause back"}; !slices.Equal(acts, want) || reads != 1 {
-		t.Errorf("acts = %v reads = %d, want %v and one read", acts, reads, want)
+	if want := []string{"pause moved", "unpause back"}; !slices.Equal(writesSince(g, from), want) || reads != 1 {
+		t.Errorf("acts = %v reads = %d, want %v and one read", writesSince(g, from), reads, want)
+	}
+	if got := pausesOf(g, "same", "moved", "back"); !slices.Equal(got, []string{"moved context"}) {
+		t.Errorf("pauses = %v, want only moved held", got)
 	}
 }
 
@@ -2351,24 +2470,25 @@ func TestPauseContextsHoldsRepoStampDrift(t *testing.T) {
 // (Checkpoint or Chart); the hold lifts on removing the label or on a stamp; no root
 // branch (Zoro's stamp window) holds nothing; path = and no-context cost no git read.
 func TestPauseContextsHoldsRelabelledUnstampedContainer(t *testing.T) {
-	oDecl, oRepos, oPause, oUn, oRoot := declaredContexts, declaredRepos, pauseBead, unpauseBead, rootHasBranch
-	t.Cleanup(func() {
-		declaredContexts, declaredRepos, pauseBead, unpauseBead, rootHasBranch = oDecl, oRepos, oPause, oUn, oRoot
-	})
+	oDecl, oRepos, oRoot := declaredContexts, declaredRepos, rootHasBranch
+	t.Cleanup(func() { declaredContexts, declaredRepos, rootHasBranch = oDecl, oRepos, oRoot })
 	declaredContexts = func(string) map[string]string { return map[string]string{"x": "vendor/x", "p": "apps/p"} }
 	declaredRepos = func() map[string]string { return map[string]string{"x": "vendor/x"} }
 	var probes []string
 	inRoot := true
 	rootHasBranch = func(b string) bool { probes = append(probes, b); return inRoot }
+	g := bdtest.New(t)
 	var acts []string
-	pauseBead = func(id, cause string) error { acts = append(acts, "pause "+id); return nil }
-	unpauseBead = func(id, cause string) error { acts = append(acts, "unpause "+id); return nil }
 	mk := func(id, kind string, extra ...string) bd.Bead {
-		return bd.Bead{ID: id, Kind: contract.Kind(kind), Status: "open", Labels: append([]string{"kind:" + kind}, extra...)}
+		b := bd.Bead{ID: id, Kind: contract.Kind(kind), Status: "open", Labels: append([]string{"kind:" + kind}, extra...)}
+		g.Seed(b)
+		return b
 	}
 	run := func(bs ...bd.Bead) {
-		acts, probes = nil, nil
+		from := len(g.Calls())
+		probes = nil
 		pauseContexts(bs)
+		acts = writesSince(g, from)
 	}
 
 	run(mk("cp", "checkpoint", "context:x"), mk("ch", "chart", "context:x"))
@@ -2455,11 +2575,10 @@ func TestLandedNestedContainerIsSeenInTheChild(t *testing.T) {
 	landedBase = func(string) (string, error) {
 		return "", fmt.Errorf("not on the Workspace's main: %w", git.ErrNotLanded)
 	}
-	oKids := listChildren
-	t.Cleanup(func() { listChildren = oKids })
-	listChildren = func(id string) ([]bd.Bead, error) { // an open Landing, no conflict or critique
-		return []bd.Bead{{ID: "ld", Kind: contract.KindLanding, Status: "open", Parent: id}}, nil
-	}
+	// each container has an open Landing, no conflict or critique
+	bdtest.New(t,
+		bd.Bead{ID: "ld-ch", Kind: contract.KindLanding, Status: "open", Parent: "ch1"},
+		bd.Bead{ID: "ld-cp", Kind: contract.KindLanding, Status: "open", Parent: "cp1"})
 	labels := []string{"context:child"}
 
 	chart := bd.Bead{ID: "ch1", Kind: contract.KindChart, Status: "open", Labels: labels}
@@ -2477,6 +2596,18 @@ func TestLandedNestedContainerIsSeenInTheChild(t *testing.T) {
 	}
 }
 
+// foreignHoldGraph gives HoldForeign's unlocked read a graph holding beads and its land lock a
+// scratch repo; the create itself stays the test's bd.SpawnBlockingErrand stub.
+func foreignHoldGraph(t *testing.T, beads ...bd.Bead) {
+	t.Helper()
+	dir := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	t.Chdir(dir)
+	bdtest.New(t, beads...)
+}
+
 // One container whose trailer another Bead Graph landed is skipped, not a tick failure:
 // the other ready bead is still a candidate (FR 42, ADR 0187).
 func TestCandidatesSkipForeignLandedContainer(t *testing.T) {
@@ -2487,10 +2618,11 @@ func TestCandidatesSkipForeignLandedContainer(t *testing.T) {
 	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Description: body}
 	chart := bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open", Description: body}
 	other := bd.Bead{ID: "ws-other", Kind: contract.KindResearch, Status: "open", Description: body}
+	foreignHoldGraph(t, cp, chart, other)
 	oErrand := bd.SpawnBlockingErrand
 	t.Cleanup(func() { bd.SpawnBlockingErrand = oErrand })
 	var held []string
-	bd.SpawnBlockingErrand = func(container, key, _, _, _ string) (string, bool, error) {
+	bd.SpawnBlockingErrand = func(container, key, _, _, _ string, _ bd.Serializer) (string, bool, error) {
 		held = append(held, container+" "+strings.TrimSpace(key))
 		return "t", true, nil
 	}
@@ -2511,10 +2643,11 @@ func TestCandidatesForeignHoldErrandErrorFailsTick(t *testing.T) {
 	stubLoopReads(t)
 	foreign := &git.ForeignLanding{Trailer: "Checkpoint: ws-cp", Ours: "a", Theirs: "b", Sha: "f00d"}
 	landedBase = func(string) (string, error) { return "", foreign }
+	foreignHoldGraph(t, bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open"})
 	oErrand := bd.SpawnBlockingErrand
 	t.Cleanup(func() { bd.SpawnBlockingErrand = oErrand })
 	boom := errors.New("bd down")
-	bd.SpawnBlockingErrand = func(_, _, _, _, _ string) (string, bool, error) { return "", false, boom }
+	bd.SpawnBlockingErrand = func(_, _, _, _, _ string, _ bd.Serializer) (string, bool, error) { return "", false, boom }
 	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Description: "Destination: ship it"}
 	if _, err := (&Loop{}).candidates([]bd.Bead{cp}, nil); !errors.Is(err, boom) {
 		t.Errorf("candidates err = %v, want the Errand-filing error", err)
@@ -2529,7 +2662,7 @@ func TestStopWindowDebouncesDuplicate(t *testing.T) {
 	captureEvents(t)
 	l, _, started, release, _ := blockingLoop(t)
 	sig := make(chan os.Signal, 3)
-	errc, _ := run(l, sig)
+	errc, _ := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGINT
 	sig <- syscall.SIGINT // duplicate inside the window
@@ -2549,6 +2682,7 @@ func TestStopWindowDebouncesDuplicate(t *testing.T) {
 // A latch is a candidate only when due: unstamped, or last checked over JiraPoll
 // ago. Non-latch AFK leaves ignore the stamps (Spec mc-8ymw.9 D5).
 func TestCandidatesLatchDueOnlyAfterInterval(t *testing.T) {
+	seedParents(t, bd.Bead{Parent: "mc-c"})
 	oNow := now
 	t.Cleanup(func() { now = oNow })
 	t0 := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
@@ -2581,13 +2715,15 @@ func TestCandidatesLatchDueOnlyAfterInterval(t *testing.T) {
 // Three failed latch dispatches, each due again after the interval, pause it
 // paused:failing; the not-due ticks between them never reset the count.
 func TestLatchFailuresAcrossIntervalsPause(t *testing.T) {
+	seedParents(t, bd.Bead{Parent: "mc-c"})
 	oNow := now
 	t.Cleanup(func() { now = oNow })
 	t0 := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
 	clock := t0
 	now = func() time.Time { return clock }
-	l, b, pauses := failLoop(t, stepCutErr, stepCutErr, stepFailed)
+	l, b, g := failLoop(t, stepCutErr, stepCutErr, stepFailed)
 	b.Kind = contract.KindLatch
+	g.Seed(b)
 	l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
 	l.JiraPoll = 15 * time.Minute
 	for _, step := range []time.Duration{0, 5, 11, 5, 11} { // minutes: due, not due, due, not due, due
@@ -2601,8 +2737,8 @@ func TestLatchFailuresAcrossIntervalsPause(t *testing.T) {
 			l.wg.Wait()
 		}
 	}
-	if want := []string{b.ID + " failing"}; !slices.Equal(*pauses, want) {
-		t.Fatalf("pauses = %q, want %q", *pauses, want)
+	if want := []string{b.ID + " failing"}; !slices.Equal(pausesOf(g, b.ID), want) {
+		t.Fatalf("pauses = %q, want %q", pausesOf(g, b.ID), want)
 	}
 }
 
@@ -2620,6 +2756,8 @@ func TestLatchNotDueUsesWatchedSystemInterval(t *testing.T) {
 		want       bool
 	}{
 		{"mr inside gitlab", "Watches: mr gitlab.com/g/p!1", time.Minute, true},
+		{"mr deploy-reach inside gitlab", "Watches: mr gitlab.com/g/p!1 deployed:prod", time.Minute, true},
+		{"mr deploy-reach past gitlab", "Watches: mr gitlab.com/g/p!1 deployed:prod", 3 * time.Minute, false},
 		{"mr past gitlab", "Watches: mr gitlab.com/g/p!1", 3 * time.Minute, false},
 		{"jira inside jira", "Watches: jira ABC-1", 10 * time.Minute, true},
 		{"jira past gitlab only", "Watches: jira ABC-1", 3 * time.Minute, true},
@@ -2676,16 +2814,12 @@ func stateNames(states <-chan State) (names []string) {
 // waitState reads states until one named name arrives and returns it.
 func waitState(t *testing.T, states <-chan State, name string) State {
 	t.Helper()
-	for {
-		select {
-		case s := <-states:
-			if s.State == name {
-				return s
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no %s State", name)
+	for s := range states {
+		if s.State == name {
+			return s
 		}
 	}
+	panic("unreachable: states is never closed")
 }
 
 // resumedCauses lists the cause of each loop.resumed event.
@@ -2705,7 +2839,7 @@ func TestCancelStopDrainResumesPolling(t *testing.T) {
 	evs := captureEvents(t)
 	l, b, started, release, ticks := blockingLoop(t)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
@@ -2714,10 +2848,7 @@ func TestCancelStopDrainResumesPolling(t *testing.T) {
 		t.Fatalf("State after a cancel = %+v; want on @%s", s, l.Rev)
 	}
 	n := ticks.Load()
-	time.Sleep(30 * time.Millisecond)
-	if ticks.Load() == n {
-		t.Fatal("loop did not resume polling after the cancel")
-	}
+	waitFor(t, "the loop to poll again after the cancel", func() bool { return ticks.Load() > n })
 	select {
 	case err := <-errc:
 		t.Fatalf("Run returned %v after a cancel with an effort in flight", err)
@@ -2746,7 +2877,7 @@ func TestCancelWhilePollingIsDropped(t *testing.T) {
 	evs := captureEvents(t)
 	l, _, started, release, _ := blockingLoop(t)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGUSR1
 	sig <- syscall.SIGTERM // still the first stop: a dropped cancel left nothing armed
@@ -2771,8 +2902,7 @@ func TestCancelWhilePollingIsDropped(t *testing.T) {
 func TestCancelConvertedRestartDrainRestoresRestart(t *testing.T) {
 	evs := captureEvents(t)
 	l, b, sig, res, states, release, _, _ := restartDraining(t)
-	sig <- syscall.SIGUSR1 // unconverted: dropped
-	time.Sleep(20 * time.Millisecond)
+	sig <- syscall.SIGUSR1 // unconverted: dropped; the signal goroutine reads sig in order, so the stop follows it
 	sig <- syscall.SIGTERM
 	if s := <-states; s.State != "draining" || s.RestartTo != "" {
 		t.Fatalf("State after a stop = %+v; want draining without restart_to", s)
@@ -2797,7 +2927,7 @@ func TestCancelLosingRaceExitsAsStop(t *testing.T) {
 	captureEvents(t)
 	l, _, started, release, _ := blockingLoop(t)
 	sig := make(chan os.Signal, 2)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
@@ -2816,7 +2946,7 @@ func TestStopAfterCancelDebouncesInsideWindow(t *testing.T) {
 	captureEvents(t)
 	l, _, started, release, _ := blockingLoop(t)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
@@ -2841,7 +2971,7 @@ func TestCancelKeepsLimitedHold(t *testing.T) {
 	l, _, started, release, _ := blockingLoop(t)
 	reset := time.Now().Add(time.Hour)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	l.mu.Lock()
 	l.limitedUntil, l.limit = reset, contract.Limit{ResetsAt: reset, Source: "message"}
@@ -2865,25 +2995,17 @@ func TestCancelThenStopThenForce(t *testing.T) {
 	defer func(w time.Duration) { StopWindow = w }(StopWindow)
 	StopWindow = 100 * time.Millisecond
 	captureEvents(t)
-	l, _, started, release, _ := blockingLoop(t)
+	l, _, started, release, g := blockingLoop(t)
 	defer close(release)
 	b2 := bd.Bead{ID: "mc-r2", Title: "Research: r2", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
-	var resumed atomic.Bool
-	first := readyBeads
-	readyBeads = func() ([]bd.Bead, error) {
-		if resumed.Load() && resumed.CompareAndSwap(true, false) {
-			return []bd.Bead{b2}, nil
-		}
-		return first()
-	}
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
 	sig <- syscall.SIGUSR1
 	waitState(t, states, "on")
-	resumed.Store(true)
+	g.Seed(b2)
 	<-started // the resumed tick dispatched a second effort
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
@@ -2909,29 +3031,48 @@ func reqEvents(evs []eventlogtest.Event) (out []string) {
 
 // asked is an unwatched pinned loop whose main has moved to r1: it builds only on SIGUSR2.
 func asked(t *testing.T, eval, build func(context.Context, string) (string, error)) (l *Loop, setMain func(string), builds *atomic.Int32) {
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	t.Cleanup(func() { close(release) })
-	setMain, _, builds = nix(t, idle(l), eval, build)
+	setMain, _, builds = nix(t, idle(g, l), eval, build)
 	l.Watch = false
 	setMain("r1")
 	return
 }
 
 // waitReq blocks until n restart.* / build.* events have been logged.
+// It retries eventlogtest.Wait's 2 s windows, so a loaded host only slows it; go
+// test's own timeout is the backstop.
 func waitReq(t *testing.T, evs *[]eventlogtest.Event, n int) {
 	t.Helper()
-	eventlogtest.Wait(t, evs, func(e []eventlogtest.Event) bool { return len(reqEvents(e)) >= n })
+	for !waitedOnce(t, evs, func(e []eventlogtest.Event) bool { return len(reqEvents(e)) >= n }) {
+	}
 }
 
+// expired is the panic value of a waitedOnce window that ran out.
+type expired struct{}
+
+// windowTB is a testing.TB whose Fatal ends only the window, not the test.
+type windowTB struct{ testing.TB }
+
+func (windowTB) Fatal(...any) { panic(expired{}) }
+
+// waitedOnce is one eventlogtest.Wait window: whether done held within it.
+func waitedOnce(t testing.TB, evs *[]eventlogtest.Event, done func([]eventlogtest.Event) bool) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, is := r.(expired); !is {
+				panic(r)
+			}
+		}
+	}()
+	eventlogtest.Wait(windowTB{t}, evs, done)
+	return true
+}
+
+// waitRes is Run's result; a loaded host only slows it, and go test's own timeout is the backstop.
 func waitRes(t *testing.T, res <-chan result) result {
 	t.Helper()
-	select {
-	case r := <-res:
-		return r
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return")
-		return result{}
-	}
+	return <-res
 }
 
 // SIGUSR2 on an unwatched loop builds main and drains for a restart onto it,
@@ -2940,7 +3081,7 @@ func TestSigusr2RestartsUnwatchedLoop(t *testing.T) {
 	evs := captureEvents(t)
 	l, _, builds := asked(t, newOutPath, func(context.Context, string) (string, error) { return newBin, nil })
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	if s := <-states; s.State != "on" {
 		t.Fatalf("State = %+v; want on", s)
 	}
@@ -2972,16 +3113,11 @@ func TestSigusr2SameOutPathLogsCurrent(t *testing.T) {
 	evs := captureEvents(t)
 	l, _, builds := asked(t, func(context.Context, string) (string, error) { return "/nix/store/old-mugicrew", nil }, nil)
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	<-states
 	sig <- syscall.SIGUSR2
-	deadline := time.Now().Add(2 * time.Second)
 	for state := (State{}); state.Rev != "r1"; {
-		select {
-		case state = <-states:
-		case <-time.After(time.Until(deadline)):
-			t.Fatal("Rev was not rewritten to r1")
-		}
+		state = <-states
 		if state.State == "draining" {
 			t.Fatalf("State = %+v; want no drain", state)
 		}
@@ -3001,12 +3137,12 @@ func TestSigusr2SameOutPathLogsCurrent(t *testing.T) {
 // A watched tick's own same-outPath stays silent.
 func TestWatchedSameOutPathLogsNothing(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
-	setMain, _, _ := nix(t, idle(l), func(context.Context, string) (string, error) { return "/nix/store/old-mugicrew", nil }, nil)
+	setMain, _, _ := nix(t, idle(g, l), func(context.Context, string) (string, error) { return "/nix/store/old-mugicrew", nil }, nil)
 	setMain("r1")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	waitState(t, states, "on")
 	if s := waitState(t, states, "on"); s.Rev != "r1" {
 		t.Fatalf("State = %+v; want Rev r1", s)
@@ -3024,7 +3160,7 @@ func TestSigusr2AlreadyCurrent(t *testing.T) {
 	l, setMain, builds := asked(t, newOutPath, nil)
 	setMain("r0")
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	sig <- syscall.SIGUSR2
 	waitReq(t, evs, 1)
 	sig <- syscall.SIGTERM
@@ -3040,7 +3176,7 @@ func TestSigusr2FailedBuildIsStaleAndRetried(t *testing.T) {
 	captureEvents(t)
 	l, _, builds := asked(t, newOutPath, func(context.Context, string) (string, error) { return "", errors.New("boom") })
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	<-states
 	for i := int32(1); i <= 2; i++ {
 		sig <- syscall.SIGUSR2
@@ -3057,17 +3193,17 @@ func TestSigusr2FailedBuildIsStaleAndRetried(t *testing.T) {
 // A request during a watched tick's build joins it; back-to-back requests are one build.
 func TestSigusr2JoinsBuildInFlight(t *testing.T) {
 	evs := captureEvents(t)
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	defer close(release)
 	inBuild, go_ := make(chan struct{}), make(chan struct{})
-	setMain, _, builds := nix(t, idle(l), newOutPath, func(context.Context, string) (string, error) {
+	setMain, _, builds := nix(t, idle(g, l), newOutPath, func(context.Context, string) (string, error) {
 		close(inBuild)
 		<-go_
 		return newBin, nil
 	})
 	setMain("r1")
 	sig := make(chan os.Signal, 4)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	<-inBuild
 	sig <- syscall.SIGUSR2
 	sig <- syscall.SIGUSR2
@@ -3090,7 +3226,7 @@ func TestSigusr2RequestsMerge(t *testing.T) {
 	gate := make(chan struct{})
 	l, _, builds := asked(t, newOutPath, func(context.Context, string) (string, error) { <-gate; return newBin, nil })
 	sig := make(chan os.Signal, 4)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	sig <- syscall.SIGUSR2
 	sig <- syscall.SIGUSR2
 	waitReq(t, evs, 2) // a request and the one build.started; repeats merge
@@ -3107,7 +3243,7 @@ func TestSigusr2Unsourced(t *testing.T) {
 	l, _, builds := asked(t, newOutPath, nil)
 	l.SourceDir = ""
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	sig <- syscall.SIGUSR2
 	waitReq(t, evs, 1)
 	sig <- syscall.SIGTERM
@@ -3122,7 +3258,7 @@ func TestSigusr2DuringDrains(t *testing.T) {
 	evs := captureEvents(t)
 	l, _, started, release, _ := blockingLoop(t)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	sig <- syscall.SIGTERM
 	waitState(t, states, "draining")
@@ -3155,7 +3291,7 @@ func TestStopCancelsAskedBuild(t *testing.T) {
 		return "", ctx.Err()
 	})
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	sig <- syscall.SIGUSR2
 	<-inBuild
 	sig <- syscall.SIGTERM
@@ -3165,16 +3301,17 @@ func TestStopCancelsAskedBuild(t *testing.T) {
 }
 
 // landingLoop is a Loop with a faked clock and a stub effort for one Landing.
-func landingLoop(t *testing.T, clock *time.Time, steps ...step) (*Loop, bd.Bead, *[]string) {
+func landingLoop(t *testing.T, clock *time.Time, steps ...step) (*Loop, bd.Bead, *bdtest.Fake) {
 	t.Helper()
 	oNow := now
 	t.Cleanup(func() { now = oNow })
 	now = func() time.Time { return *clock }
-	l, b, pauses := failLoop(t, steps...)
+	l, b, g := failLoop(t, steps...)
 	b.Kind = contract.KindLanding
+	g.Seed(b)
 	l.Crew = map[string]contract.Crewmate{ownerOf(b): idleCrew{}}
 	l.LandingPoll = time.Minute
-	return l, b, pauses
+	return l, b, g
 }
 
 // dispatched is the ids a tick would dispatch from ready.
@@ -3190,6 +3327,7 @@ func dispatched(t *testing.T, l *Loop, ready ...bd.Bead) []string {
 // A Landing is a candidate when unstamped, or when its last effort ended over
 // LandingPoll ago; the stamp is taken at effort end, pass or fail.
 func TestLandingPacedFromEffortEnd(t *testing.T) {
+	seedParents(t, bd.Bead{Parent: "mc-c"})
 	for name, st := range map[string]step{"passed": stepFailed, "failed": stepCutErr} {
 		t0 := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 		clock := t0
@@ -3218,9 +3356,10 @@ func TestLandingPacedFromEffortEnd(t *testing.T) {
 // Paced-out ticks never advance the failure count: three failed efforts, each
 // separated by skipped ticks, pause the Landing exactly once.
 func TestLandingPacedSkipLeavesFailureCount(t *testing.T) {
+	seedParents(t, bd.Bead{Parent: "mc-c"})
 	t0 := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 	clock := t0
-	l, b, pauses := landingLoop(t, &clock, stepCutErr, stepCutErr, stepFailed)
+	l, b, g := landingLoop(t, &clock, stepCutErr, stepCutErr, stepFailed)
 	for _, step := range []time.Duration{0, 15, 15, 31, 15, 46} { // seconds: due, skip, skip, due, skip, due
 		clock = clock.Add(step * time.Second)
 		for _, id := range dispatched(t, l, b) {
@@ -3231,13 +3370,14 @@ func TestLandingPacedSkipLeavesFailureCount(t *testing.T) {
 			l.wg.Wait()
 		}
 	}
-	if want := []string{b.ID + " failing"}; !slices.Equal(*pauses, want) {
-		t.Fatalf("pauses = %q, want %q", *pauses, want)
+	if want := []string{b.ID + " failing"}; !slices.Equal(pausesOf(g, b.ID), want) {
+		t.Fatalf("pauses = %q, want %q", pausesOf(g, b.ID), want)
 	}
 }
 
 // Landing pacing leaves latches (own interval) and other kinds unpaced.
 func TestLandingPacingLeavesOtherKinds(t *testing.T) {
+	seedParents(t, bd.Bead{Parent: "mc-c"})
 	oNow := now
 	t.Cleanup(func() { now = oNow })
 	t0 := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
@@ -3267,18 +3407,14 @@ func stubAutoApprove(t *testing.T, on *bool) {
 // on and the bead lacks auto-approve:failed; a flip between ticks moves it in or
 // out of candidacy, and a claimed one counts in the pool (ADR 0346).
 func TestTickDispatchesApprovalOnlyWhileAutoApproveIsOn(t *testing.T) {
-	oReady, oIP, oOpen, oClaim, oRun := readyBeads, inProgressBeads, openBeads, claimBead, runEffort
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, openBeads, claimBead, runEffort = oReady, oIP, oOpen, oClaim, oRun
-	})
+	oClaim, oRun := claimBead, runEffort
+	t.Cleanup(func() { claimBead, runEffort = oClaim, oRun })
 	on := false
 	stubAutoApprove(t, &on)
-	cp := bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open"}
+	cp := bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "in_progress"} // a claimed container is no candidate
 	plain := bd.Bead{ID: "plain", Kind: contract.KindApproval, Status: "open", Parent: "cp"}
 	marked := bd.Bead{ID: "marked", Kind: contract.KindApproval, Status: "open", Parent: "cp", Labels: []string{registry.AutoApproveFailedLabel}}
-	readyBeads = func() ([]bd.Bead, error) { return []bd.Bead{plain, marked}, nil }
-	openBeads = func() ([]bd.Bead, error) { return []bd.Bead{cp, plain, marked}, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
+	bdtest.New(t, cp, plain, marked)
 	var claimed []string
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) {
 		claimed = append(claimed, b.ID)
@@ -3330,11 +3466,9 @@ func TestCountInflightCountsClaimedApprovalOnlyWhileAutoApproveIsOn(t *testing.T
 // Run refuses to start while any kind:task bead remains, naming mugicrew doctor fix,
 // and takes no work: no tick reads the graph (ADR 0355).
 func TestRunRefusesLegacyTaskBeads(t *testing.T) {
-	orig := refuseLegacyTasks
-	t.Cleanup(func() { refuseLegacyTasks = orig })
-	refuseLegacyTasks = func(string) error { return errors.New("2 bead(s) still labelled kind:task: run `mugicrew doctor fix`") }
 	l, _, _, _, ticks := blockingLoop(t)
-	errc, states := run(l, make(chan os.Signal, 1))
+	ticks.Seed(bd.Bead{ID: "mc-old", Status: "closed", Labels: []string{"kind:task"}})
+	errc, states := run(t, l, make(chan os.Signal, 1))
 	err := <-errc
 	if err == nil || !strings.Contains(err.Error(), "mugicrew doctor fix") {
 		t.Fatalf("Run error = %v; want one naming mugicrew doctor fix", err)
@@ -3366,14 +3500,10 @@ func TestBackupJobRunsOnAndDrainingAndStopsWithRun(t *testing.T) {
 	}
 	waitCalls := func(n int32) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); calls.Load() < n; time.Sleep(time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatalf("backup job ran %d times, want >= %d", calls.Load(), n)
-			}
-		}
+		waitFor(t, fmt.Sprintf("%d backup calls", n), func() bool { return calls.Load() >= n })
 	}
 	sig := make(chan os.Signal, 2)
-	errc, _ := run(l, sig)
+	errc, _ := run(t, l, sig)
 	<-started
 	waitCalls(2)
 	if got := trigger.Load(); got != eventlog.BackupLoop {
@@ -3389,7 +3519,7 @@ func TestBackupJobRunsOnAndDrainingAndStopsWithRun(t *testing.T) {
 		}
 	}
 	sig <- syscall.SIGTERM // draining: the effort is still in flight
-	time.Sleep(20 * time.Millisecond)
+	<-l.gen.Load().stop    // the signal goroutine has acted: the calls counted next are during the drain
 	n := calls.Load()
 	waitCalls(n + 2)
 	close(release)
@@ -3424,7 +3554,7 @@ func TestBackupJobRunsWhileLimited(t *testing.T) {
 	}
 	reset := time.Now().Add(time.Hour)
 	sig := make(chan os.Signal, 4)
-	errc, states := run(l, sig)
+	errc, states := run(t, l, sig)
 	<-started
 	l.mu.Lock()
 	l.limitedUntil, l.limit = reset, contract.Limit{ResetsAt: reset, Source: "message"}
@@ -3434,11 +3564,7 @@ func TestBackupJobRunsWhileLimited(t *testing.T) {
 	sig <- syscall.SIGUSR1
 	waitState(t, states, "limited")
 	n := calls.Load()
-	for deadline := time.Now().Add(5 * time.Second); calls.Load() < n+2; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("backup job ran %d times while limited, want >= %d", calls.Load(), n+2)
-		}
-	}
+	waitFor(t, "backup calls while limited", func() bool { return calls.Load() >= n+2 })
 	sig <- syscall.SIGTERM
 	close(release)
 	if err := <-errc; err != nil {
@@ -3461,11 +3587,7 @@ func TestBackupJobPushesOnStartWithoutWaitingAnInterval(t *testing.T) {
 	quit := make(chan struct{})
 	done := make(chan struct{})
 	go runBackups(quit, done)
-	for deadline := time.Now().Add(5 * time.Second); calls.Load() < 1; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("a fresh backup job made no push within BackupInterval")
-		}
-	}
+	waitFor(t, "a fresh backup job's first push", func() bool { return calls.Load() >= 1 })
 	close(quit)
 	<-done
 }
@@ -3485,7 +3607,7 @@ func TestRunWaitsForInFlightBackupPush(t *testing.T) {
 		return backup.Pushed, nil
 	}
 	sig := make(chan os.Signal, 2)
-	errc, _ := run(l, sig)
+	errc, _ := run(t, l, sig)
 	<-started
 	<-inPush
 	sig <- syscall.SIGTERM
@@ -3582,16 +3704,14 @@ func TestReadmittedRollbackSkippedWhilePaced(t *testing.T) {
 // keeps an open bead's, a checked-out one, and one ahead of its cut ref; a failing delete
 // is logged and nothing else fails.
 func TestReapIntegrated(t *testing.T) {
-	origB, origC, origD := reapBeads, reapCheckedOut, reapDelete
-	t.Cleanup(func() { reapBeads, reapCheckedOut, reapDelete = origB, origC, origD })
+	origC, origD := reapCheckedOut, reapDelete
+	t.Cleanup(func() { reapCheckedOut, reapDelete = origC, origD })
 	status := map[string]string{"done": "closed", "kid": "closed", "open": "open", "tree": "closed", "ahead": "closed", "bad": "closed"}
-	reapBeads = func(ids []string) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, id := range ids {
-			out = append(out, bd.Bead{ID: id, Status: status[id]})
-		}
-		return out, nil
+	var graph []bd.Bead
+	for id, st := range status {
+		graph = append(graph, bd.Bead{ID: id, Status: st})
 	}
+	bdtest.New(t, graph...)
 	reads := map[git.Repo]int{}
 	reapCheckedOut = func(r git.Repo) (map[string]bool, error) {
 		reads[r]++
@@ -3681,20 +3801,17 @@ func TestClearHoldsPacedOnLandingPollAndPruned(t *testing.T) {
 	}
 }
 
-// holdTick runs n ticks over open with the step recording the Errands it was asked to
-// check, and the pause writes and claims recorded.
-func holdTick(t *testing.T, n int, ready, open []bd.Bead) (checked []string, pauses []string) {
+// holdTick runs n ticks over a graph seeded with open (all unclosed), with the step recording
+// the Errands it was asked to check, and returns them with the paused:* causes the graph ends
+// with; a claim fails the test.
+func holdTick(t *testing.T, n int, open []bd.Bead) (checked []string, pauses []string) {
 	t.Helper()
-	oReady, oIP, oOpen, oClaim, oPause, oStep, oNow := readyBeads, inProgressBeads, openBeads, claimBead, pauseBead, ClearHolds, now
-	t.Cleanup(func() {
-		readyBeads, inProgressBeads, openBeads, claimBead, pauseBead, ClearHolds, now = oReady, oIP, oOpen, oClaim, oPause, oStep, oNow
-	})
+	notLanded(t)
+	oClaim, oStep, oNow := claimBead, ClearHolds, now
+	t.Cleanup(func() { claimBead, ClearHolds, now = oClaim, oStep, oNow })
 	t0 := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
-	readyBeads = func() ([]bd.Bead, error) { return ready, nil }
-	inProgressBeads = func() ([]bd.Bead, error) { return nil, nil }
-	openBeads = func() ([]bd.Bead, error) { return open, nil }
+	g := bdtest.New(t, open...)
 	claimBead = func(b bd.Bead) (*liveness.Hold, error) { t.Errorf("claimed %s", b.ID); return nil, nil }
-	pauseBead = func(id, cause string) error { pauses = append(pauses, id+" "+cause); return nil }
 	ClearHolds = func(open []bd.Bead, due func(string) bool, stamp func(string)) {
 		for _, b := range open {
 			if b.Kind == contract.KindErrand && due(b.ID) {
@@ -3710,14 +3827,14 @@ func holdTick(t *testing.T, n int, ready, open []bd.Bead) (checked []string, pau
 			t.Fatal(err)
 		}
 	}
-	return checked, pauses
+	return checked, pausesOf(g, bd.IDs(open)...)
 }
 
 // A hold under a held Chart is absent from bd ready yet still checked each period.
 func TestHoldUnderHeldChartIsStillChecked(t *testing.T) {
 	hold := bd.Bead{ID: "h1", Kind: contract.KindErrand, Status: "open", Parent: "mc-c"}
 	chart := bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open", BlockedBy: []string{"h1"}, Labels: []string{"hold"}}
-	checked, pauses := holdTick(t, 2, nil, []bd.Bead{hold, chart})
+	checked, pauses := holdTick(t, 2, []bd.Bead{hold, chart})
 	if !slices.Equal(checked, []string{"h1", "h1"}) || len(pauses) != 0 {
 		t.Fatalf("checked %v pauses %v", checked, pauses)
 	}
@@ -3729,8 +3846,17 @@ func TestHoldChecksNeverPause(t *testing.T) {
 	hold := bd.Bead{ID: "h1", Kind: contract.KindErrand, Status: "open", Parent: "mc-cp"}
 	cp := bd.Bead{ID: "mc-cp", Kind: contract.KindCheckpoint, Status: "open"}
 	landing := bd.Bead{ID: "mc-l", Kind: contract.KindLanding, Status: "open", Parent: "mc-cp", BlockedBy: []string{"h1"}}
-	checked, pauses := holdTick(t, 4, nil, []bd.Bead{hold, cp, landing})
+	checked, pauses := holdTick(t, 4, []bd.Bead{hold, cp, landing})
 	if len(checked) != 4 || len(pauses) != 0 {
 		t.Fatalf("checked %v pauses %v, want 4 checks and no pause", checked, pauses)
+	}
+}
+
+// An adopted grilling or prototype waits for the human's launch: neither is an AFK leaf.
+func TestAdoptedGrillingAndPrototypeAreNotAFKLeaves(t *testing.T) {
+	for _, k := range []contract.Kind{contract.KindGrilling, contract.KindPrototype} {
+		if IsAFKLeaf(bd.Bead{Kind: k, Status: "open", Description: "Adopted: effort/x (work of y, finished; integrate and close)"}) {
+			t.Errorf("%s is dispatched AFK", k)
+		}
 	}
 }

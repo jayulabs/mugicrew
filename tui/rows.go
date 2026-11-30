@@ -169,9 +169,14 @@ func drawerH(open bool, h int) int {
 // drawerContentW is the drawer's text width for a body w wide.
 func drawerContentW(w int) int { return max(w-2, 1) }
 
-// memoCap bounds each drawer memo: a few entries cover the open bead at the current width
-// across a resize or a refresh.
-const memoCap = 4
+// memoCap bounds each drawer memo, shared by mdMemo and wrapMemo. The drawer calls mdBody once
+// per non-empty section and once per comment, so one bead's bodies at one width must all fit
+// or every wheel event misses (ADR 0383): 64 holds 4 sections plus memoCommentCeiling
+// comments. Past that the drawer misses again, a stated limit.
+const memoCap = 64
+
+// memoCommentCeiling is the most comments, beside the four sections, that memoCap holds.
+const memoCommentCeiling = memoCap - 4
 
 // memoEntry is one cached result keyed on the content itself and the width it was built at,
 // so a changed body or a resize is a miss by construction.
@@ -184,8 +189,9 @@ type memoEntry struct {
 // memo is a small bounded memo, newest last. It is pure (results depend only on the key), so
 // one process-wide instance behind a mutex is safe for parallel tests and for any goroutine.
 type memo struct {
-	mu sync.Mutex
-	es []memoEntry
+	mu     sync.Mutex
+	es     []memoEntry
+	misses int // build calls; read only by tests
 }
 
 func (c *memo) get(text string, w int, build func() string) string {
@@ -196,6 +202,7 @@ func (c *memo) get(text string, w int, build func() string) string {
 			return e.out
 		}
 	}
+	c.misses++
 	c.mu.Unlock()
 	out := build()
 	c.mu.Lock()
@@ -719,11 +726,13 @@ func shadeSet[R any](bead func(string) *bd.Bead, rows []R, sel int, full []R, in
 // beadCmp order: waiting on the human (sTurn, sAsk), the takeable frontier (sReady), then
 // the paused band (sPaused with an own paused:* label; an inherited-only pause is out).
 // Every other state is out.
-func band[R any](g graphData, rows []R, bead func(R) *bd.Bead) (wait, ready, paused []R) {
+func band[R any](g graphData, rows []R, bead func(R) *bd.Bead) (wait, dead, ready, paused []R) {
 	for _, r := range rows {
 		switch g.leafState(bead(r)) {
 		case sTurn, sAsk:
 			wait = append(wait, r)
+		case sExited, sGone: // a Dead session: its own slice, after the alive waiting rows (ADR 0439 §2)
+			dead = append(dead, r)
 		case sReady, sUndraft: // an un-draft is the human's, on GitLab: it waits with the frontier, not in the badged wait band
 			ready = append(ready, r)
 		case sPaused:
@@ -734,6 +743,7 @@ func band[R any](g graphData, rows []R, bead func(R) *bd.Bead) (wait, ready, pau
 	}
 	cmp := func(a, b R) int { return g.rowCmp(*bead(a), *bead(b)) }
 	slices.SortStableFunc(wait, cmp)
+	slices.SortStableFunc(dead, cmp)
 	slices.SortStableFunc(ready, cmp)
 	slices.SortStableFunc(paused, cmp)
 	return

@@ -95,3 +95,46 @@ func TestCLICreatePassesPriorityOnlyWhenSet(t *testing.T) {
 		t.Errorf("unset Priority: argv = %v; want no --priority", got)
 	}
 }
+
+func TestCLICreateRendersMetadataAndIncomingBesideDeps(t *testing.T) {
+	orun := run
+	t.Cleanup(func() { run = orun })
+	var got []string
+	run = func(args ...string) (string, error) { got = args; return "x-1", nil }
+	_, err := cli{}.Create(CreateSpec{Title: "t", Metadata: Meta{"k": []byte(`"v"`)},
+		Deps:     []Edge{{To: "a", Type: "caused-by"}},
+		Incoming: []Edge{{From: "c", Type: "blocks"}}})
+	if err != nil || !slices.Contains(got, "caused-by:a,blocks:c") || !slices.Contains(got, `{"k":"v"}`) || !slices.Contains(got, "--metadata") {
+		t.Errorf("argv = %v, %v; want --deps caused-by:a,blocks:c and --metadata {\"k\":\"v\"}", got, err)
+	}
+}
+
+func TestCLICreateRefusesBadIncomingBeforeAnyWrite(t *testing.T) {
+	orun := run
+	t.Cleanup(func() { run = orun })
+	called := false
+	run = func(args ...string) (string, error) { called = true; return "", nil }
+	for _, e := range []Edge{{From: "c", Type: "related"}, {From: "c", To: "z", Type: "blocks"}, {From: "c"}, {Type: "blocks"}} {
+		if _, err := (cli{}).Create(CreateSpec{Title: "t", Incoming: []Edge{e}}); err == nil || called {
+			t.Errorf("Create incoming %+v = %v, exec %v; want a refusal before bd runs", e, err, called)
+		}
+	}
+}
+
+func TestCliSetFieldsRunsOneUpdateWithEveryFlag(t *testing.T) {
+	orun := run
+	t.Cleanup(func() { run = orun })
+	var calls [][]string
+	run = func(args ...string) (string, error) { calls = append(calls, args); return "", nil }
+	err := cli{}.SetFields("x-1", []FieldValue{{TitleField, "T"}, {Priority, "1"}, {Description, "D\nE"}}, nil)
+	want := []string{"update", "x-1", "--title", "T", "--priority", "1", "--description", "D\nE"}
+	if err != nil || len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Errorf("calls = %q, %v; want one %q", calls, err, want)
+	}
+	if err := (cli{}).SetFields("x-1", nil, nil); err == nil || len(calls) != 1 {
+		t.Errorf("no fields: %v, %d calls; want a refusal with no bd call", err, len(calls))
+	}
+	if err := (cli{}).SetFields("x-1", []FieldValue{{TitleField, "a"}, {TitleField, "b"}}, nil); err == nil || len(calls) != 1 {
+		t.Errorf("a field named twice: %v, %d calls; want a refusal with no bd call", err, len(calls))
+	}
+}

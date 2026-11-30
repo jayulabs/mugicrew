@@ -167,10 +167,15 @@ func (m Model) recentsOpen() (tea.Model, tea.Cmd) {
 
 // homeTab is the queue tab that lists a bead of kind k (ADR 0183): Signals on Ideate,
 // the Chart and its defog leaves on Defog, Initiatives on Initiatives, the rest of the
-// spine on Execute. A Landing or Forge Review follows its container: a Chart's on Defog, a Checkpoint's on Execute.
+// spine on Execute. A Landing, MR Watch, Forge Review or Approval follows its container: a Chart's on Defog,
+// a Checkpoint's on Execute (ADR 0183 amend).
 func homeTab(b bd.Bead, beads []bd.Bead) int {
 	switch b.Kind {
-	case contract.KindLanding, contract.KindMRWatch, contract.KindForgeReview:
+	case contract.KindLanding, contract.KindMRWatch, contract.KindForgeReview, contract.KindApproval:
+		if i := beadIndex(beads, b.Parent); i >= 0 && beads[i].Kind == contract.KindChart {
+			return tabDefog
+		}
+	case contract.KindRemnant: // a Chart's Remnant lives where its Chart does (ADR 0434)
 		if i := beadIndex(beads, b.Parent); i >= 0 && beads[i].Kind == contract.KindChart {
 			return tabDefog
 		}

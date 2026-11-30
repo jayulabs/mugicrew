@@ -11,20 +11,27 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/registry"
 )
 
-// stubPs points the ps verb's bd read and the shared orphan reading at fakes; the
-// reading records the ids it was asked about so the test can assert one call
+// stubPs seeds a bdtest graph with beads and points the shared orphan reading at a
+// fake; the reading records the ids it was asked about so the test can assert one call
 // covers every row. A bead not in alive reads orphaned.
 func stubPs(t *testing.T, beads []bd.Bead, alive map[string]bool) *[][]string {
 	t.Helper()
-	oi, op := inProgress, orphans
-	t.Cleanup(func() { inProgress, orphans = oi, op })
+	_, calls := stubPsFake(t, beads, alive)
+	return calls
+}
+
+func stubPsFake(t *testing.T, beads []bd.Bead, alive map[string]bool) (*bdtest.Fake, *[][]string) {
+	t.Helper()
+	fake := bdtest.New(t, beads...)
+	op := orphans
+	t.Cleanup(func() { orphans = op })
 	var calls [][]string
-	inProgress = func() ([]bd.Bead, error) { return beads, nil }
 	orphans = func(bs []bd.Bead) map[string]bool {
 		var ids []string
 		out := map[string]bool{}
@@ -35,7 +42,7 @@ func stubPs(t *testing.T, beads []bd.Bead, alive map[string]bool) *[][]string {
 		calls = append(calls, ids)
 		return out
 	}
-	return &calls
+	return fake, &calls
 }
 
 func TestPsJSON(t *testing.T) {
@@ -126,13 +133,13 @@ func TestPsJSONEmpty(t *testing.T) {
 func TestPsAndAbortResolveGraphWithoutBeadsDir(t *testing.T) {
 	const graph = "/g/.beads"
 	t.Setenv("BEADS_DIR", "")
-	orig, origRoot := graphDir, git.RepoRoot
-	t.Cleanup(func() { graphDir, git.RepoRoot = orig, origRoot })
-	git.RepoRoot = func() (string, error) { return "/w", nil }
-	graphDir = func(string) (string, error) { return graph, nil }
+	origRoot := git.RepoRoot
+	t.Cleanup(func() { git.RepoRoot = origRoot })
+	git.RepoRoot = func() (string, error) { return "/g", nil }
 
 	var seen string
-	stubPs(t, []bd.Bead{{ID: "mc-b", Kind: contract.KindBuild, Status: "in_progress", Parent: "ws-cp"}}, nil)
+	fake, _ := stubPsFake(t, []bd.Bead{{ID: "mc-b", Kind: contract.KindBuild, Status: "in_progress", Parent: "ws-cp"}}, nil)
+	fake.SetGraphDir(graph)
 	orphans = func([]bd.Bead) map[string]bool { seen = os.Getenv("BEADS_DIR"); return nil }
 	if err := runPs(nil, io.Discard); err != nil || seen != graph {
 		t.Errorf("ps probed under BEADS_DIR %q, %v; want %q", seen, err, graph)

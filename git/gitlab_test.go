@@ -976,3 +976,50 @@ func TestLandedBaseOnAndForeignScanReadTheGivenRef(t *testing.T) {
 		t.Errorf("scan of ahead = %v", err)
 	}
 }
+
+// Under push both landed reads drop a trailer stamped with another Graph: id, as gitlab
+// does, and agree; under local both stay unfiltered (ADR 0456).
+func TestLandedReadsFilterForeignGraphUnderPushAndAgree(t *testing.T) {
+	newRepo(t)
+	defer SetGraphID("g00")()
+	trailer := "Checkpoint: c1"
+	mustGit(t, "commit", "--allow-empty", "-m", "land\n\n"+trailer+"\nGraph: other")
+	for _, tc := range []struct {
+		name     string
+		filtered bool
+	}{{LandStrategyLocal, false}, {LandStrategyPush, true}, {LandStrategyGitlab, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(f func() (string, error)) { LandStrategyName = f }(LandStrategyName)
+			LandStrategyName = func() (string, error) { return tc.name, nil }
+			_, berr := Repo("").LandedBase(trailer)
+			m, terr := Repo("").LandedTrailers([]string{trailer})
+			if terr != nil {
+				t.Fatal(terr)
+			}
+			landedByTrailers := m[trailer] != ""
+			var foreign *ForeignLanding
+			if tc.filtered {
+				if !errors.As(berr, &foreign) || landedByTrailers {
+					t.Fatalf("filtered: LandedBase err %v, LandedTrailers landed %v", berr, landedByTrailers)
+				}
+			} else if berr != nil || !landedByTrailers {
+				t.Fatalf("unfiltered: LandedBase err %v, LandedTrailers landed %v", berr, landedByTrailers)
+			}
+		})
+	}
+}
+
+// A trailer stamped with this graph's id (a second Device's land) is read landed by both reads under push.
+func TestLandedReadsOwnGraphLandedUnderPush(t *testing.T) {
+	newRepo(t)
+	defer SetGraphID("g00")()
+	defer func(f func() (string, error)) { LandStrategyName = f }(LandStrategyName)
+	LandStrategyName = func() (string, error) { return LandStrategyPush, nil }
+	trailer := "Checkpoint: c2"
+	mustGit(t, "commit", "--allow-empty", "-m", "land\n\n"+trailer+"\nGraph: g00")
+	sha, err := Repo("").LandedBase(trailer)
+	m, terr := Repo("").LandedTrailers([]string{trailer})
+	if err != nil || terr != nil || sha == "" || m[trailer] != sha {
+		t.Fatalf("LandedBase %q %v, LandedTrailers %v %v", sha, err, m, terr)
+	}
+}

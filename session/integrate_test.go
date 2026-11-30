@@ -8,22 +8,23 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
 
-// stubIntegrate scripts git.Integrate's result and records the unpauses.
-func stubIntegrate(t *testing.T, sha string, err error) (args *[]string, unpaused *[]string) {
+// stubIntegrate scripts git.Integrate's result and seeds a graph holding pausedBuild, whose
+// paused label an integrate lifts.
+func stubIntegrate(t *testing.T, sha string, err error) (args *[]string, g *bdtest.Fake) {
 	t.Helper()
-	origGit, origUnpause := integrateGit, unpause
-	t.Cleanup(func() { integrateGit, unpause = origGit, origUnpause })
-	args, unpaused = new([]string), new([]string)
+	origGit := integrateGit
+	t.Cleanup(func() { integrateGit = origGit })
+	args, g = new([]string), bdtest.New(t, pausedBuild)
 	integrateGit = func(_ git.Repo, container, id, subject, trailer string) (string, int, error) {
 		*args = []string{container, id, subject, trailer}
 		return sha, 0, err
 	}
-	unpause = func(id, cause string) error { *unpaused = append(*unpaused, id+" "+cause); return nil }
-	return args, unpaused
+	return args, g
 }
 
 var pausedBuild = bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp", Title: "Add it", Labels: []string{"context:app", "paused:" + bd.PausedIntegrateConflict}}
@@ -49,7 +50,7 @@ func TestIntegrateExitCodesAndPauseLift(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			args, unpaused := stubIntegrate(t, c.sha, c.err)
+			args, g := stubIntegrate(t, c.sha, c.err)
 			var out strings.Builder
 			if code := Integrate(pausedBuild, "agent", &out); code != c.code {
 				t.Errorf("exit = %d, want %d (output %q)", code, c.code, out.String())
@@ -57,8 +58,8 @@ func TestIntegrateExitCodesAndPauseLift(t *testing.T) {
 			if want := []string{"checkpoint/ws-cp", "mc-b", "feat(app): Add it [mc-b]", "Build: mc-b"}; strings.Join(*args, "|") != strings.Join(want, "|") {
 				t.Errorf("git.Integrate args = %q, want %q", *args, want)
 			}
-			if lifted := len(*unpaused) == 1 && (*unpaused)[0] == "mc-b "+bd.PausedIntegrateConflict; lifted != c.lifted {
-				t.Errorf("unpaused = %q, want lifted %v", *unpaused, c.lifted)
+			if lifted := !bd.PausedBy(g.Bead("mc-b"), bd.PausedIntegrateConflict); lifted != c.lifted {
+				t.Errorf("labels = %q, want lifted %v", g.Bead("mc-b").Labels, c.lifted)
 			}
 		})
 	}
@@ -83,11 +84,11 @@ func TestIntegrateSubjectScopeFallsBackToTheContainersContext(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			args, _ := stubIntegrate(t, "sq1", nil)
-			origShow := showBead
-			t.Cleanup(func() { showBead = origShow })
-			looked := ""
-			showBead = func(id string) (bd.Bead, error) { looked = id; return c.container, c.showErr }
+			args, g := stubIntegrate(t, "sq1", nil)
+			g.Seed(withID(c.container, "ws-cp"))
+			if c.showErr != nil {
+				g.FailOn("Show", "ws-cp", c.showErr)
+			}
 			b := bd.Bead{ID: "mc-b", Kind: contract.KindBuild, Parent: "ws-cp", Title: "Add it", Labels: c.labels}
 			if code := Integrate(b, "agent", io.Discard); code != 0 {
 				t.Fatalf("exit = %d, want 0", code)
@@ -95,8 +96,9 @@ func TestIntegrateSubjectScopeFallsBackToTheContainersContext(t *testing.T) {
 			if got := (*args)[2]; got != c.want {
 				t.Errorf("subject = %q, want %q", got, c.want)
 			}
-			if (looked != "") != c.looked || (c.looked && looked != "ws-cp") {
-				t.Errorf("container lookup = %q, want looked %v of ws-cp", looked, c.looked)
+			looked := g.CallIndex(func(call string) bool { return call == "Show ws-cp" }) >= 0
+			if looked != c.looked {
+				t.Errorf("container lookup = %v, want %v of ws-cp", looked, c.looked)
 			}
 		})
 	}
@@ -222,10 +224,12 @@ func TestIntegrateReplaceFetchesForgeMainUnderGitlab(t *testing.T) {
 	if code := Integrate(replaceBead, "agent", &out); code != ExitTransient || strings.Join(*calls, ",") != "fetch" {
 		t.Errorf("failed fetch: exit %d, calls %q; want 1 and no replace", code, *calls)
 	}
-	calls = stubGitlabFetch(t, git.LandStrategyLocal, nil)
-	Integrate(replaceBead, "agent", &out)
-	if strings.Join(*calls, ",") != "replace" {
-		t.Errorf("local: calls %q, want no fetch", *calls)
+	for _, strat := range []string{git.LandStrategyLocal, git.LandStrategyPush} {
+		calls = stubGitlabFetch(t, strat, nil)
+		Integrate(replaceBead, "agent", &out)
+		if strings.Join(*calls, ",") != "replace" {
+			t.Errorf("%s: calls %q, want no fetch", strat, *calls)
+		}
 	}
 }
 
@@ -254,3 +258,5 @@ func TestIntegrateExitsBlockNamesEachExitCode(t *testing.T) {
 		}
 	}
 }
+
+func withID(b bd.Bead, id string) bd.Bead { b.ID = id; return b }

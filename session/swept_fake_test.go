@@ -7,7 +7,7 @@ import (
 	"jayulabs.org/mugicrew/bd/bdtest"
 )
 
-// TestSweptRoutesThroughFake: Swept reads through showBead = bd.Show, so a seeded bdtest
+// TestSweptRoutesThroughFake: Swept reads through bd.Show, so a seeded bdtest
 // graph answers it with no session var stubbed.
 func TestSweptRoutesThroughFake(t *testing.T) {
 	bdtest.New(t,

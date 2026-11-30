@@ -89,18 +89,27 @@ func requireSection(signalID string, inis []bd.Bead, extRef bool) string {
 	return fmt.Sprintf(`
 ## Require Initiatives
 
-This Workspace requires every piece of work to belong to an Initiative, and this Signal is in none. Your outcomes are limited to: (a) adopt it into one of the open Initiatives below, then ACCEPT or FAST LANE as usual; (b) INITIATIVE; (c) REJECT; (d) DUPLICATE; (e) REROUTE. ACCEPT and FAST LANE without adopting first make mugicrew reconcile exit non-zero and create nothing.
+Settle REROUTE (after `+"`mugicrew triage locate`"+`) and INITIATIVE first; adopt only once neither is the outcome.
+
+This Workspace requires every piece of work to belong to an Initiative, and this Signal is in none. Your outcomes are limited to: (a) adopt it into one of the open Initiatives below, place the Signal as the verb's output says, then take the outcome that placement leaves; (b) INITIATIVE; (c) REJECT; (d) DUPLICATE; (e) REROUTE. ACCEPT and FAST LANE without adopting first make mugicrew reconcile exit non-zero and create nothing.
 
 Open Initiatives:
 
 %s
-Adopt only on the human's explicit yes for one Initiative: run `+"`mugicrew initiative adopt %s <initiativeID>`"+` BEFORE any mugicrew reconcile, so the successor is born inside the Initiative. Offer it in the first round and recommend against each Initiative's Done when.
-%s`, list.String(), signalID, ask)
+Adopt only on the human's explicit yes for one Initiative: run `+"`mugicrew initiative adopt %s <initiativeID>`"+` BEFORE any mugicrew reconcile, so the successor is born inside the Initiative. %s Offer it in the first round and recommend against each Initiative's Done when.
+%s`, list.String(), signalID, afterAdopt(signalID), ask)
+}
+
+// afterAdopt is the one instruction every triage prompt gives right after it tells
+// Luffy to adopt the Signal under triage (ADR 0431 §3, §4): place it with the member
+// verb before any outcome, and leave through the way out that verb's output offers.
+func afterAdopt(signalID string) string {
+	return fmt.Sprintf("Right after the adopt, run `mugicrew triage member %s` and follow its output: place the Signal before any outcome. A change of mind uses the way out that output offers (release when Require Initiatives is off, a move or REJECT when it is on).", signalID)
 }
 
 // openInitiatives is every unclosed Initiative, sorted by ID.
 func openInitiatives() ([]bd.Bead, error) {
-	all, err := listAll()
+	all, err := bd.ListAll()
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +121,45 @@ func openInitiatives() ([]bd.Bead, error) {
 	}
 	slices.SortFunc(out, func(a, b bd.Bead) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
+}
+
+// looseSection is the appended Loose Signal rules (ADR 0431): the open Initiatives
+// with a Done when, and when and how to adopt. It restates none of the placement, sibling
+// or park rules; `mugicrew triage member` prints those once, after the adopt.
+func looseSection(signalID string, inis []bd.Bead) string {
+	var list strings.Builder
+	for _, o := range inis {
+		fmt.Fprintf(&list, "- %s — %s\n  Done when: %s\n", o.ID, o.Title, bd.DoneWhen(o.Description))
+	}
+	return fmt.Sprintf(`
+## Loose Signal
+
+This Signal is in no Initiative. Open Initiatives:
+
+%s
+Settle REROUTE (after `+"`mugicrew triage locate`"+`) and INITIATIVE first; offer adoption only once neither is the outcome. Raise adoption only when the Signal plausibly belongs to a listed Initiative against its Done when, after reading that Initiative's Phases with `+"`bd show <initiativeID>`"+`. Otherwise say nothing about this list.
+
+Adopt only on the human's explicit yes for one Initiative: run `+"`mugicrew initiative adopt %[2]s <initiativeID>`"+` BEFORE any mugicrew reconcile, so the successor is born inside the Initiative. %[3]s
+`, list.String(), signalID, afterAdopt(signalID))
+}
+
+// looseSectionFor is the loose section for a launch of sig; "" unless sig has no parent
+// and no Adoption offers, Require Initiatives is off, and an open Initiative has a Done
+// when. A failed read drops it (logged), never the launch.
+func looseSectionFor(sig bd.Bead, offers []bd.Bead, required bool) string {
+	if sig.Parent != "" || len(offers) > 0 || required {
+		return ""
+	}
+	all, err := openInitiatives()
+	if err != nil {
+		slog.Warn("loose.skipped", "bead", sig.ID, "err", err.Error())
+		return ""
+	}
+	all = slices.DeleteFunc(all, func(b bd.Bead) bool { return !bd.HasDoneWhen(b.Description) })
+	if len(all) == 0 {
+		return ""
+	}
+	return looseSection(sig.ID, all)
 }
 
 // refuseUnparented is the Require Initiatives backstop for a leg about to spawn a
@@ -214,8 +262,8 @@ func adoptionSection(signalID, body string, offers []bd.Bead) string {
 This Signal is an offshoot of a member of an open Initiative, and %s Offered:
 
 %s
-In the first round, alongside the frontier, offer adopting it and recommend yes or no against that Initiative's Done when. With several Initiatives the human picks one or none. Adopt only on the human's explicit yes for one Initiative: run `+"`mugicrew initiative adopt %s <initiativeID>`"+` BEFORE any mugicrew reconcile, so the successor is born inside the Initiative. On no, write nothing. If the human picks INITIATIVE, do not adopt: Initiatives never nest, so adoption and INITIATIVE are mutually exclusive. REJECT and DUPLICATE need no adoption.
-`, outsideReason(body), list.String(), signalID)
+In the first round, alongside the frontier, offer adopting it and recommend yes or no against that Initiative's Done when. With several Initiatives the human picks one or none. Adopt only on the human's explicit yes for one Initiative: run `+"`mugicrew initiative adopt %s <initiativeID>`"+` BEFORE any mugicrew reconcile, so the successor is born inside the Initiative. %s Settle REROUTE (after `+"`mugicrew triage locate`"+`) before the adopt: an offshoot whose code is only on one open Checkpoint is rerouted, not adopted. On no, write nothing. If the human picks INITIATIVE, do not adopt: Initiatives never nest, so adoption and INITIATIVE are mutually exclusive. REJECT and DUPLICATE need no adoption.
+`, outsideReason(body), list.String(), signalID, afterAdopt(signalID))
 }
 
 // outsideReason says why a Signal is outside its cause's Initiative: it quotes
@@ -295,10 +343,14 @@ func belongOffer(signalID string, required bool, others []bd.Bead) string {
 	}
 	move := ""
 	if list.Len() > 0 {
-		move = fmt.Sprintf(" Open Initiatives to move into:\n%s Offer `mugicrew initiative adopt %s <initiativeID>` on the human's explicit yes, then place the Signal against that Initiative's body.", list.String(), signalID)
+		move = fmt.Sprintf(" Open Initiatives to move into:\n%s Offer `mugicrew initiative adopt %s <initiativeID>` on the human's explicit yes. %s", list.String(), signalID, afterAdopt(signalID))
 	}
 	return "- If the Signal doesn't belong in this Initiative against Done when, offer REJECT or a move into another open Initiative. Never offer release: Require Initiatives refuses it." + move + "\n"
 }
+
+// MemberSection is memberSectionFor for the CLI's `triage member` verb (ADR 0431):
+// the same builder, so the verb prints what a launch would append.
+func MemberSection(sig bd.Bead) string { return memberSectionFor(sig) }
 
 // memberSectionFor reads the Signal's Initiative and its open siblings from one
 // listAll snapshot; "" when sig has no open Initiative parent or the read fails (logged).
@@ -306,7 +358,7 @@ func memberSectionFor(sig bd.Bead) string {
 	if sig.Parent == "" {
 		return ""
 	}
-	all, err := listAll()
+	all, err := bd.ListAll()
 	if err != nil {
 		slog.Warn("member.skipped", "bead", sig.ID, "err", err.Error())
 		return ""
@@ -339,7 +391,7 @@ func orderedSection(sig bd.Bead, ini bd.Bead, all []bd.Bead) string {
 	if order == "" { // the filing wrote no Order: line, so a blocks edge to a sibling is not an order
 		return ""
 	}
-	blockedBy, blocks, err := orderEdges(sig.ID)
+	blockedBy, blocks, err := bd.OrderEdges(sig.ID)
 	if err != nil {
 		slog.Warn("member.ordered.skipped", "bead", sig.ID, "err", err.Error())
 		return ""
@@ -410,7 +462,7 @@ func containerAmong(edges, all []bd.Bead, ini bd.Bead) bd.Bead {
 // bead under a Chart) to the first Initiative; the zero Bead if none.
 func initiativeAbove(src bd.Bead) (bd.Bead, error) {
 	// discovered-from rows carry no Parent, so read the source itself.
-	full, err := show(src.ID)
+	full, err := bd.Show(src.ID)
 	if err != nil {
 		return bd.Bead{}, err
 	}
@@ -419,7 +471,7 @@ func initiativeAbove(src bd.Bead) (bd.Bead, error) {
 		if id == "" {
 			break
 		}
-		p, err := show(id)
+		p, err := bd.Show(id)
 		if err != nil {
 			return bd.Bead{}, err
 		}
@@ -443,9 +495,9 @@ func offerSkipped(sigID, source string, err error) {
 
 // adoptionOffers is the open Initiatives sig is an offshoot of: none if sig has a
 // parent, else each discovered-from source's Initiative (at most two levels up) if unclosed, deduped, sorted by ID. A read failure drops that source (logged),
-// never the launch. A seam-driven read, so tests stay off bd.
+// never the launch.
 func adoptionOffers(sigID string) []bd.Bead {
-	sig, err := show(sigID)
+	sig, err := bd.Show(sigID)
 	if err != nil {
 		offerSkipped(sigID, "", err)
 		return nil
@@ -453,7 +505,7 @@ func adoptionOffers(sigID string) []bd.Bead {
 	if sig.Parent != "" {
 		return nil
 	}
-	srcs, err := discoveredFrom(sigID)
+	srcs, err := bd.DiscoveredFromSources(sigID)
 	if err != nil {
 		offerSkipped(sigID, "", err)
 		return nil
@@ -531,6 +583,7 @@ func chartSuccessor(sig bd.Bead) bd.Successor {
 		Title:       sig.Title,
 		Description: contract.ChartPlaceholderBody,
 		DraftedBy:   sig.ID,
+		Serializer:  bd.UnderClaim(sig.ID),
 	}
 }
 
@@ -547,16 +600,21 @@ func chartSuccessor(sig bd.Bead) bd.Successor {
 // re-run (or a crash mid-way) converges without a second successor, branch or
 // anchor. Both successors present is a mixed-leg graph: a loud error before any
 // write (ADR 0006) — the fast lane must never run beside a Chart.
+//
+// Its spawns (the Chart successor, its Survey), the raise_merges clear and the
+// fast-lane Anchor pin run under the Signal's claim (bd.UnderClaim), which the
+// triage session holds. A hand-run `mugicrew reconcile` holds no claim and is
+// outside that contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1).
 func reconcileSignal(sig bd.Bead, context string) error {
 	context, err := effectiveContext(sig, context)
 	if err != nil {
 		return err
 	}
-	specID, fastLane, err := successorOf(sig.ID, contract.KindSpec)
+	specID, fastLane, err := bd.SuccessorOf(sig.ID, contract.KindSpec)
 	if err != nil {
 		return err
 	}
-	chartID, charted, err := successorOf(sig.ID, contract.KindChart)
+	chartID, charted, err := bd.SuccessorOf(sig.ID, contract.KindChart)
 	if err != nil {
 		return err
 	}
@@ -584,7 +642,7 @@ func reconcileSignal(sig bd.Bead, context string) error {
 	}
 	if _, stale := sig.Metadata[RaiseMergesMeta]; stale && sig.Open() {
 		// merges with no reroute Drafts are a failed reroute's leftover (Spec decision 4)
-		if err := clearMetadata(sig.ID, RaiseMergesMeta); err != nil {
+		if err := bd.ClearMetadataUnder(sig.ID, RaiseMergesMeta, bd.UnderClaim(sig.ID)); err != nil {
 			return err
 		}
 	}
@@ -593,7 +651,7 @@ func reconcileSignal(sig bd.Bead, context string) error {
 	}
 	chart := chartSuccessor(sig)
 	chart.Context = context
-	if chart.Parent, err = initiativeOf(sig); err != nil {
+	if chart.Parent, err = bd.InitiativeOf(sig); err != nil {
 		return err
 	}
 	if !charted {
@@ -601,16 +659,31 @@ func reconcileSignal(sig bd.Bead, context string) error {
 			return err
 		}
 	}
-	chartID, _, err = spawnSuccessor(sig.ID, chart)
+	// Main is current before any spawn, so a failed fetch leaves no Chart or Survey behind.
+	// The fetch and the cut must agree on the repo, and the cut reads the Chart's stamped
+	// context (repoOf): on a first run the spawn stamps `context`, so it decides; on a re-run
+	// the existing Chart's stamp decides, so the fetch reads that same stamp.
+	fetchRepo := repoOfContext(context)
+	if charted {
+		existing, err := showSuccessor(chartID)
+		if err != nil {
+			return err
+		}
+		fetchRepo = repoOf(existing)
+	}
+	if err := fetchBeforeCut(fetchRepo); err != nil {
+		return err
+	}
+	chartID, _, err = bd.SpawnSuccessorIfAbsent(sig.ID, chart)
 	if err != nil {
 		return err
 	}
 	// sig.ID is the drafter, so the Survey spawns under the Signal's claim (UnderClaim).
-	if _, _, err := spawnSurvey(chartID, sig.Title, sig.ID); err != nil {
+	if _, _, err := bd.SpawnSurveyIfAbsent(chartID, sig.Title, sig.ID); err != nil {
 		return err
 	}
 	chartBranch := git.BranchName(string(contract.KindChart), chartID)
-	succ, err := successorBead(chartID)
+	succ, err := showSuccessor(chartID)
 	if err != nil {
 		return err
 	}
@@ -635,7 +708,7 @@ func reconcileSignal(sig bd.Bead, context string) error {
 // (ADR 0085), records the carry and returns what Carry skipped. A carry error
 // fails the reconcile, leaving pred open for the next reconcile to retry.
 func carryOrdering(pred bd.Bead, succ string) ([]bd.CarrySkip, error) {
-	moved, skipped, err := carry(pred.ID, succ)
+	moved, skipped, err := bd.Carry(pred.ID, succ)
 	return skipped, eventlog.RecordCarry(pred, succ, moved, skipped, err)
 }
 
@@ -658,11 +731,11 @@ func specTrailer(specID string) string {
 func reconcileFastLane(sig bd.Bead, specID string) error {
 	trailer := specTrailer(specID)
 	var sha string
-	succ, err := successorBead(specID)
+	succ, err := showSuccessor(specID)
 	if err != nil {
 		return err
 	}
-	sha, err = bd.Anchor(anchorSeams(showSpec), repoOf(succ), specID, trailer)
+	sha, err = bd.Anchor(anchorSeams(sig.ID), repoOf(succ), specID, trailer)
 	if err == nil && !sig.Open() {
 		return nil
 	}
@@ -686,6 +759,10 @@ func reconcileFastLane(sig bd.Bead, specID string) error {
 // Signal with no Spec (REJECT/DUPLICATE) — one already fast-laned and published is
 // a no-op. Mid-session the Signal stays open (ADR 0096), so a re-run after a drop
 // seeds a fresh Spec.
+//
+// The Spec spawns under the Signal's claim (bd.UnderClaim); a hand-run `mugicrew
+// reconcile --spec` holds none and is outside that contract (ADR 0423
+// (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1).
 func SeedSpec(sig bd.Bead, title, body, context string) error {
 	context, err := effectiveContext(sig, context)
 	if err != nil {
@@ -698,7 +775,7 @@ func SeedSpec(sig bd.Bead, title, body, context string) error {
 		return fmt.Errorf("reconcile --spec: empty Spec body for %s", sig.ID)
 	}
 	if !sig.Open() {
-		if _, seeded, err := successorOf(sig.ID, contract.KindSpec); err != nil || seeded {
+		if _, seeded, err := bd.SuccessorOf(sig.ID, contract.KindSpec); err != nil || seeded {
 			return err
 		}
 		return fmt.Errorf("reconcile --spec: signal %s is closed; refusing to fast-lane it", sig.ID)
@@ -714,17 +791,17 @@ func SeedSpec(sig bd.Bead, title, body, context string) error {
 	}
 	spec := specFastLaneSuccessor(sig, title, body)
 	spec.Context = context
-	if spec.Parent, err = initiativeOf(sig); err != nil {
+	if spec.Parent, err = bd.InitiativeOf(sig); err != nil {
 		return err
 	}
-	if _, seeded, err := successorOf(sig.ID, contract.KindSpec); err != nil {
+	if _, seeded, err := bd.SuccessorOf(sig.ID, contract.KindSpec); err != nil {
 		return err
 	} else if !seeded {
 		if err := refuseUnparented(sig.ID, "reconcile --spec", spec.Parent); err != nil {
 			return err
 		}
 	}
-	_, _, err = spawnSuccessor(sig.ID, spec)
+	_, _, err = bd.SpawnSuccessorIfAbsent(sig.ID, spec)
 	return err
 }
 
@@ -737,7 +814,7 @@ func specFastLaneSuccessor(sig bd.Bead, title, body string) bd.Successor {
 	if title == "" {
 		title = sig.Title
 	}
-	return bd.Successor{Kind: contract.KindSpec, Title: title, Description: body, DraftedBy: sig.ID}
+	return bd.Successor{Kind: contract.KindSpec, Title: title, Description: body, DraftedBy: sig.ID, Serializer: bd.UnderClaim(sig.ID)}
 }
 
 // SeedInitiative is the whole job of `reconcile <signal> --initiative` (Spec D3):
@@ -754,6 +831,10 @@ func specFastLaneSuccessor(sig bd.Bead, title, body string) bd.Successor {
 // ref is --ref ("" when omitted). It resolves as the trimmed --ref, else the
 // Signal's own ref when that is a jira- ref or Enforce external ID is on; under that
 // setting an empty one is refused. A ref that another Initiative carries is refused.
+//
+// The Initiative spawns under the Signal's claim (bd.UnderClaim); a hand-run
+// `mugicrew reconcile --initiative` holds none and is outside that contract (ADR 0423
+// (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1).
 func SeedInitiative(sig bd.Bead, title, body, ref string) error {
 	if sig.Kind != contract.KindSignal {
 		return fmt.Errorf("reconcile --initiative: %s is kind %q, not a signal", sig.ID, sig.Kind)
@@ -762,7 +843,7 @@ func SeedInitiative(sig bd.Bead, title, body, ref string) error {
 		return fmt.Errorf("reconcile --initiative: empty Initiative body for %s", sig.ID)
 	}
 	if !sig.Open() {
-		if _, seeded, err := successorOf(sig.ID, contract.KindInitiative); err != nil || seeded {
+		if _, seeded, err := bd.SuccessorOf(sig.ID, contract.KindInitiative); err != nil || seeded {
 			return err
 		}
 		return fmt.Errorf("reconcile --initiative: signal %s is closed; refusing to open an Initiative", sig.ID)
@@ -782,7 +863,8 @@ func SeedInitiative(sig bd.Bead, title, body, ref string) error {
 		return fmt.Errorf("reconcile --initiative: Enforce external ID is on and %s has no ref; ask the human which issue the Initiative mirrors and pass --ref <R>", sig.ID)
 	}
 	if ref != "" {
-		// ponytail: check-then-create, no lock for the accepted race
+		// ponytail: check-then-create across Signals, so no one claim serializes it: an
+		// accepted race, no lock (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §2).
 		clash, err := refClash(sig.ID, ref)
 		if err != nil || clash != "" {
 			if err == nil {
@@ -796,8 +878,8 @@ func SeedInitiative(sig bd.Bead, title, body, ref string) error {
 	} else if title == "" {
 		title = sig.Title
 	}
-	iniID, _, err := spawnSuccessor(sig.ID, bd.Successor{
-		Kind: contract.KindInitiative, Container: true, Title: title, Description: body, DraftedBy: sig.ID, ExternalRef: ref,
+	iniID, _, err := bd.SpawnSuccessorIfAbsent(sig.ID, bd.Successor{
+		Kind: contract.KindInitiative, Container: true, Title: title, Description: body, DraftedBy: sig.ID, ExternalRef: ref, Serializer: bd.UnderClaim(sig.ID),
 	})
 	if err == nil {
 		var skipped []bd.CarrySkip
@@ -818,7 +900,7 @@ func printLatchSkips(iniID string, skipped []bd.CarrySkip) error {
 		if s.Reason != "initiative" {
 			continue
 		}
-		l, err := show(s.Bead)
+		l, err := bd.Show(s.Bead)
 		if err != nil {
 			return err
 		}
@@ -837,8 +919,15 @@ func latchVerbKey(ref string) (verb, key string) {
 	if k, ok := strings.CutPrefix(ref, bd.MRLatchRefPrefix); ok {
 		// MRCanonical's <host>/<path>!<iid> is not a ref `latch mr` reads back
 		// (ParseMRRef takes it as a path on the Forge host), so print the MR's web URL.
-		if p, iid, err := forge.ParseMRCanonical(k); err == nil {
-			return "mr", fmt.Sprintf("https://%s/%s/-/merge_requests/%d", p.Host, p.Path(), iid)
+		// A deploy-reach Latch's ref tail is <canon>@deployed:<env>; the condition
+		// rides back as --until so re-latching keeps it (ADR 0432 §5).
+		canon, cond, hasCond := strings.Cut(k, "@")
+		suffix := ""
+		if hasCond {
+			suffix = " --until " + cond
+		}
+		if p, iid, err := forge.ParseMRCanonical(canon); err == nil {
+			return "mr", fmt.Sprintf("https://%s/%s/-/merge_requests/%d", p.Host, p.Path(), iid) + suffix
 		}
 		return "mr", k
 	}
@@ -848,11 +937,11 @@ func latchVerbKey(ref string) (verb, key string) {
 // refClash is the ID of an Initiative other than sig's own already-spawned one that
 // carries ref, open or closed; "" when none does.
 func refClash(sigID, ref string) (string, error) {
-	hits, err := initiativesByRef(ref)
+	hits, err := bd.InitiativesByRef(ref)
 	if err != nil || len(hits) == 0 {
 		return "", err
 	}
-	own, _, err := successorOf(sigID, contract.KindInitiative)
+	own, _, err := bd.SuccessorOf(sigID, contract.KindInitiative)
 	if err != nil {
 		return "", err
 	}
@@ -869,7 +958,7 @@ func refClash(sigID, ref string) (string, error) {
 // caused-by successor of, refusing to do what, or a failed read; else nil.
 func refuseBeside(sigID, leg, what string, kinds ...contract.Kind) error {
 	for _, k := range kinds {
-		id, ok, err := successorOf(sigID, k)
+		id, ok, err := bd.SuccessorOf(sigID, k)
 		if err != nil {
 			return err
 		}
@@ -880,48 +969,43 @@ func refuseBeside(sigID, leg, what string, kinds ...contract.Kind) error {
 	return nil
 }
 
-// Seams over the bd/git legs reconcileSignal and SeedSpec drive, so the Signal's
-// Chart and fast-lane legs are testable with no live bd/git. These alias the real
-// package funcs; the luffy test swaps them.
+// Seams over the git legs reconcileSignal and SeedSpec drive, so the Signal's Chart
+// and fast-lane legs are testable with no live git. The bd legs reach bd.Core
+// directly; the luffy tests seed a bdtest graph.
 var (
-	successorOf    = bd.SuccessorOf
-	spawnSuccessor = bd.SpawnSuccessorIfAbsent
-	spawnSurvey    = bd.SpawnSurveyIfAbsent
-	cutBranch      = git.CutBranch
+	cutBranch = git.CutBranch
 
 	// The child-repo legs of a nested context's Signal (Spec D2, D3); repoOf reads
 	// no config for an unlabelled bead.
-	repoOf = contexts.RepoOf
-	// successorBead reads the successor, whose context: drives the repo legs (a
-	// pre-bound member Signal carries one too, but the successor's wins); a Workspace with no repo = context skips the read.
-	successorBead = func(id string) (bd.Bead, error) {
-		if len(contexts.Repos()) == 0 {
-			return bd.Bead{}, nil
-		}
-		return bd.Show(id)
-	}
-	stampCut         = contexts.StampCut
-	repoCut          = func(r git.Repo, name, base string) (bool, error) { return r.CutBranch(name, base) }
-	repoLanded       = func(r git.Repo, trailer string) (string, error) { return r.LandedBase(trailer) }
-	repoTip          = func(r git.Repo) (string, error) { return r.ResolveProbeBase() }
-	repoFetch        = func(r git.Repo) (string, error) { return r.FetchMainline() }
-	landStrategy     = git.LandStrategyName
-	showSpec         = bd.Show
-	updateBody       = bd.Update
-	setDescription   = bd.SetDescription // the Anchor: pin write, which the luffy test swaps (the one shared-seam edit FR 25 allows, kept as a var so luffy's stubbed tests never reach the real core)
-	fetchForge       = func() (string, error) { return git.FetchMainline(git.ForgeRemote()) }
-	listAll          = bd.ListAll
-	carry            = bd.Carry
-	carryTargets     = bd.CarryTargets
-	initiativeOf     = bd.InitiativeOf
-	initiativesByRef = bd.InitiativesByRef
+	repoOf        = contexts.RepoOf
+	repoOfContext = contexts.RepoOfContext
+	stampCut      = contexts.StampCut
+	repoCut       = func(r git.Repo, name, base string) (bool, error) { return r.CutBranch(name, base) }
+	repoLanded    = func(r git.Repo, trailer string) (string, error) { return r.LandedBase(trailer) }
+	repoTip       = func(r git.Repo) (string, error) { return r.ResolveProbeBase() }
+	repoFetch     = func(r git.Repo) (string, error) { return r.FetchMainline() }
+	landStrategy  = git.LandStrategyName
+	// fetchBeforeCut brings main current before a branch cut, under push and gitlab.
+	fetchBeforeCut = func(r git.Repo) error { return r.FetchMainlineBeforeCut() }
+	fetchForge     = func() (string, error) { return git.FetchMainline(git.ForgeRemote()) }
 )
+
+// showSuccessor reads the successor, whose context: drives the repo legs (a pre-bound
+// member Signal carries one too, but the successor's wins); a Workspace with no repo
+// = context skips the read.
+func showSuccessor(id string) (bd.Bead, error) {
+	if len(contexts.Repos()) == 0 {
+		return bd.Bead{}, nil
+	}
+	return bd.Show(id)
+}
 
 // stdout is where reconcile --initiative prints; the luffy test swaps it.
 var stdout io.Writer = os.Stdout
 
-// anchorSeams binds the package seams for bd.Anchor; show reads the Spec bead.
-func anchorSeams(show func(string) (bd.Bead, error)) bd.AnchorSeams {
-	return bd.AnchorSeams{Strategy: landStrategy, Show: show, SetDescription: setDescription, Fetch: fetchForge, RepoFetch: repoFetch,
-		Landed: repoLanded, Tip: repoTip}
+// anchorSeams binds the package seams for bd.Anchor. The Anchor: pin write is the
+// triaged Signal's claim-serialized SetDescription, the Spec being its successor.
+func anchorSeams(sigID string) bd.AnchorSeams {
+	return bd.AnchorSeams{Strategy: landStrategy, Show: bd.Show, SetDescription: bd.SetDescription, Under: bd.UnderClaim(sigID),
+		Fetch: fetchForge, RepoFetch: repoFetch, Landed: repoLanded, Tip: repoTip}
 }

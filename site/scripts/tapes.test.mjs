@@ -9,7 +9,7 @@ const settings = fs.readFileSync(path.join(dir, '..', 'settings.tape'), 'utf8');
 const tapes = fs.readdirSync(dir).filter((f) => f.endsWith('.tape'));
 
 test('the kit holds a tape for every scene', () => {
-  const want = ['hero-loop', 'grilling', 'approval', 'loop-start-ps', 'tui-stats', 'graph-map', 'install', 'first-signal'];
+  const want = ['hero-loop', 'grilling', 'approval', 'install', 'first-signal'];
   assert.deepEqual(tapes.map((f) => f.replace('.tape', '')).sort(), want.sort());
 });
 

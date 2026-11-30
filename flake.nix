@@ -58,7 +58,16 @@
           nativeCheckInputs = [ pkgs.git pkgs.procps ];
           # contract.NewInvocation materializes the Crew docs under
           # os.UserCacheDir(); the sandbox HOME (/homeless-shelter) is unwritable.
-          preCheck = ''export HOME="$TMPDIR"'';
+          # MUGICREW_TUI_CPU_GUARD arms the tui test binary's CPU budget guard (ADR 0448).
+          preCheck = ''
+            export HOME="$TMPDIR"
+            export MUGICREW_TUI_CPU_GUARD=1
+            # go test drops a passing package's stderr; the guard also appends its reading here.
+            export MUGICREW_TUI_CPU_LOG="$TMPDIR/tui-cpu.log"
+          '';
+          postCheck = ''
+            cat "$MUGICREW_TUI_CPU_LOG" || true
+          '';
         };
       in
       {

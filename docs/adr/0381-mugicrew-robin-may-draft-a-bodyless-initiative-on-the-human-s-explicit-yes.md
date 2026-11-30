@@ -1,6 +1,7 @@
 # ADR 0381: mugicrew Robin may draft a bodyless Initiative on the human's explicit yes
 
 Status: Accepted
+Amended by: ADR 0435 (mugicrew-robin-fixes-eligible-signals-on-the-human-s-numbered-list-yes) §8 (§4's no adoption: she adopts an eligible Signal on the human's yes)
 Date: 2026-10-28
 Amends: ADR 0132 (initiative-born-at-triage…) §1; ADR 0190 (an-initiative-may-be-started-from-the-initiatives-tab…) §1; ADR 0194 (a-robin-discussion-is-an-off-spine-discussion-bead), Robin's one creatable kind.
 

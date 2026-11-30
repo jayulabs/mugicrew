@@ -1,6 +1,8 @@
 package bd
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,7 +14,7 @@ import (
 // mugicrew-the-bd-core-types-its-write-class…, and the test-seam ADR). Its signature is
 // its ADR 0070 (mugicrew-one-bd-write-rule) write class:
 //   - a read takes no class;
-//   - a commutative or idempotent write takes none either (AddEdge, AddLabels, AddComment, Close);
+//   - a commutative or idempotent write takes none either (AddEdge, RemoveEdge, Supersede, AddLabels, AddComment, Close);
 //   - a single insert takes none (Create), or the Serializer of its read-then-create (ADR 0413);
 //   - a CAS write takes its guard (Claim, Unclaim);
 //   - a read-then-write takes the Serializer it runs under (SetField, Delete, Reopen);
@@ -25,6 +27,17 @@ type Core interface {
 	Ready() ([]Bead, error)
 	Edges(id string, dir Dir, typ string) ([]EdgeRow, error)
 	Comments(id string) ([]Comment, error)
+	// Skeleton is every edge and every bead's id, kind, status, type, created time, closed time
+	// and close reason, with no title and no body (ADR 0442 §1): one source for DefaultIDs,
+	// ListSubtree, LoadLineage, Kinds and Spine.
+	Skeleton() (Skeleton, error)
+	// SearchClosed is bd search <word> -s closed: the closed beads whose title or id contains
+	// word, in any case, in bd's search row shape (no parent, no dependencies). A read.
+	SearchClosed(word string) ([]Bead, error)
+	// GraphDir is the absolute Bead Graph dir bd resolves from root (bd where --json): a
+	// *NoGraphError when none resolves, a plain error when bd is missing or its output is
+	// unreadable. A read; the floor and the fake answer a seeded directory.
+	GraphDir(root string) (string, error)
 
 	AddEdge(from, to, typ string) error
 	RemoveEdge(from, to string) error
@@ -38,7 +51,17 @@ type Core interface {
 	Reopen(id string, s Serializer) error
 	Delete(ids []string, s Serializer) error
 	AddComment(id, text string) error
+	// AppendNotes adds one line to id's notes (bd update --append-notes): a single commutative
+	// store call, so no Serializer.
+	AppendNotes(id, line string) error
 	SetField(id string, f Field, value string, s Serializer) error
+	// SetFields writes several whole fields of id in one call under s: the cli runs one
+	// bd update carrying every flag, the fake applies all of them or none. The fields are
+	// written in the order given; a field named twice is refused.
+	SetFields(id string, fs []FieldValue, s Serializer) error
+	// UnsetMetadata removes one key from id's metadata, keeping the others: bd merges
+	// metadata on update, so SetField(Metadata) cannot drop a key.
+	UnsetMetadata(id, key string, s Serializer) error
 	Batch(ops []Op) error
 }
 
@@ -86,12 +109,16 @@ const (
 	Metadata    Field = "metadata"
 	ParentField Field = "parent"
 	TitleField  Field = "title"
-	// Priority has no production caller: the TUI's +/- edit and Luffy's triage run
-	// bd update --priority directly, and the Forge Review tail no longer writes it
-	// (ADR 0410 (mugicrew-effective-priority-is-the-most-urgent…)); only bdtest's contract
-	// uses it. A successor's birth level rides CreateSpec.Priority instead.
+	// Priority is written whole by the TUI's +/- bump, an accepted race (ADR 0438 §2); a
+	// successor's birth level rides CreateSpec.Priority instead.
 	Priority Field = "priority"
 )
+
+// FieldValue is one whole-field write of a SetFields call.
+type FieldValue struct {
+	Field Field
+	Value string
+}
 
 // CreateSpec is one bead Create inserts.
 type CreateSpec struct {
@@ -101,6 +128,8 @@ type CreateSpec struct {
 	Parent      string
 	Labels      []string
 	Deps        []Edge // edges from the new bead: From is empty, To and Type name the target; Type "" is blocks
+	Incoming    []Edge // edges to the new bead: To is empty, From names the source, Type is blocks (ADR 0413 amendment); rendered blocks:<from>
+	Metadata    Meta   // bd metadata set at birth; nil is unset
 	ExternalRef string
 	Deferred    bool       // born a Draft
 	NoInherit   bool       // --no-inherit-labels
@@ -121,6 +150,21 @@ func depArg(d Edge) (string, error) {
 	return d.Type + ":" + d.To, nil
 }
 
+// incomingArg renders an Incoming edge as one bd create --deps entry. bd's --deps reads blocks:X
+// reversed (X depends on the new bead), which is the one reversed form a Create allows.
+func incomingArg(e Edge) (string, error) {
+	if e.To != "" {
+		return "", fmt.Errorf("create incoming %s -> %s: To must be empty, the edge ends at the new bead", e.From, e.To)
+	}
+	if e.Type != "blocks" {
+		return "", fmt.Errorf("create incoming from %s: type %q refused, only blocks may be incoming", e.From, e.Type)
+	}
+	if e.From == "" {
+		return "", errors.New("create incoming: From must name the source bead")
+	}
+	return "blocks:" + e.From, nil
+}
+
 // Op is one line of an atomic Batch.
 type Op struct {
 	Verb                     string // "dep add", "open", "close"
@@ -132,7 +176,8 @@ func OpenOp(id, title string) Op     { return Op{Verb: "open", ID: id, Title: ti
 func CloseOp(id, reason string) Op   { return Op{Verb: "close", ID: id, Why: reason} }
 
 // Serializer names what makes a read-then-write exclusive (ADR 0070 §1). The real core
-// ignores it; the bdtest fake checks it. It is sealed to three kinds (ADR 0380).
+// ignores it; the bdtest fake checks it. It is sealed to four kinds: a claim, a land lock, a
+// hold (ADR 0380) and an accepted race (ADR 0438, mugicrew-tui-keypress-writes-are-ruled-per-site…, §3).
 type Serializer interface{ serializer() }
 
 // ClaimSer is "under the claim on ID": the predecessor's, container's or creator's.
@@ -177,6 +222,17 @@ func (h HoldSer) Live() bool { return h.live != nil && h.live() }
 
 // UnderHold is the serializer "under the hold name", live while live reports true.
 func UnderHold(name string, live func() bool) Serializer { return HoldSer{name, live} }
+
+// AcceptedRaceSer is a read-then-write whose guard read is unserialized on purpose: the ADR
+// and section that accept the race are recorded. The fake accepts it without a check.
+type AcceptedRaceSer struct{ ADR, Section string }
+
+func (AcceptedRaceSer) serializer() {}
+
+// AcceptedRace is the serializer "an accepted race", naming the ADR and section that accept it
+// (ADR 0438 §3). Its callers are pinned to the sites of ADR 0438 §2 by a test; the section
+// argument is a string literal "2: <site>" naming the row, which that test reads.
+func AcceptedRace(adr, section string) Serializer { return AcceptedRaceSer{adr, section} }
 
 // core is the process default; Use swaps it.
 var core Core = cli{}
@@ -254,6 +310,14 @@ func (cli) Ready() ([]Bead, error) {
 	return parseBeads([]byte(out))
 }
 
+func (cli) SearchClosed(word string) ([]Bead, error) {
+	out, err := run("search", word, "-s", "closed", "-n", "0", "--json")
+	if err != nil {
+		return nil, err
+	}
+	return parseBeads([]byte(out))
+}
+
 func (cli) Edges(id string, dir Dir, typ string) ([]EdgeRow, error) {
 	args := []string{"dep", "list", id, "--direction=" + string(dir), "--json"}
 	if typ != "" {
@@ -315,16 +379,30 @@ func (cli) Create(s CreateSpec) (string, error) {
 	if s.Parent != "" {
 		args = append(args, "--parent", s.Parent)
 	}
-	if len(s.Deps) > 0 {
-		deps := make([]string, len(s.Deps))
-		for i, d := range s.Deps {
+	if len(s.Deps)+len(s.Incoming) > 0 {
+		deps := make([]string, 0, len(s.Deps)+len(s.Incoming))
+		for _, d := range s.Deps {
 			a, err := depArg(d)
 			if err != nil {
 				return "", err
 			}
-			deps[i] = a
+			deps = append(deps, a)
+		}
+		for _, e := range s.Incoming {
+			a, err := incomingArg(e)
+			if err != nil {
+				return "", err
+			}
+			deps = append(deps, a)
 		}
 		args = append(args, "--deps", strings.Join(deps, ","))
+	}
+	if s.Metadata != nil {
+		blob, err := json.Marshal(s.Metadata)
+		if err != nil {
+			return "", fmt.Errorf("create metadata: %w", err)
+		}
+		args = append(args, "--metadata", string(blob))
 	}
 	if s.ExternalRef != "" {
 		args = append(args, "--external-ref", s.ExternalRef)
@@ -386,8 +464,35 @@ func (cli) AddComment(id, text string) error {
 	return err
 }
 
+func (cli) AppendNotes(id, line string) error {
+	_, err := run("update", id, "--append-notes", line)
+	return err
+}
+
 func (cli) SetField(id string, f Field, value string, _ Serializer) error {
 	_, err := run("update", id, "--"+string(f), value)
+	return err
+}
+
+func (cli) SetFields(id string, fs []FieldValue, _ Serializer) error {
+	if len(fs) == 0 {
+		return fmt.Errorf("bd update %s: no fields to write", id)
+	}
+	args := []string{"update", id}
+	seen := map[Field]bool{}
+	for _, fv := range fs {
+		if seen[fv.Field] {
+			return fmt.Errorf("bd update %s: field %q named twice", id, fv.Field)
+		}
+		seen[fv.Field] = true
+		args = append(args, "--"+string(fv.Field), fv.Value)
+	}
+	_, err := run(args...)
+	return err
+}
+
+func (cli) UnsetMetadata(id, key string, _ Serializer) error {
+	_, err := run("update", id, "--unset-metadata", key)
 	return err
 }
 

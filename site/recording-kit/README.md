@@ -20,5 +20,3 @@ The grilling tape runs against `stub-bin/claude`, a scripted stand-in for the
 claude CLI (a live session needs a sign-in and real plan usage); it is on PATH
 for that tape only. The first-signal tape does the same with `stub-triage/claude`,
 which shows the triage verdict.
-The loop-start-ps tape does the same with `stub-loop/claude`, which stays up so
-the efforts the loop dispatches read alive in `mugicrew ps`.

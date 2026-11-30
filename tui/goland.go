@@ -62,7 +62,7 @@ func (m Model) gotoLand(id string) (Model, tea.Cmd) {
 		snap[b.ID] = b
 	}
 	fetch := func() tea.Msg {
-		st, ok, err := listSubtree(id, snap)
+		st, ok, err := bd.ListSubtree(id, snap)
 		return demandMsg{gen: gen, land: true, id: id, prov: head, st: st, stOK: ok, err: err, undo: undo}
 	}
 	return m, fetch

@@ -9,99 +9,102 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
 )
 
-// rerouteGraph extends the fast-lane fakes with what the reroute leg reads and
-// writes: the host Checkpoint and its children, the Drafts created so far, and the
-// metadata recorded on the Signal.
+// rerouteGraph extends the bdtest signal graph with what the reroute leg reads and
+// writes: the host Checkpoint and its children seeded in the graph, the Drafts the leg
+// files, and the metadata recorded on the Signal, all read back through f.Bead and Edges.
 type rerouteGraph struct {
 	*fakeSignalGraph
-	beads     map[string]bd.Bead
-	hasSpec   bool
-	landed    bool
-	kids      map[string][]bd.Bead // host children by kind
-	gated     []bd.Bead            // open pivots the host blocks
-	drafts    []bd.Bead
-	created   []bd.Successor
-	deps      [][]string
-	meta      map[string]any
-	cleared   []string
-	notes     []string
-	failAfter int // createDraft fails once this many have been created (0: never)
+	landed bool
+	notes  []string
 }
 
-const hostID = "ws-cp"
+const (
+	hostID   = "ws-cp"
+	waiterID = "ws-waiter"
+)
 
-func stubRerouteSeams(t *testing.T) *rerouteGraph {
+func stubRerouteSeams(t *testing.T) *rerouteGraph { return newRerouteGraph(t, t, true) }
+
+// newRerouteGraph seeds the host Checkpoint beside the Signal (claimed, or not to watch
+// the fake refuse a write). ft is the TB the fake reports violations to.
+func newRerouteGraph(t *testing.T, ft testing.TB, claimed bool) *rerouteGraph {
 	t.Helper()
-	g := &rerouteGraph{fakeSignalGraph: stubSignalSeams(t), hasSpec: true, kids: map[string][]bd.Bead{}, meta: map[string]any{},
-		beads: map[string]bd.Bead{hostID: {ID: hostID, Kind: contract.KindCheckpoint, Status: "in_progress", Title: "host"}}}
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		if b, ok := g.beads[id]; ok {
-			return b, nil
-		}
-		return bd.Bead{}, fmt.Errorf("no bead %s", id)
-	})
-	swap(t, &initiativeOf, func(b bd.Bead) (string, error) {
-		if p := g.beads[b.Parent]; b.Parent != "" && p.Kind == contract.KindInitiative && p.Unclosed() {
-			return p.ID, nil
-		}
-		return "", nil
-	})
-	swap(t, &specOf, func(string) (string, bool, error) { return "ws-spec-of-host", g.hasSpec, nil })
+	g := &rerouteGraph{fakeSignalGraph: newSignalGraph(t, ft, claimed)}
+	g.seed(bd.Bead{ID: hostID, Kind: contract.KindCheckpoint, Status: "in_progress", Title: "host"})
+	g.dependent(waiterID) // the Signal's ordering dependent, for a carry to move
+	g.seed(bd.Bead{ID: "ws-spec-of-host", Kind: contract.KindSpec, Status: "closed"})
+	g.f.Mutate(hostID, func(b *bd.Bead) { b.CausedBy = "ws-spec-of-host" })
 	swap(t, &repoLanded, func(_ git.Repo, tr string) (string, error) {
 		if g.landed && tr == "Checkpoint: "+hostID {
 			return "landedsha", nil
 		}
 		return "", git.ErrNotLanded
 	})
-	swap(t, &childrenOfKind, func(_ string, k contract.Kind) ([]bd.Bead, error) { return g.kids[string(k)], nil })
-	swap(t, &surgeriesOf, func(string) ([]bd.Bead, error) { return g.kids["surgery"], nil })
-	swap(t, &hostPivots, func(string) ([]bd.Bead, error) { return g.gated, nil })
-	swap(t, &draftsOf, func(string) ([]bd.Bead, error) { return g.drafts, nil })
-	swap(t, &createDraft, func(pred string, s bd.Successor, deps ...string) (string, error) {
-		if g.failAfter > 0 && len(g.created) >= g.failAfter {
-			g.failAfter = 0
-			return "", errors.New("bd down")
-		}
-		id := fmt.Sprintf("ws-d%d", len(g.created)+1)
-		g.created = append(g.created, s)
-		g.deps = append(g.deps, deps)
-		var meta bd.Meta
-		if s.Metadata != "" {
-			_ = json.Unmarshal([]byte(s.Metadata), &meta)
-		}
-		g.drafts = append(g.drafts, bd.Bead{ID: id, Kind: s.Kind, Status: "deferred", CausedBy: pred, Parent: s.Parent, DiscoveredFrom: discoveredIDs(deps), Metadata: meta})
-		return id, nil
-	})
-	swap(t, &clearMetadata, func(id, key string) error { g.cleared = append(g.cleared, id+"/"+key); return nil })
-	swap(t, &setMetadata, func(id, key string, v any) error { g.meta[id+"/"+key] = v; return nil })
 	swap(t, &notify, func(_, format string, a ...any) { g.notes = append(g.notes, fmt.Sprintf(format, a...)) })
-	swap(t, &carryTargets, func(pred, ord, latch string) ([]string, []bd.CarrySkip, error) {
-		g.seq = append(g.seq, "carry "+pred+" "+ord+" "+latch)
-		return nil, nil, g.carryErr
-	})
 	swap(t, &mrURL, func(bd.Bead) string { return "https://gl/mr/7" })
 	return g
 }
 
-func discoveredIDs(deps []string) []string {
-	var out []string
-	for _, d := range deps {
-		if id, ok := strings.CutPrefix(d, "discovered-from:"); ok {
-			out = append(out, id)
+// noSpec cuts the host off its Spec, so SpecOf finds none.
+func (g *rerouteGraph) noSpec() {
+	g.f.Mutate(hostID, func(b *bd.Bead) { b.CausedBy = "" })
+}
+
+// carries are the beads that wait on the host: the Signal's ordering dependents once carried.
+func (g *rerouteGraph) carries() []string { return g.carried(hostID) }
+
+// kid seeds a child of the host.
+func (g *rerouteGraph) kid(b bd.Bead) {
+	b.Parent = hostID
+	g.seed(b)
+}
+
+// gate seeds bs as beads the host depends on by blocks: the pivots that gate it.
+func (g *rerouteGraph) gate(bs ...bd.Bead) {
+	g.seed(bs...)
+	g.f.Mutate(hostID, func(h *bd.Bead) {
+		for _, b := range bs {
+			h.BlockedBy = append(h.BlockedBy, b.ID)
+		}
+	})
+}
+
+// draft is the one Draft the leg filed with this body.
+func (g *rerouteGraph) draft(t testing.TB, body string) bd.Bead {
+	t.Helper()
+	for _, b := range g.spawned() {
+		if b.Description == body {
+			return b
 		}
 	}
-	return out
+	t.Fatalf("no filed Draft with body %q in %+v", body, g.spawned())
+	return bd.Bead{}
+}
+
+// merges reads the raise_merges metadata off id, nil when absent.
+func (g *rerouteGraph) merges(t testing.TB, id string) []RaiseMerge {
+	t.Helper()
+	raw, ok := g.f.Bead(id).Metadata[RaiseMergesMeta]
+	if !ok {
+		return nil
+	}
+	var ms []RaiseMerge
+	if err := json.Unmarshal(raw, &ms); err != nil {
+		t.Fatalf("raise_merges on %s: %v", id, err)
+	}
+	return ms
 }
 
 func (g *rerouteGraph) nothingWritten(t *testing.T, what string) {
 	t.Helper()
-	if len(g.created) != 0 || len(g.meta) != 0 || len(g.cleared) != 0 || g.spawns != 0 || len(g.seq) != 0 {
-		t.Errorf("%s: created=%d meta=%v spawns=%d carries=%v, want nothing written", what, len(g.created), g.meta, g.spawns, g.seq)
+	if _, has := g.f.Bead("ws-sig").Metadata[RaiseMergesMeta]; has || len(g.spawned()) != 0 || len(g.carries()) != 0 {
+		t.Errorf("%s: metadata=%v spawned=%d carries=%v, want nothing written", what, g.f.Bead("ws-sig").Metadata, len(g.spawned()), g.carries())
 	}
 }
 
@@ -111,40 +114,68 @@ func critiqueItem(body string) RerouteItem { return RerouteItem{Body: body} }
 // Spec FR 14–16: each pivot is a kind:pivot Draft by the Signal, caused-by it, with
 // raise_checkpoint metadata; each Critique is a Draft by the Signal parented to the
 // host and caused-by the Signal; the first --critique after a --pivot is its Ask
-// Critique, discovered-from the pivot.
+// Critique, discovered-from the pivot. The Drafts take bd's default priority, not the
+// Signal's.
 func TestSeedRerouteDraftShape(t *testing.T) {
 	g := stubRerouteSeams(t)
+	g.f.Mutate("ws-sig", func(b *bd.Bead) { b.Priority = 0 })
 	items := []RerouteItem{pivotItem("pivot A"), critiqueItem("ask A"), critiqueItem("plain"), pivotItem("pivot B"), critiqueItem("ask B")}
 	if err := SeedReroute(openSignal(), hostID, items, nil); err != nil {
 		t.Fatalf("SeedReroute: %v", err)
 	}
-	if len(g.created) != 5 {
-		t.Fatalf("created %d, want 5", len(g.created))
+	if n := len(g.spawned()); n != 5 {
+		t.Fatalf("created %d, want 5", n)
 	}
+	pA, pB := g.draft(t, "pivot A"), g.draft(t, "pivot B")
 	type shape struct {
-		kind               contract.Kind
-		body, parent, meta string
-		deps               []string
+		kind           contract.Kind
+		parent, meta   string
+		discoveredFrom []string
 	}
-	var got []shape
-	for i, s := range g.created {
-		if s.DraftedBy != "ws-sig" || s.Container {
-			t.Errorf("%+v: want a leaf Draft by the Signal", s)
+	want := map[string]shape{
+		"pivot A": {contract.KindPivot, "", `"ws-cp"`, nil},
+		"ask A":   {contract.KindCritique, hostID, "", []string{pA.ID}},
+		"plain":   {contract.KindCritique, hostID, "", nil},
+		"pivot B": {contract.KindPivot, "", `"ws-cp"`, nil},
+		"ask B":   {contract.KindCritique, hostID, "", []string{pB.ID}},
+	}
+	for body, w := range want {
+		b := g.draft(t, body)
+		meta := ""
+		if raw, ok := b.Metadata[RaiseCheckpointMeta]; ok {
+			meta = string(raw)
 		}
-		got = append(got, shape{s.Kind, s.Description, s.Parent, s.Metadata, g.deps[i]})
+		if b.Kind != w.kind || b.Status != "deferred" || !b.HasLabel(contract.DraftedBy("ws-sig")) || !b.HasLabel("kind:"+string(w.kind)) ||
+			b.CausedBy != "ws-sig" || b.Parent != w.parent || meta != w.meta || !slices.Equal(b.DiscoveredFrom, w.discoveredFrom) || b.Container {
+			t.Errorf("%s = %+v, want %+v as a leaf Draft by the Signal, caused-by it", body, b, w)
+		}
+		if b.Priority != 2 {
+			t.Errorf("%s priority = %d, want bd's default, not the Signal's", body, b.Priority)
+		}
 	}
-	meta := `{"raise_checkpoint":"ws-cp"}`
-	want := []shape{
-		{contract.KindPivot, "pivot A", "", meta, nil},
-		{contract.KindCritique, "ask A", hostID, "", []string{"discovered-from:ws-d1"}},
-		{contract.KindCritique, "plain", hostID, "", nil},
-		{contract.KindPivot, "pivot B", "", meta, nil},
-		{contract.KindCritique, "ask B", hostID, "", []string{"discovered-from:ws-d4"}},
+	rows, err := g.f.Edges(hostID, bd.Up, "parent-child")
+	if err != nil || len(rows) != 3 {
+		t.Errorf("host children = %v, %v, want the 3 Critiques", rows, err)
 	}
-	if !slices.EqualFunc(got, want, func(a, b shape) bool {
-		return a.kind == b.kind && a.body == b.body && a.parent == b.parent && a.meta == b.meta && slices.Equal(a.deps, b.deps)
-	}) {
-		t.Errorf("drafts = %+v\nwant     %+v", got, want)
+}
+
+// With the Signal's claim unheld the fake refuses the raise_merges write and, with no
+// merges to record, the Draft create: nothing is filed.
+func TestSeedRerouteUnheldClaimIsRefused(t *testing.T) {
+	for name, merges := range map[string][]RaiseMerge{"metadata write": {{Pivot: "ws-old", Evidence: "e", After: 1}}, "draft create": nil} {
+		ft := &faultT{TB: t}
+		g := newRerouteGraph(t, ft, false)
+		g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
+		err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c"), critiqueItem("ask")}, merges)
+		if err == nil || len(ft.errs) == 0 {
+			t.Errorf("%s: err = %v, violations = %v, want the fake to refuse the write", name, err, ft.errs)
+		}
+		if n := len(g.spawned()); n != 0 {
+			t.Errorf("%s: filed %d Drafts, want none", name, n)
+		}
+		if _, has := g.f.Bead("ws-sig").Metadata[RaiseMergesMeta]; has {
+			t.Errorf("%s: raise_merges written without the claim", name)
+		}
 	}
 }
 
@@ -153,14 +184,11 @@ func TestSeedRerouteDraftShape(t *testing.T) {
 func TestSeedRerouteRecordsTriageReroute(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	g := stubRerouteSeams(t)
-	g.gated = []bd.Bead{{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}}
-	g.beads["ws-old"] = g.gated[0]
+	g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{pivotItem("p"), critiqueItem("c"), critiqueItem("ask")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "same FR", After: 2}}); err != nil {
 		t.Fatalf("SeedReroute: %v", err)
 	}
-	again := openSignal()
-	raw, _ := json.Marshal(g.meta["ws-sig/raise_merges"])
-	again.Metadata = bd.Meta{"raise_merges": raw}
+	again := g.f.Bead("ws-sig")
 	if err := reconcileSignal(again, ""); err != nil {
 		t.Fatalf("flagless re-run: %v", err)
 	}
@@ -174,7 +202,8 @@ func TestSeedRerouteRecordsTriageReroute(t *testing.T) {
 		t.Fatalf("events = %+v, want a triage.reroute per run", *evs)
 	}
 	a := re[0].Attrs
-	if a["host"] != hostID || fmt.Sprint(a["pivots"]) != "[ws-d1]" || fmt.Sprint(a["critiques"]) != "[ws-d2 ws-d3]" || fmt.Sprint(a["merges"]) != "[ws-old]" {
+	pivots, crit, ask := g.draft(t, "p").ID, g.draft(t, "c").ID, g.draft(t, "ask").ID
+	if a["host"] != hostID || fmt.Sprint(a["pivots"]) != "["+pivots+"]" || fmt.Sprint(a["critiques"]) != "["+crit+" "+ask+"]" || fmt.Sprint(a["merges"]) != "[ws-old]" {
 		t.Errorf("attrs = %+v, want host, pivots, critiques and merges", a)
 	}
 	if fmt.Sprint(re[1].Attrs["merges"]) != "[ws-old]" || re[1].Attrs["host"] != hostID {
@@ -186,35 +215,55 @@ func TestSeedRerouteRecordsTriageReroute(t *testing.T) {
 // the host and its Latches onto the first pivot Draft, else the first Critique Draft;
 // a flagless re-run re-asks the idempotent carry rather than stacking another.
 func TestSeedRerouteCarries(t *testing.T) {
+	// seedCarry gives the Signal an open Latch to carry (newRerouteGraph seeds its ordering dependent).
+	seedCarry := func(g *rerouteGraph) {
+		g.seed(bd.Bead{ID: "ws-latch", Kind: contract.KindLatch, Status: "open", Title: "jira wait"})
+		g.f.Mutate("ws-sig", func(b *bd.Bead) { b.BlockedBy = append(b.BlockedBy, "ws-latch") })
+	}
 	g := stubRerouteSeams(t)
+	seedCarry(g)
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c1"), pivotItem("p"), critiqueItem("ask")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"carry ws-sig ws-cp ws-d2"}; !slices.Equal(g.seq, want) {
-		t.Errorf("carries = %v, want %v (Latches to the first pivot)", g.seq, want)
+	p := g.draft(t, "p").ID
+	if got := g.carried(hostID); !slices.Equal(got, []string{waiterID}) {
+		t.Errorf("host waited on by %v, want the Signal's ordering dependent", got)
 	}
-	if err := reconcileSignal(openSignal(), ""); err != nil {
+	if got := g.f.Bead(p).BlockedBy; !slices.Equal(got, []string{"ws-latch"}) {
+		t.Errorf("first pivot Draft blocked by %v, want the Latch (Latches go to the first pivot)", got)
+	}
+	if got := g.f.Bead(g.draft(t, "c1").ID).BlockedBy; len(got) != 0 {
+		t.Errorf("Critique Draft blocked by %v, want nothing carried", got)
+	}
+	if err := reconcileSignal(g.f.Bead("ws-sig"), ""); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"carry ws-sig ws-cp ws-d2", "carry ws-sig ws-cp ws-d2"}; !slices.Equal(g.seq, want) {
-		t.Errorf("carries after re-run = %v, want the same targets", g.seq)
+	if got := g.carried(hostID); !slices.Equal(got, []string{waiterID}) || !slices.Equal(g.f.Bead(p).BlockedBy, []string{"ws-latch"}) {
+		t.Errorf("after the re-run host waited on by %v, pivot blocked by %v, want the same carry once", got, g.f.Bead(p).BlockedBy)
 	}
 
 	g2 := stubRerouteSeams(t)
+	seedCarry(g2)
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c1"), critiqueItem("c2")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"carry ws-sig ws-cp ws-d1"}; !slices.Equal(g2.seq, want) {
-		t.Errorf("Critique-only carries = %v, want %v", g2.seq, want)
+	if got := g2.f.Bead(g2.draft(t, "c1").ID).BlockedBy; !slices.Equal(got, []string{"ws-latch"}) {
+		t.Errorf("first Critique Draft blocked by %v, want the Latch", got)
+	}
+	if got := g2.f.Bead(g2.draft(t, "c2").ID).BlockedBy; len(got) != 0 {
+		t.Errorf("second Critique Draft blocked by %v, want nothing carried", got)
 	}
 }
 
 // A failed carry fails the reconcile, leaving the Drafts for the next run to carry.
 func TestSeedRerouteCarryErrorFails(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.carryErr = errors.New("bd down")
+	g.f.FailOn("AddEdge", "*", errors.New("bd down"))
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c")}, nil); err == nil {
 		t.Fatal("want the carry error")
+	}
+	if len(g.spawned()) != 1 {
+		t.Errorf("spawned %d beads, want the Critique Draft left for the next run", len(g.spawned()))
 	}
 }
 
@@ -223,20 +272,26 @@ func TestSeedRerouteCarryErrorFails(t *testing.T) {
 // Critique carries the Ask and is what the publish closes the Signal on.
 func TestSeedRerouteRecordsMergesOnSignal(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.gated = []bd.Bead{{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}}
-	g.beads["ws-old"] = g.gated[0]
+	g.f.Mutate("ws-sig", func(b *bd.Bead) { b.Metadata = bd.Meta{"keep": json.RawMessage(`"me"`)} })
+	g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("ask")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "same FR"}}); err != nil {
 		t.Fatalf("SeedReroute: %v", err)
 	}
-	got, ok := g.meta["ws-sig/raise_merges"].([]RaiseMerge)
-	if !ok || len(got) != 1 || got[0].Pivot != "ws-old" || got[0].Evidence != "same FR" {
-		t.Errorf("signal metadata = %v, want raise_merges naming ws-old with its evidence", g.meta)
+	got := g.merges(t, "ws-sig")
+	if len(got) != 1 || got[0].Pivot != "ws-old" || got[0].Evidence != "same FR" {
+		t.Errorf("signal metadata = %v, want raise_merges naming ws-old with its evidence", g.f.Bead("ws-sig").Metadata)
 	}
-	if len(g.created) != 1 {
-		t.Errorf("created = %v, want only the Ask Critique", g.created)
+	if string(g.f.Bead("ws-sig").Metadata["keep"]) != `"me"` {
+		t.Errorf("signal metadata = %v, want its other keys kept", g.f.Bead("ws-sig").Metadata)
 	}
-	if !slices.Equal(g.deps[0], []string{"discovered-from:ws-old"}) {
-		t.Errorf("Ask Critique deps = %v, want discovered-from the merged pivot (Spec FR 16)", g.deps[0])
+	if n := len(g.spawned()); n != 1 {
+		t.Errorf("created %d, want only the Ask Critique", n)
+	}
+	if ask := g.draft(t, "ask"); !slices.Equal(ask.DiscoveredFrom, []string{"ws-old"}) {
+		t.Errorf("Ask Critique discovered-from = %v, want the merged pivot (Spec FR 16)", ask.DiscoveredFrom)
+	}
+	if old := g.f.Bead("ws-old"); old.Status != "open" || len(old.Metadata) != 0 || len(old.Labels) != 0 {
+		t.Errorf("merge target = %+v, want nothing written to it", old)
 	}
 }
 
@@ -244,16 +299,15 @@ func TestSeedRerouteRecordsMergesOnSignal(t *testing.T) {
 // earlier pivot or merge took, as for a --pivot.
 func TestSeedRerouteMergeAskPairsByArgvPosition(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.gated = []bd.Bead{{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}}
-	g.beads["ws-old"] = g.gated[0]
+	g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
 	items := []RerouteItem{critiqueItem("plain"), pivotItem("p"), critiqueItem("ask p"), critiqueItem("ask merge")}
 	if err := SeedReroute(openSignal(), hostID, items, []RaiseMerge{{Pivot: "ws-old", Evidence: "e", After: 2}}); err != nil {
 		t.Fatalf("SeedReroute: %v", err)
 	}
-	want := [][]string{nil, nil, {"discovered-from:ws-d2"}, {"discovered-from:ws-old"}}
-	for i, w := range want {
-		if !slices.Equal(g.deps[i], w) {
-			t.Errorf("draft %d deps = %v, want %v", i, g.deps[i], w)
+	want := map[string][]string{"plain": nil, "p": nil, "ask p": {g.draft(t, "p").ID}, "ask merge": {"ws-old"}}
+	for body, w := range want {
+		if got := g.draft(t, body).DiscoveredFrom; !slices.Equal(got, w) {
+			t.Errorf("%q discovered-from = %v, want %v", body, got, w)
 		}
 	}
 }
@@ -277,59 +331,52 @@ func TestReconcileRerouteRefusesMergeWithoutAsk(t *testing.T) {
 // Spec FR 17–19, 24, 27, 29, 23 and the Ask rule: every refusal writes nothing.
 func TestSeedRerouteRefusals(t *testing.T) {
 	ok := []RerouteItem{pivotItem("p"), critiqueItem("c")}
+	oldPivot := bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
 	cases := map[string]struct {
 		setup func(g *rerouteGraph, sig *bd.Bead)
 		items []RerouteItem
 		merge []RaiseMerge
 		want  string
 	}{
-		"signal closed": {func(_ *rerouteGraph, s *bd.Bead) { s.Status = "closed" }, ok, nil, "not open"},
-		"initiative member": {func(g *rerouteGraph, s *bd.Bead) {
-			s.Parent = "ws-ini"
-			g.beads["ws-ini"] = bd.Bead{ID: "ws-ini", Kind: contract.KindInitiative, Status: "open"}
-		}, ok, nil, "Initiative"},
-		"jira":             {func(_ *rerouteGraph, s *bd.Bead) { s.ExternalRef = "jira-PROJ-1" }, ok, nil, "Jira"},
-		"chart successor":  {func(g *rerouteGraph, _ *bd.Bead) { g.succ[contract.KindChart] = "c" }, ok, nil, "chart"},
-		"spec successor":   {func(g *rerouteGraph, _ *bd.Bead) { g.succ[contract.KindSpec] = "s" }, ok, nil, "spec"},
-		"initiative succ.": {func(g *rerouteGraph, _ *bd.Bead) { g.succ[contract.KindInitiative] = "i" }, ok, nil, "initiative"},
+		"signal closed":     {func(_ *rerouteGraph, s *bd.Bead) { s.Status = "closed" }, ok, nil, "not open"},
+		"initiative member": {func(_ *rerouteGraph, s *bd.Bead) { s.Parent = "ws-init" }, ok, nil, "Initiative"},
+		"jira":              {func(_ *rerouteGraph, s *bd.Bead) { s.ExternalRef = "jira-PROJ-1" }, ok, nil, "Jira"},
+		"chart successor":   {func(g *rerouteGraph, _ *bd.Bead) { g.setSucc(contract.KindChart, "c") }, ok, nil, "chart"},
+		"spec successor":    {func(g *rerouteGraph, _ *bd.Bead) { g.setSucc(contract.KindSpec, "s") }, ok, nil, "spec"},
+		"initiative succ.":  {func(g *rerouteGraph, _ *bd.Bead) { g.setSucc(contract.KindInitiative, "i") }, ok, nil, "initiative"},
 		"existing drafts": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.drafts = []bd.Bead{{ID: "ws-x", Kind: contract.KindPivot, CausedBy: "ws-sig"}}
+			g.seed(bdtest.Draft("ws-sig", bd.Bead{ID: "ws-x", Kind: contract.KindPivot, CausedBy: "ws-sig"}))
 		}, ok, nil, "drop and re-triage to change the reroute"},
-		"host missing": {func(g *rerouteGraph, _ *bd.Bead) { delete(g.beads, hostID) }, ok, nil, hostID},
-		"host closed":  {func(g *rerouteGraph, _ *bd.Bead) { b := g.beads[hostID]; b.Status = "closed"; g.beads[hostID] = b }, ok, nil, "not an open"},
+		"host missing": {func(g *rerouteGraph, _ *bd.Bead) {
+			if err := g.f.Delete([]string{hostID}, bd.UnderClaim("ws-sig")); err != nil {
+				t.Fatal(err)
+			}
+		}, ok, nil, hostID},
+		"host closed": {func(g *rerouteGraph, _ *bd.Bead) { g.f.Mutate(hostID, func(b *bd.Bead) { b.Status = "closed" }) }, ok, nil, "not an open"},
 		"host not cp": {func(g *rerouteGraph, _ *bd.Bead) {
-			b := g.beads[hostID]
-			b.Kind = contract.KindChart
-			g.beads[hostID] = b
+			g.f.Mutate(hostID, func(b *bd.Bead) { b.Kind = contract.KindChart })
 		}, ok, nil, "not an open"},
-		"no spec": {func(g *rerouteGraph, _ *bd.Bead) { g.hasSpec = false }, ok, nil, "no Spec"},
+		"no spec": {func(g *rerouteGraph, _ *bd.Bead) { g.noSpec() }, ok, nil, "no Spec"},
 		"open landing": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.kids["landing"] = []bd.Bead{{ID: "ws-l", Kind: contract.KindLanding, Status: "open"}}
+			g.kid(bd.Bead{ID: "ws-l", Kind: contract.KindLanding, Status: "open"})
 		}, ok, nil, "landing"},
 		"trailer on main":  {func(g *rerouteGraph, _ *bd.Bead) { g.landed = true }, ok, nil, "landed"},
 		"pivot w/o ask":    {nil, []RerouteItem{pivotItem("p")}, nil, "Ask Critique"},
 		"ask before pivot": {nil, []RerouteItem{critiqueItem("c"), pivotItem("p")}, nil, "Ask Critique"},
 		"empty body":       {nil, []RerouteItem{pivotItem("  "), critiqueItem("c")}, nil, "empty"},
 		"merge draft": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.beads["ws-old"] = bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "deferred"}
-			g.gated = []bd.Bead{g.beads["ws-old"]}
+			g.gate(bdtest.Draft("ws-x", bd.Bead{ID: "ws-old", Kind: contract.KindPivot}))
 		}, []RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "ws-old"},
-		"merge not gating": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.beads["ws-old"] = bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
-		}, []RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "ws-old"},
+		"merge not gating": {func(g *rerouteGraph, _ *bd.Bead) { g.seed(oldPivot) },
+			[]RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "ws-old"},
 		"merge not pivot": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.beads["ws-old"] = bd.Bead{ID: "ws-old", Kind: contract.KindCritique, Status: "open"}
-			g.gated = []bd.Bead{g.beads["ws-old"]}
+			g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindCritique, Status: "open"})
 		}, []RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "ws-old"},
-		"merge w/o ask": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.beads["ws-old"] = bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
-			g.gated = []bd.Bead{g.beads["ws-old"]}
-		}, []RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e", After: 1}}, "Ask Critique"},
+		"merge w/o ask": {func(g *rerouteGraph, _ *bd.Bead) { g.gate(oldPivot) },
+			[]RerouteItem{critiqueItem("c")}, []RaiseMerge{{Pivot: "ws-old", Evidence: "e", After: 1}}, "Ask Critique"},
 		"nothing asked": {nil, nil, nil, "at least one --pivot or --critique"},
-		"merge only": {func(g *rerouteGraph, _ *bd.Bead) {
-			g.beads["ws-old"] = bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}
-			g.gated = []bd.Bead{g.beads["ws-old"]}
-		}, nil, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "needs a --critique carrying the Ask"},
+		"merge only": {func(g *rerouteGraph, _ *bd.Bead) { g.gate(oldPivot) },
+			nil, []RaiseMerge{{Pivot: "ws-old", Evidence: "e"}}, "needs a --critique carrying the Ask"},
 	}
 	for name, tc := range cases {
 		g := stubRerouteSeams(t)
@@ -337,13 +384,9 @@ func TestSeedRerouteRefusals(t *testing.T) {
 		if tc.setup != nil {
 			tc.setup(g, &sig)
 		}
-		preexisting := len(g.drafts)
 		err := SeedReroute(sig, hostID, tc.items, tc.merge)
 		if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
 			t.Errorf("%s: err = %v, want one mentioning %q", name, err, tc.want)
-		}
-		if len(g.drafts) != preexisting {
-			t.Errorf("%s: drafts grew", name)
 		}
 		g.nothingWritten(t, name)
 	}
@@ -352,7 +395,7 @@ func TestSeedRerouteRefusals(t *testing.T) {
 // Spec FR 18: the landing refusal tells the human to triage again after the land.
 func TestSeedRerouteLandingMessage(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.kids["landing"] = []bd.Bead{{ID: "ws-l", Kind: contract.KindLanding, Status: "in_progress"}}
+	g.kid(bd.Bead{ID: "ws-l", Kind: contract.KindLanding, Status: "in_progress"})
 	err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c")}, nil)
 	if err == nil || !strings.Contains(err.Error(), "is landing") || !strings.Contains(err.Error(), "triage") {
 		t.Errorf("err = %v, want the host-is-landing message", err)
@@ -363,12 +406,12 @@ func TestSeedRerouteLandingMessage(t *testing.T) {
 // Signal do not refuse.
 func TestSeedRerouteIgnoresOtherPivotsAndRequireInitiatives(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.gated = []bd.Bead{{ID: "ws-other", Kind: contract.KindPivot, Status: "open"}}
+	g.gate(bd.Bead{ID: "ws-other", Kind: contract.KindPivot, Status: "open"})
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c")}, nil); err != nil {
 		t.Errorf("SeedReroute: %v", err)
 	}
-	if len(g.created) != 1 {
-		t.Errorf("created %d, want the one Critique", len(g.created))
+	if n := len(g.spawned()); n != 1 {
+		t.Errorf("created %d, want the one Critique", n)
 	}
 }
 
@@ -376,8 +419,9 @@ func TestSeedRerouteIgnoresOtherPivotsAndRequireInitiatives(t *testing.T) {
 // no open Landing; a note naming an open Surgery. Neither refuses.
 func TestSeedRerouteWarnsOfMRAndNotesSurgery(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.kids["mr-watch"] = []bd.Bead{{ID: "ws-w", Kind: contract.KindMRWatch, Status: "open"}}
-	g.kids["surgery"] = []bd.Bead{{ID: "ws-sg", Kind: contract.KindSurgery, Status: "open", Title: "fix by hand"}, {ID: "ws-old-sg", Kind: contract.KindSurgery, Status: "closed"}}
+	g.kid(bd.Bead{ID: "ws-w", Kind: contract.KindMRWatch, Status: "open"})
+	g.kid(bd.Bead{ID: "ws-sg", Kind: contract.KindSurgery, Status: "open", Title: "fix by hand"})
+	g.kid(bd.Bead{ID: "ws-old-sg", Kind: contract.KindSurgery, Status: "closed"})
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c")}, nil); err != nil {
 		t.Fatalf("SeedReroute: %v", err)
 	}
@@ -396,54 +440,52 @@ func TestSeedRerouteWarnsOfMRAndNotesSurgery(t *testing.T) {
 // A flagged re-run with no --merge-into replaces leftover merges (clears the key), and
 // a Chart or fast-lane reconcile clears them too: no merges survive without Drafts.
 func TestLeftoverRerouteMergesAreCleared(t *testing.T) {
+	leftover := bd.Meta{RaiseMergesMeta: json.RawMessage(`[{"pivot":"ws-old"}]`), "keep": json.RawMessage(`"me"`)}
 	g := stubRerouteSeams(t)
+	g.f.Mutate("ws-sig", func(b *bd.Bead) { b.Metadata = leftover })
 	if err := SeedReroute(openSignal(), hostID, []RerouteItem{critiqueItem("c")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"ws-sig/" + RaiseMergesMeta}; !slices.Equal(g.cleared, want) {
-		t.Errorf("reroute re-run cleared %v, want %v", g.cleared, want)
+	meta := g.f.Bead("ws-sig").Metadata
+	if _, left := meta[RaiseMergesMeta]; left || string(meta["keep"]) != `"me"` {
+		t.Errorf("reroute re-run left metadata %v, want %s cleared and the other key kept", meta, RaiseMergesMeta)
 	}
 
 	g = stubRerouteSeams(t)
-	sig := openSignal()
-	sig.Metadata = bd.Meta{RaiseMergesMeta: json.RawMessage(`[{"pivot":"ws-old"}]`)}
-	if err := reconcileSignal(sig, ""); err != nil {
+	g.f.Mutate("ws-sig", func(b *bd.Bead) { b.Metadata = leftover })
+	if err := reconcileSignal(g.f.Bead("ws-sig"), ""); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"ws-sig/" + RaiseMergesMeta}; !slices.Equal(g.cleared, want) {
-		t.Errorf("chart leg cleared %v, want %v", g.cleared, want)
+	if _, left := g.f.Bead("ws-sig").Metadata[RaiseMergesMeta]; left {
+		t.Errorf("chart leg left %s on the Signal", RaiseMergesMeta)
 	}
 }
 
 func TestRerouteRerunAfterCrashConverges(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.failAfter = 1
-	items := []RerouteItem{pivotItem("p"), critiqueItem("ask")}
-	if err := SeedReroute(openSignal(), hostID, items, nil); err == nil {
-		t.Fatal("want the crash error")
-	}
-	// pivot exists, its Ask Critique does not: the flagless run cannot invent a body.
-	n := len(g.created)
-	err := reconcileSignal(openSignal(), "")
+	// a crash left the pivot, but not its Ask Critique: the flagless run cannot invent a body.
+	g.seed(bdtest.Draft("ws-sig", bd.Bead{ID: "ws-p", Kind: contract.KindPivot, CausedBy: "ws-sig", Metadata: bd.Meta{RaiseCheckpointMeta: json.RawMessage(`"ws-cp"`)}}))
+	err := reconcileSignal(g.f.Bead("ws-sig"), "")
 	if err == nil || !strings.Contains(err.Error(), "Ask Critique") {
 		t.Errorf("flagless re-run over a half-filed pivot = %v, want a drop-and-re-triage error", err)
 	}
-	if len(g.created) != n || g.spawns != 0 {
-		t.Errorf("created %d→%d spawns=%d, a flagless run must write no Draft and no Chart", n, len(g.created), g.spawns)
+	if n := len(g.spawned()); n != 0 || len(g.cuts) != 0 {
+		t.Errorf("spawned=%d cuts=%v, a flagless run must write no Draft and no Chart", n, g.cuts)
 	}
 
 	// A complete set converges: the flagless run takes the reroute leg, not the Chart leg.
 	g2 := stubRerouteSeams(t)
+	items := []RerouteItem{pivotItem("p"), critiqueItem("ask")}
 	if err := SeedReroute(openSignal(), hostID, items, nil); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := reconcileSignal(openSignal(), ""); err != nil {
+		if err := reconcileSignal(g2.f.Bead("ws-sig"), ""); err != nil {
 			t.Fatalf("flagless reconcile: %v", err)
 		}
 	}
-	if len(g2.created) != 2 || g2.spawns != 0 || len(g2.cuts) != 0 {
-		t.Errorf("created=%d spawns=%d cuts=%v, want the 2 Drafts and no Chart", len(g2.created), g2.spawns, g2.cuts)
+	if n := len(g2.spawned()); n != 2 || len(g2.cuts) != 0 {
+		t.Errorf("spawned=%d cuts=%v, want the 2 Drafts and no Chart", n, g2.cuts)
 	}
 }
 
@@ -451,26 +493,26 @@ func TestRerouteRerunAfterCrashConverges(t *testing.T) {
 // SeedInitiative refuse beside reroute Drafts, writing nothing.
 func TestOtherLegsRefuseBesideRerouteDrafts(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.drafts = []bd.Bead{{ID: "ws-p", Kind: contract.KindPivot, Status: "deferred", CausedBy: "ws-sig"},
-		{ID: "ws-c", Kind: contract.KindCritique, Status: "deferred", CausedBy: "ws-sig", Parent: hostID, DiscoveredFrom: []string{"ws-p"}}}
-	g.succ[contract.KindSpec] = "ws-spec" // a fast-lane leg beside reroute Drafts
+	g.seed(bdtest.Draft("ws-sig", bd.Bead{ID: "ws-p", Kind: contract.KindPivot, CausedBy: "ws-sig"}),
+		bdtest.Draft("ws-sig", bd.Bead{ID: "ws-c", Kind: contract.KindCritique, CausedBy: "ws-sig", Parent: hostID, DiscoveredFrom: []string{"ws-p"}}))
+	g.setSucc(contract.KindSpec, "ws-spec") // a fast-lane leg beside reroute Drafts
 	if err := reconcileSignal(openSignal(), ""); err == nil {
 		t.Error("fast-lane leg beside reroute Drafts must error")
 	}
-	delete(g.succ, contract.KindSpec)
-	g.succ[contract.KindChart] = "ws-chart"
+	g.drop(t, contract.KindSpec)
+	g.setSucc(contract.KindChart, "ws-chart")
 	if err := reconcileSignal(openSignal(), ""); err == nil {
 		t.Error("Chart leg beside reroute Drafts must error")
 	}
-	delete(g.succ, contract.KindChart)
+	g.drop(t, contract.KindChart)
 	if err := SeedSpec(openSignal(), "", "body", ""); err == nil {
 		t.Error("SeedSpec beside reroute Drafts must error")
 	}
 	if err := SeedInitiative(openSignal(), "", "body", ""); err == nil {
 		t.Error("SeedInitiative beside reroute Drafts must error")
 	}
-	if g.spawns != 0 || len(g.cuts) != 0 || g.anchors != 0 || len(g.seq) != 0 {
-		t.Errorf("spawns=%d cuts=%v anchors=%d seq=%v, want nothing written", g.spawns, g.cuts, g.anchors, g.seq)
+	if len(g.spawned()) != 0 || len(g.cuts) != 0 || len(g.carries()) != 0 {
+		t.Errorf("spawned=%d cuts=%v carries=%v, want nothing written", len(g.spawned()), g.cuts, g.carries())
 	}
 }
 
@@ -479,12 +521,12 @@ func TestOtherLegsRefuseBesideRerouteDrafts(t *testing.T) {
 func TestChartLegRefusesBesidePublishedReroute(t *testing.T) {
 	for _, k := range []contract.Kind{contract.KindPivot, contract.KindCritique} {
 		g := stubRerouteSeams(t)
-		g.succ[k] = "ws-succ"
+		g.setSucc(k, "ws-succ")
 		if err := reconcileSignal(openSignal(), ""); err == nil {
 			t.Errorf("Chart leg beside a %s successor must error", k)
 		}
-		if g.spawns != 0 {
-			t.Errorf("spawns=%d, want nothing written", g.spawns)
+		if n := len(g.spawned()); n != 0 {
+			t.Errorf("spawned=%d, want nothing written", n)
 		}
 	}
 }
@@ -493,15 +535,14 @@ func TestChartLegRefusesBesidePublishedReroute(t *testing.T) {
 // first Draft exists.
 func TestSeedRerouteRecordsMergesBeforeFirstDraft(t *testing.T) {
 	g := stubRerouteSeams(t)
-	g.gated = []bd.Bead{{ID: "ws-old", Kind: contract.KindPivot, Status: "open"}}
-	g.beads["ws-old"] = g.gated[0]
-	g.failAfter = 1
+	g.gate(bd.Bead{ID: "ws-old", Kind: contract.KindPivot, Status: "open"})
+	g.f.FailOn("Create", "*", errors.New("bd down"))
 	items := []RerouteItem{pivotItem("p"), critiqueItem("ask"), critiqueItem("merge ask")}
 	if err := SeedReroute(openSignal(), hostID, items, []RaiseMerge{{Pivot: "ws-old", Evidence: "same FR", After: 2}}); err == nil {
 		t.Fatal("want the crash error")
 	}
-	if _, ok := g.meta["ws-sig/raise_merges"]; !ok {
-		t.Errorf("signal metadata = %v, want raise_merges written before the crash", g.meta)
+	if got := g.merges(t, "ws-sig"); len(got) != 1 || got[0].Pivot != "ws-old" {
+		t.Errorf("signal metadata = %v, want raise_merges written before the crash", g.f.Bead("ws-sig").Metadata)
 	}
 }
 
@@ -518,12 +559,10 @@ func TestSeedRerouteTitlesDraftsFromTheirBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"FR: 12 index choice", "most_cited drives from the wrong index", "no heading here"}
-	var got []string
-	for _, s := range g.created {
-		got = append(got, s.Title)
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("titles = %q, want %q", got, want)
+	for i, it := range items {
+		if got := g.draft(t, it.Body).Title; got != want[i] {
+			t.Errorf("title of %q = %q, want %q", it.Body, got, want[i])
+		}
 	}
 }
 

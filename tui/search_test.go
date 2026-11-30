@@ -13,33 +13,39 @@ import (
 	"jayulabs.org/mugicrew/contract"
 )
 
-func searchModel(t *testing.T) (Model, *[]string) {
+func searchModel(t *testing.T) Model {
 	t.Helper()
-	var words []string
-	seam(t, &searchClosed, func(w string) ([]bd.Bead, error) {
-		words = append(words, w)
-		return []bd.Bead{{ID: "old", Status: "closed", Title: "Alpha old", Kind: contract.KindBuild, Parent: "anc"}}, nil
-	})
 	m := demandModel(t, []bd.Bead{{ID: "a", Status: "open", Title: "Alpha open", Kind: contract.KindErrand}})
-	store := map[string]bd.Bead{
-		"anc": {ID: "anc", Status: "closed", Title: "Old chart", Kind: contract.KindChart, Container: true},
-		"old": {ID: "old", Status: "closed", Title: "Alpha old", Kind: contract.KindBuild, Parent: "anc"},
-		"sib": {ID: "sib", Status: "closed", Title: "Sibling", Kind: contract.KindBuild, Parent: "anc"},
-	}
-	seam(t, &listByID, func(ids []string) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, id := range ids {
-			if b, ok := store[id]; ok {
-				out = append(out, b)
-			}
-		}
-		return out, nil
-	})
-	seam(t, &listChildren, func(id string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "old", Status: "closed", Title: "Alpha old", Kind: contract.KindBuild, Parent: "anc"}, {ID: "sib", Status: "closed", Title: "Sibling", Kind: contract.KindBuild, Parent: "anc"}}, nil
-	})
+	graph(t).Seed(
+		bd.Bead{ID: "anc", Status: "closed", Title: "Old chart", Kind: contract.KindChart, Container: true},
+		bd.Bead{ID: "old", Status: "closed", Title: "Alpha old", Kind: contract.KindBuild, Parent: "anc"},
+		bd.Bead{ID: "sib", Status: "closed", Title: "Sibling", Kind: contract.KindBuild, Parent: "anc"},
+	)
 	m.tab = tabGraph
-	return m, &words
+	return m
+}
+
+// A search finds the closed beads whose title or id holds the word in any case, and no open one.
+func TestSearchFindsOnlyClosedBeadsByTitleOrIDInAnyCase(t *testing.T) {
+	m := demandModel(t, []bd.Bead{{ID: "a", Status: "open", Title: "Needle open", Kind: contract.KindErrand}})
+	graph(t).Seed(
+		bd.Bead{ID: "c1", Status: "closed", Title: "A NEEDLE here", Kind: contract.KindBuild},
+		bd.Bead{ID: "needle-2", Status: "closed", Title: "By id", Kind: contract.KindBuild},
+		bd.Bead{ID: "c3", Status: "closed", Title: "Unrelated", Kind: contract.KindBuild},
+	)
+	hits, err := bd.SearchClosed("needle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(hits); !slices.Equal(got, []string{"c1", "needle-2"}) && !slices.Equal(got, []string{"needle-2", "c1"}) {
+		t.Errorf("hits = %v, want c1 and needle-2 only", got)
+	}
+	m.tab = tabGraph
+	m, cmds := typeWords(t, m, "needle")
+	m, _ = send(t, m, batchSearch(cmds[5]))
+	if !m.hits["c1"] || !m.hits["needle-2"] || m.hits["c3"] || m.hits["a"] {
+		t.Errorf("hits = %v", m.hits)
+	}
 }
 
 func searchView(m Model) string { return ansi.Strip(m.View()) }
@@ -58,7 +64,7 @@ func typeWords(t *testing.T, m Model, text string) (Model, []tea.Cmd) {
 }
 
 func TestWordsShowOpenAtOnceThenStreamClosedUnderSearching(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "alpha")
 	m, _ = send(t, m, enterKey())
 	v := searchView(m)
@@ -96,7 +102,7 @@ func batchSearch(cmd tea.Cmd) tea.Msg {
 }
 
 func TestStaleSearchGenerationIsDropped(t *testing.T) {
-	m, words := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "al")
 	first := batchSearch(cmds[0])
 	m, _ = send(t, m, first) // the "a" search lands after "al" started
@@ -107,13 +113,10 @@ func TestStaleSearchGenerationIsDropped(t *testing.T) {
 	if g := m.tabAt(tabGraph).(graphTab); g.searching || !m.hits["old"] {
 		t.Errorf("current result dropped: searching %v hits %v", g.searching, m.hits)
 	}
-	if !slices.Equal(*words, []string{"a", "al"}) {
-		t.Errorf("searches %v", *words)
-	}
 }
 
 func TestNarrowingKeepsHitsUntilReplaced(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "alpha")
 	m, _ = send(t, m, batchSearch(cmds[4]))
 	m, _ = send(t, m, runeKey(" "))
@@ -128,7 +131,7 @@ func TestNarrowingKeepsHitsUntilReplaced(t *testing.T) {
 }
 
 func TestLeavingGraphReleasesClaimAndEntryReReadsIt(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "alpha")
 	m, _ = send(t, m, enterKey())
 	m, _ = send(t, m, batchSearch(cmds[4]))
@@ -148,13 +151,10 @@ func TestLeavingGraphReleasesClaimAndEntryReReadsIt(t *testing.T) {
 }
 
 func TestOpenMatchThatClosesStaysInHits(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "alpha")
 	m, _ = send(t, m, batchSearch(cmds[4]))
-	closed := bd.Bead{ID: "a", Status: "closed", Title: "Alpha open", Kind: contract.KindErrand}
-	seam(t, &listOpen, func() ([]bd.Bead, error) { return nil, nil })
-	seam(t, &defaultIDs, func() ([]string, error) { return []string{"a"}, nil })
-	seam(t, &listByID, func([]string) ([]bd.Bead, error) { return []bd.Bead{closed}, nil })
+	graph(t).Seed(bd.Bead{ID: "a", Status: "closed", Title: "Alpha open", Kind: contract.KindInitiative}) // in the default set
 	m = runLoad(t, m, m.loadSlow())
 	if !m.hits["a"] {
 		t.Errorf("closing match left the hits: %v", m.hits)
@@ -162,18 +162,10 @@ func TestOpenMatchThatClosesStaysInHits(t *testing.T) {
 }
 
 func TestOpenMatchThatClosesOutsideDefaultSetStaysInHits(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "alpha")
 	m, _ = send(t, m, batchSearch(cmds[4]))
-	closed := bd.Bead{ID: "a", Status: "closed", Title: "Alpha open", Kind: contract.KindErrand}
-	seam(t, &listOpen, func() ([]bd.Bead, error) { return nil, nil })
-	seam(t, &defaultIDs, func() ([]string, error) { return nil, nil })
-	seam(t, &listByID, func(ids []string) ([]bd.Bead, error) {
-		if slices.Contains(ids, "a") {
-			return []bd.Bead{closed}, nil
-		}
-		return nil, nil
-	})
+	graph(t).Seed(bd.Bead{ID: "a", Status: "closed", Title: "Alpha open", Kind: contract.KindErrand}) // outside the default set
 	m = runLoad(t, m, m.loadSlow())
 	if !m.hits["a"] {
 		t.Errorf("closing match outside the default set left the hits: %v", m.hits)
@@ -183,12 +175,12 @@ func TestOpenMatchThatClosesOutsideDefaultSetStaysInHits(t *testing.T) {
 func TestDeletedOnDemandBeadDropsOut(t *testing.T) {
 	has := func(m Model, id string) bool { return beadIndex(m.beads, id) >= 0 }
 	t.Run("search hit", func(t *testing.T) {
-		m, cmds := typeWords(t, func() Model { m, _ := searchModel(t); return m }(), "alpha")
+		m, cmds := typeWords(t, func() Model { m := searchModel(t); return m }(), "alpha")
 		m, _ = send(t, m, batchSearch(cmds[4]))
 		if !has(m, "old") {
 			t.Fatal("hit not loaded")
 		}
-		seam(t, &listByID, func([]string) ([]bd.Bead, error) { return nil, nil })
+		graph(t).Replace()
 		m = runLoad(t, m, m.loadSlow())
 		m = runLoad(t, m, m.loadSlow())
 		if has(m, "old") {
@@ -196,14 +188,13 @@ func TestDeletedOnDemandBeadDropsOut(t *testing.T) {
 		}
 	})
 	t.Run("G reveal", func(t *testing.T) {
-		m, _ := searchModel(t)
-		stubAncestors(t)
+		m := searchModel(t)
 		m, c := m.fetchReveal("old", true, func(m Model, _ string) (Model, tea.Cmd) { return m, nil })
 		m, _ = send(t, m, c())
 		if !has(m, "old") {
 			t.Fatal("revealed bead not loaded")
 		}
-		seam(t, &listByID, func([]string) ([]bd.Bead, error) { return nil, nil })
+		graph(t).Replace()
 		m = runLoad(t, m, m.loadSlow())
 		m = runLoad(t, m, m.loadSlow())
 		if has(m, "old") {
@@ -213,8 +204,7 @@ func TestDeletedOnDemandBeadDropsOut(t *testing.T) {
 }
 
 func TestRevealDoesNotStaleInFlightSearch(t *testing.T) {
-	stubAncestors(t)
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, cmds := typeWords(t, m, "a")
 	m, _ = m.fetchReveal("old", false, func(m Model, _ string) (Model, tea.Cmd) { return m, nil })
 	m, _ = send(t, m, batchSearch(cmds[0]))
@@ -224,7 +214,7 @@ func TestRevealDoesNotStaleInFlightSearch(t *testing.T) {
 }
 
 func TestFailedRevealClearsSearching(t *testing.T) {
-	m, _ := searchModel(t)
+	m := searchModel(t)
 	m, _ = m.fetchReveal("old", true, func(m Model, _ string) (Model, tea.Cmd) { return m, nil })
 	if !m.tabAt(tabGraph).(graphTab).searching {
 		t.Fatal("G did not start searching")

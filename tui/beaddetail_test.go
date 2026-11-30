@@ -4,20 +4,16 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 )
 
 func TestBeadDetailIsDrawerTextWithoutLaunchPreview(t *testing.T) {
 	beads := mdBeads()
-	orig := listOpen
-	t.Cleanup(func() { listOpen = orig })
-	listOpen = func() ([]bd.Bead, error) { return beads, nil }
+	graph(t).Seed(beads...)
 
 	const w = 60
 	got, err := BeadDetail(nil, nil, "md", w)
@@ -49,13 +45,12 @@ func TestBeadDetailIsDrawerTextWithoutLaunchPreview(t *testing.T) {
 }
 
 func TestBeadDetailErrors(t *testing.T) {
-	orig := listOpen
-	t.Cleanup(func() { listOpen = orig })
-	listOpen = func() ([]bd.Bead, error) { return mdBeads(), nil }
+	g := graph(t)
+	g.Seed(mdBeads()...)
 	if _, err := BeadDetail(nil, nil, "nope", 60); err == nil {
 		t.Error("unknown id: want an error")
 	}
-	listOpen = func() ([]bd.Bead, error) { return nil, errors.New("bd down") }
+	g.FailOn("List", "*", errors.New("bd down"))
 	if _, err := BeadDetail(nil, map[string]contract.Crewmate{}, "md", 60); err == nil || !strings.Contains(err.Error(), "bd down") {
 		t.Errorf("load failure: err = %v", err)
 	}
@@ -65,12 +60,8 @@ func TestBeadDetailShowsComments(t *testing.T) {
 	beads := mdBeads()
 	beads[0].CommentCount = 1
 	id := beads[0].ID
-	origO, origC := listOpen, listComments
-	t.Cleanup(func() { listOpen, listComments = origO, origC })
-	listOpen = func() ([]bd.Bead, error) { return beads, nil }
-	listComments = func(string) ([]bd.Comment, error) {
-		return []bd.Comment{{Author: "Franky", Text: "pane comment", Created: time.Now()}}, nil
-	}
+	graph(t).Seed(beads...)
+	seedComments(t, id, 1, "pane comment")
 	got, err := BeadDetail(nil, nil, id, 60)
 	if err != nil {
 		t.Fatal(err)
@@ -82,9 +73,7 @@ func TestBeadDetailShowsComments(t *testing.T) {
 
 func TestBeadDetailPaneHasRealRollup(t *testing.T) {
 	beads := mdBeads()
-	orig := listOpen
-	t.Cleanup(func() { listOpen = orig })
-	listOpen = func() ([]bd.Bead, error) { return beads, nil }
+	graph(t).Seed(beads...)
 	got, err := BeadDetail(nil, nil, "md", 60)
 	if err != nil {
 		t.Fatal(err)

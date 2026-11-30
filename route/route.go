@@ -152,12 +152,15 @@ func leaf(b bd.Bead, c string) Destination {
 	d := Destination{Placement: Worktree, Branch: git.EffortBranch(b.ID), Container: c}
 	base, based := git.ParseBase(b.Description)
 	tip, tipped := git.ParseTip(b.Description)
-	if b.Kind == contract.KindChartConflict || b.Kind == contract.KindConflict || (b.Kind == contract.KindCritique && based && tipped) {
+	// A sweep chart-conflict rewrites no history and runs after the Chart's other members
+	// have integrated, so its Tip: pin is stale by then: it squashes like any leaf.
+	sweep := b.Kind == contract.KindChartConflict && nami.BodyVariant(b.Description) == nami.ConflictSweep
+	if !sweep && (b.Kind == contract.KindChartConflict || b.Kind == contract.KindConflict || (b.Kind == contract.KindCritique && based && tipped)) {
 		d.Mode = Replace
 		d.Tip = tip
-		// A replay Conflict's Tip: is the stranded branch's old head, which the respin
+		// A replay conflict's Tip: is the stranded branch's old head, which the respin
 		// container never held: it replaces the empty cut at its Base: (Spec mc-d8xi1 D6).
-		if based && b.Kind == contract.KindConflict && nami.BodyVariant(b.Description) == nami.ConflictReplay {
+		if based && (b.Kind == contract.KindConflict || b.Kind == contract.KindChartConflict) && nami.BodyVariant(b.Description) == nami.ConflictReplay {
 			d.Tip = base
 		}
 	}

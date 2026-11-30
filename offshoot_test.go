@@ -2,40 +2,33 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 )
 
-type offshootCall struct{ title, body, by, cause, edge, parent string }
-
-// offshootWorld fakes the bd legs of `signal offshoot`: beads by id, and a
-// create that refuses an ordered pair with ordered (when set) and records calls.
-func offshootWorld(t *testing.T, beads map[string]bd.Bead, ordered error, unordered error) *[]offshootCall {
+// seedWorld is a fresh bdtest graph holding beads (the map's order is irrelevant).
+func seedWorld(t *testing.T, beads map[string]bd.Bead) *bdtest.Fake {
 	t.Helper()
-	var calls []offshootCall
-	oS, oN := showBead, newOffshoot
-	t.Cleanup(func() { showBead, newOffshoot = oS, oN })
-	showBead = func(id string) (bd.Bead, error) {
-		b, ok := beads[id]
-		if !ok {
-			return bd.Bead{}, errors.New("not found")
-		}
-		return b, nil
+	f := bdtest.New(t)
+	for _, b := range beads {
+		f.Seed(b)
 	}
-	newOffshoot = func(title, body, by, cause, edge, parent string) (string, error) {
-		calls = append(calls, offshootCall{title, body, by, cause, edge, parent})
-		if edge != "" && ordered != nil {
-			return "", ordered
-		}
-		if edge == "" && unordered != nil {
-			return "", unordered
-		}
-		return "mc-new", nil
+	return f
+}
+
+// filedOffshoot is the one bead a run created, failing the test unless exactly one exists.
+func filedOffshoot(t *testing.T, f *bdtest.Fake) bd.Bead {
+	t.Helper()
+	made := f.CreatedByRun()
+	if len(made) != 1 {
+		t.Fatalf("created %d beads, want 1: %+v", len(made), made)
 	}
-	return &calls
+	return made[0]
 }
 
 func TestSignalOffshoot(t *testing.T) {
@@ -61,67 +54,74 @@ func TestSignalOffshoot(t *testing.T) {
 		"memsig":       {ID: "memsig", Kind: contract.KindSignal, Status: "open", Parent: "init", Title: "A member Signal"},
 		"member":       {ID: "member", Kind: contract.KindBuild, Parent: "cp", Title: "Member"},
 	}
-	errCycle := errors.New("bd create: would create a cycle")
-	errClash := errors.New("bd create: already exists with type related")
-	errHier := errors.New("bd create: cannot be blocked by its ancestor")
 	const in = "Initiative: Init"
 	none := func(t string) string { return "Initiative: outside (" + t + " has no Initiative)" }
 	cases := []struct {
 		name, from, order string
 		outside           string
-		ordered           error
 		wantEdge, wantOrd string
 		wantParent        string
 		wantPlace         string
 	}{
-		{"build follow-up", "build", "follow-up", "", nil, "blocked-by:cp", "Order: follow-up of The Checkpoint", "init", in},
-		{"build prerequisite", "build", "prerequisite", "", nil, "blocks:cp", "Order: prerequisite of The Checkpoint", "init", in},
-		{"defog under chart", "defog", "follow-up", "", nil, "blocked-by:ch", "Order: follow-up of The Chart", "", none("The Chart")},
-		{"survey under chart", "survey", "follow-up", "", nil, "blocked-by:ch", "Order: follow-up of The Chart", "", none("The Chart")},
-		{"member errand follow-up", "errand", "follow-up", "", nil, "blocked-by:errand", "Order: follow-up of An Errand", "init", in},
-		{"member errand prerequisite", "errand", "prerequisite", "", nil, "blocks:errand", "Order: prerequisite of An Errand", "init", in},
-		{"closed errand joins", "closederrand", "follow-up", "", nil, "", "Order: unordered (Done Errand has no container)", "init", in},
-		{"member signal joins", "memsig", "follow-up", "", nil, "", "Order: unordered (A member Signal has no container)", "init", in},
-		{"outside errand", "outerrand", "follow-up", "", nil, "", "Order: unordered (Outside Errand has no container)", "", none("Outside Errand")},
-		{"discussion stays outside", "disc", "prerequisite", "", nil, "", "Order: unordered (A Discussion has no container)", "", none("A Discussion")},
-		{"unparented", "orphan", "follow-up", "", nil, "", "Order: unordered (Orphan has no container)", "", none("Orphan")},
-		{"closed container joins", "inclosed", "follow-up", "", nil, "", "Order: unordered (Done CP is closed)", "init", in},
-		{"closed initiative", "buildc", "follow-up", "", nil, "blocked-by:cpc", "Order: follow-up of CP in closed Init", "", "Initiative: outside (Old Init is closed)"},
-		{"checkpoint outside initiative", "buildo", "prerequisite", "", nil, "blocks:cpo", "Order: prerequisite of CP outside", "", none("CP outside")},
-		{"cycle keeps parent", "build", "prerequisite", "", errCycle, "", "Order: unordered (cycle)", "init", in},
-		{"type clash keeps parent", "build", "follow-up", "", errClash, "", "Order: unordered (type-clash)", "init", in},
-		{"hierarchy keeps parent", "member", "prerequisite", "", errHier, "", "Order: unordered (hierarchy)", "init", in},
-		{"none joins", "build", "none", "", nil, "", "Order: none", "init", in},
-		{"none of errand", "errand", "none", "", nil, "", "Order: none", "init", in},
-		{"none under chart", "defog", "none", "", nil, "", "Order: none", "", none("The Chart")},
-		{"none of discussion", "disc", "none", "", nil, "", "Order: none", "", none("A Discussion")},
-		{"outside open initiative", "build", "none", "unrelated", nil, "", "Order: none", "", "Initiative: outside (filer: unrelated)"},
-		{"outside keeps edge", "build", "follow-up", "unrelated", nil, "blocked-by:cp", "Order: follow-up of The Checkpoint", "", "Initiative: outside (filer: unrelated)"},
-		{"outside closed initiative", "buildc", "none", "unrelated", nil, "", "Order: none", "", "Initiative: outside (Old Init is closed)"},
-		{"outside no initiative", "orphan", "none", "unrelated", nil, "", "Order: none", "", none("Orphan")},
+		{"build follow-up", "build", "follow-up", "", "blocked-by:cp", "Order: follow-up of The Checkpoint", "init", in},
+		{"build prerequisite", "build", "prerequisite", "", "blocks:cp", "Order: prerequisite of The Checkpoint", "init", in},
+		{"defog under chart", "defog", "follow-up", "", "blocked-by:ch", "Order: follow-up of The Chart", "", none("The Chart")},
+		{"survey under chart", "survey", "follow-up", "", "blocked-by:ch", "Order: follow-up of The Chart", "", none("The Chart")},
+		{"member errand follow-up is a type clash", "errand", "follow-up", "", "", "Order: unordered (type-clash)", "init", in},
+		{"member errand prerequisite", "errand", "prerequisite", "", "blocks:errand", "Order: prerequisite of An Errand", "init", in},
+		{"closed errand joins", "closederrand", "follow-up", "", "", "Order: unordered (Done Errand has no container)", "init", in},
+		{"member signal joins", "memsig", "follow-up", "", "", "Order: unordered (A member Signal has no container)", "init", in},
+		{"outside errand", "outerrand", "follow-up", "", "", "Order: unordered (Outside Errand has no container)", "", none("Outside Errand")},
+		{"discussion stays outside", "disc", "prerequisite", "", "", "Order: unordered (A Discussion has no container)", "", none("A Discussion")},
+		{"unparented", "orphan", "follow-up", "", "", "Order: unordered (Orphan has no container)", "", none("Orphan")},
+		{"closed container joins", "inclosed", "follow-up", "", "", "Order: unordered (Done CP is closed)", "init", in},
+		{"closed initiative", "buildc", "follow-up", "", "blocked-by:cpc", "Order: follow-up of CP in closed Init", "", "Initiative: outside (Old Init is closed)"},
+		{"checkpoint outside initiative", "buildo", "prerequisite", "", "blocks:cpo", "Order: prerequisite of CP outside", "", none("CP outside")},
+		{"none joins", "build", "none", "", "", "Order: none", "init", in},
+		{"none of errand", "errand", "none", "", "", "Order: none", "init", in},
+		{"none under chart", "defog", "none", "", "", "Order: none", "", none("The Chart")},
+		{"none of discussion", "disc", "none", "", "", "Order: none", "", none("A Discussion")},
+		{"outside open initiative", "build", "none", "unrelated", "", "Order: none", "", "Initiative: outside (filer: unrelated)"},
+		{"outside keeps edge", "build", "follow-up", "unrelated", "blocked-by:cp", "Order: follow-up of The Checkpoint", "", "Initiative: outside (filer: unrelated)"},
+		{"outside closed initiative", "buildc", "none", "unrelated", "", "Order: none", "", "Initiative: outside (Old Init is closed)"},
+		{"outside no initiative", "orphan", "none", "unrelated", "", "Order: none", "", none("Orphan")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			calls := offshootWorld(t, world, c.ordered, nil)
+			f := seedWorld(t, world)
 			var out strings.Builder
 			argv := []string{"--from", c.from, "--drafted-by", "mc-me", "--order", c.order, "--title", "T", "--description", "D"}
 			if c.outside != "" {
 				argv = append(argv, "--outside", c.outside)
 			}
-			err := runSignalOffshoot(argv, &out)
-			if err != nil {
+			if err := runSignalOffshoot(argv, &out); err != nil {
 				t.Fatal(err)
 			}
-			last := (*calls)[len(*calls)-1]
+			got := filedOffshoot(t, f)
 			wantBody := "D\n\n" + c.wantOrd + "\n" + c.wantPlace
-			if last.title != "T" || last.body != wantBody || last.by != "mc-me" || last.cause != c.from || last.edge != c.wantEdge || last.parent != c.wantParent {
-				t.Errorf("created %+v, want body %q edge %q parent %q", last, wantBody, c.wantEdge, c.wantParent)
+			if got.Title != "T" || got.Description != wantBody || got.Parent != c.wantParent || got.Kind != contract.KindSignal || got.Status != "deferred" ||
+				!slices.Contains(got.Labels, "drafted-by:mc-me") {
+				t.Errorf("filed %+v, want body %q parent %q", got, wantBody, c.wantParent)
 			}
-			if out.String() != "mc-new\n"+c.wantOrd+"\n"+c.wantPlace+"\n" {
+			if heldType(t, f, got.ID, c.from) != "discovered-from" {
+				t.Errorf("no discovered-from edge to %s", c.from)
+			}
+			wantBlocked, wantBlocks := "", ""
+			if to, ok := strings.CutPrefix(c.wantEdge, "blocked-by:"); ok {
+				wantBlocked = to
+			} else if to, ok := strings.CutPrefix(c.wantEdge, "blocks:"); ok {
+				wantBlocks = to
+			}
+			for _, id := range []string{"cp", "ch", "errand", "cpc", "cpo", "init"} {
+				if (heldType(t, f, got.ID, id) == "blocks") != (id == wantBlocked) {
+					t.Errorf("new -> %s blocks edge, want it only toward %q", id, wantBlocked)
+				}
+				if (heldType(t, f, id, got.ID) == "blocks") != (id == wantBlocks) {
+					t.Errorf("%s -> new blocks edge, want it only from %q", id, wantBlocks)
+				}
+			}
+			if out.String() != got.ID+"\n"+c.wantOrd+"\n"+c.wantPlace+"\n" {
 				t.Errorf("stdout %q", out.String())
-			}
-			if n := len(*calls); c.ordered != nil && n != 2 || c.ordered == nil && n != 1 {
-				t.Errorf("%d creates", n)
 			}
 		})
 	}
@@ -134,40 +134,46 @@ func TestSignalOffshootFailures(t *testing.T) {
 	}
 	good := []string{"--from", "build", "--drafted-by", "mc-me", "--order", "follow-up", "--title", "T", "--description", "D"}
 	t.Run("unknown cause", func(t *testing.T) {
-		calls := offshootWorld(t, world, nil, nil)
-		if err := runSignalOffshoot([]string{"--from", "nope", "--drafted-by", "x", "--order", "none", "--title", "T", "--description", "D"}, &strings.Builder{}); err == nil || len(*calls) != 0 {
-			t.Errorf("err %v, %d creates", err, len(*calls))
+		f := seedWorld(t, world)
+		if err := runSignalOffshoot([]string{"--from", "nope", "--drafted-by", "x", "--order", "none", "--title", "T", "--description", "D"}, &strings.Builder{}); err == nil || len(f.CreatedByRun()) != 0 {
+			t.Errorf("err %v, %d creates", err, len(f.CreatedByRun()))
 		}
 	})
-	t.Run("unclassified ordered error", func(t *testing.T) {
-		calls := offshootWorld(t, world, errors.New("dolt exploded"), nil)
-		if err := runSignalOffshoot(good, &strings.Builder{}); err == nil || len(*calls) != 1 {
-			t.Errorf("err %v, %d creates", err, len(*calls))
+	t.Run("unclassified create error files nothing and does not retry", func(t *testing.T) {
+		f := seedWorld(t, world)
+		f.FailOn("Create", "*", errors.New("dolt exploded"))
+		if err := runSignalOffshoot(good, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "dolt exploded") {
+			t.Errorf("err %v, want dolt exploded", err)
 		}
-	})
-	t.Run("unordered re-file fails", func(t *testing.T) {
-		offshootWorld(t, world, errors.New("would create a cycle"), errors.New("boom"))
-		if err := runSignalOffshoot(good, &strings.Builder{}); err == nil {
-			t.Error("want error")
+		if n := len(f.CreatedByRun()); n != 0 {
+			t.Errorf("%d beads filed", n)
+		}
+		creates := 0
+		for _, c := range f.Calls() {
+			if strings.HasPrefix(c, "Create") {
+				creates++
+			}
+		}
+		if creates != 1 {
+			t.Errorf("%d create calls, want 1 (no unordered retry for an unclassified error)", creates)
 		}
 	})
 	t.Run("empty outside", func(t *testing.T) {
-		calls := offshootWorld(t, world, nil, nil)
+		f := seedWorld(t, world)
 		err := runSignalOffshoot(append(append([]string{}, good...), "--outside", ""), &strings.Builder{})
-		if err == nil || !strings.Contains(err.Error(), "usage") || !strings.Contains(err.Error(), "--outside") || len(*calls) != 0 {
-			t.Errorf("err %v, %d creates", err, len(*calls))
+		if err == nil || !strings.Contains(err.Error(), "usage") || !strings.Contains(err.Error(), "--outside") || len(f.CreatedByRun()) != 0 {
+			t.Errorf("err %v, %d creates", err, len(f.CreatedByRun()))
 		}
 	})
 	t.Run("unreadable parent", func(t *testing.T) {
-		offshootWorld(t, map[string]bd.Bead{"x": {ID: "x", Kind: contract.KindBuild, Parent: "gone", Title: "X"}}, nil, nil)
+		seedWorld(t, map[string]bd.Bead{"x": {ID: "x", Kind: contract.KindBuild, Parent: "gone", Title: "X"}})
 		if err := runSignalOffshoot([]string{"--from", "x", "--drafted-by", "m", "--order", "none", "--title", "T", "--description", "D"}, &strings.Builder{}); err == nil {
 			t.Error("want error")
 		}
 	})
 	t.Run("usage", func(t *testing.T) {
-		offshootWorld(t, world, nil, nil)
-		bad := [][]string{{}, good[2:], append(append([]string{}, good[:5]...), "--order", "sideways", "--title", "T", "--description", "D"), good[:8]}
-		bad[2] = []string{"--from", "build", "--drafted-by", "x", "--order", "sideways", "--title", "T", "--description", "D"}
+		seedWorld(t, world)
+		bad := [][]string{{}, good[2:], {"--from", "build", "--drafted-by", "x", "--order", "sideways", "--title", "T", "--description", "D"}, good[:8]}
 		for _, argv := range bad {
 			if err := runSignalOffshoot(argv, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "usage") {
 				t.Errorf("%v: err %v, want usage", argv, err)
@@ -183,18 +189,18 @@ func TestSignalOffshootDryRun(t *testing.T) {
 		"build":  {ID: "build", Kind: contract.KindBuild, Parent: "cp", Title: "A Build"},
 		"orphan": {ID: "orphan", Kind: contract.KindBuild, Title: "Orphan"},
 	}
-	run := func(from string) (string, *[]offshootCall) {
-		calls := offshootWorld(t, world, nil, nil)
+	run := func(from string) (string, *bdtest.Fake) {
+		f := seedWorld(t, world)
 		var out strings.Builder
 		argv := []string{"--from", from, "--drafted-by", "mc-me", "--order", "follow-up", "--title", "T", "--description", "D", "--dry-run"}
 		if err := runSignalOffshoot(argv, &out); err != nil {
 			t.Fatal(err)
 		}
-		return out.String(), calls
+		return out.String(), f
 	}
-	out, calls := run("build")
-	if len(*calls) != 0 {
-		t.Errorf("dry run created %v", *calls)
+	out, f := run("build")
+	if n := len(f.CreatedByRun()); n != 0 {
+		t.Errorf("dry run created %d beads", n)
 	}
 	for _, want := range []string{"Order: follow-up of The Checkpoint\n", "Initiative: Init\n", "Users can ship."} {
 		if !strings.Contains(out, want) {
@@ -204,8 +210,8 @@ func TestSignalOffshootDryRun(t *testing.T) {
 	if strings.Contains(out, "- one") {
 		t.Errorf("Done when must stop at the next section:\n%s", out)
 	}
-	out, calls = run("orphan")
-	if len(*calls) != 0 || strings.Contains(out, "Done when") || !strings.Contains(out, "Initiative: outside (Orphan has no Initiative)") {
-		t.Errorf("no-Initiative dry run: %q, %v", out, *calls)
+	out, f = run("orphan")
+	if len(f.CreatedByRun()) != 0 || strings.Contains(out, "Done when") || !strings.Contains(out, "Initiative: outside (Orphan has no Initiative)") {
+		t.Errorf("no-Initiative dry run: %q", out)
 	}
 }

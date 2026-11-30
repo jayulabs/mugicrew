@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 )
 
@@ -20,7 +21,7 @@ func TestTriagePromptAdoptionOffer(t *testing.T) {
 	if !ok {
 		t.Fatal("the offer must be appended")
 	}
-	for _, want := range []string{"## Adoption offer", "ws-ini — Ship it", "Users can ship.", "mugicrew initiative adopt ws-sig <initiativeID>", "BEFORE any mugicrew reconcile", "mutually exclusive"} {
+	for _, want := range []string{"## Adoption offer", "ws-ini — Ship it", "Users can ship.", "mugicrew initiative adopt ws-sig <initiativeID>", "BEFORE any mugicrew reconcile", "mutually exclusive", "mugicrew triage member ws-sig", "Settle REROUTE", "On no, write nothing", "In the first round, alongside the frontier"} {
 		if !strings.Contains(rest, want) {
 			t.Errorf("offer missing %q:\n%s", want, rest)
 		}
@@ -38,28 +39,22 @@ func TestTriagePromptAdoptionOffer(t *testing.T) {
 }
 
 func TestLaunchOffersAdoptionOnlyForOffshootOfInitiativeMember(t *testing.T) {
-	beads := map[string]bd.Bead{
-		"ws-sig":   {ID: "ws-sig", Kind: contract.KindSignal},
-		"ws-kid":   {ID: "ws-kid", Parent: "ws-ini"},
-		"ws-ini":   {ID: "ws-ini", Kind: contract.KindInitiative, Status: "open", Title: "T", Description: "## Done when\nx"},
-		"ws-plain": {ID: "ws-plain", Parent: "ws-other"},
-		"ws-other": {ID: "ws-other", Kind: contract.KindChart, Status: "open"},
-	}
-	swap(t, &show, func(id string) (bd.Bead, error) { return beads[id], nil })
-	srcs := map[string][]bd.Bead{"ws-sig": {{ID: "ws-kid"}}} // dep-list rows carry no Parent
-	swap(t, &discoveredFrom, func(id string) ([]bd.Bead, error) { return srcs[id], nil })
+	f := bdtest.New(t,
+		bd.Bead{ID: "ws-sig", Kind: contract.KindSignal, DiscoveredFrom: []string{"ws-kid"}},
+		bd.Bead{ID: "ws-kid", Parent: "ws-ini"},
+		bd.Bead{ID: "ws-ini", Kind: contract.KindInitiative, Status: "open", Title: "T", Description: "## Done when\nx"},
+		bd.Bead{ID: "ws-plain", Parent: "ws-other"},
+		bd.Bead{ID: "ws-other", Kind: contract.KindChart, Status: "open"},
+		bd.Bead{ID: "ws-plain-sig", DiscoveredFrom: []string{"ws-plain"}},
+		bd.Bead{ID: "ws-none"})
 
 	if got := adoptionOffers("ws-sig"); len(got) != 1 || got[0].ID != "ws-ini" {
 		t.Errorf("offshoot offers = %v, want ws-ini", got)
 	}
-	sig := beads["ws-sig"]
-	sig.Parent = "ws-ini"
-	beads["ws-sig"] = sig
+	f.Mutate("ws-sig", func(b *bd.Bead) { b.Parent = "ws-ini" })
 	if got := adoptionOffers("ws-sig"); got != nil {
 		t.Errorf("parented Signal offers = %v, want none", got)
 	}
-	srcs["ws-plain-sig"] = []bd.Bead{{ID: "ws-plain"}}
-	beads["ws-plain-sig"] = bd.Bead{ID: "ws-plain-sig"}
 	if got := adoptionOffers("ws-plain-sig"); got != nil {
 		t.Errorf("non-offshoot offers = %v, want none", got)
 	}
@@ -69,30 +64,20 @@ func TestLaunchOffersAdoptionOnlyForOffshootOfInitiativeMember(t *testing.T) {
 }
 
 func TestAdoptionOffersClimbDedupeAndSurviveErrors(t *testing.T) {
-	beads := map[string]bd.Bead{
-		"ws-sig":      {ID: "ws-sig"},
-		"ws-a":        {ID: "ws-a", Kind: contract.KindInitiative, Status: "open", Description: "## Done when\nx"},
-		"ws-b":        {ID: "ws-b", Kind: contract.KindInitiative, Status: "open", Description: "## Done when\nx"},
-		"ws-done":     {ID: "ws-done", Kind: contract.KindInitiative, Status: "closed", Description: "## Done when\nx"},
-		"ws-bodyless": {ID: "ws-bodyless", Kind: contract.KindInitiative, Status: "open", Description: "seed"},
-		"ws-bl-kid":   {ID: "ws-bl-kid", Parent: "ws-bodyless"},
-		"ws-chart":    {ID: "ws-chart", Kind: contract.KindChart, Parent: "ws-b"},
-		"ws-defog":    {ID: "ws-defog", Parent: "ws-chart"},
-		"ws-direct":   {ID: "ws-direct", Parent: "ws-a"},
-		"ws-twin":     {ID: "ws-twin", Parent: "ws-a"},
-		"ws-closed":   {ID: "ws-closed", Parent: "ws-done"},
-		"ws-deep":     {ID: "ws-deep", Parent: "ws-defog"},
-		"ws-bad":      {ID: "ws-bad", Parent: "ws-missing"},
-	}
-	swap(t, &show, func(id string) (bd.Bead, error) {
-		b, ok := beads[id]
-		if !ok {
-			return bd.Bead{}, errors.New("read failed")
-		}
-		return b, nil
-	})
-	var srcs []bd.Bead
-	swap(t, &discoveredFrom, func(string) ([]bd.Bead, error) { return srcs, nil })
+	f := bdtest.New(t,
+		bd.Bead{ID: "ws-sig"},
+		bd.Bead{ID: "ws-a", Kind: contract.KindInitiative, Status: "open", Description: "## Done when\nx"},
+		bd.Bead{ID: "ws-b", Kind: contract.KindInitiative, Status: "open", Description: "## Done when\nx"},
+		bd.Bead{ID: "ws-done", Kind: contract.KindInitiative, Status: "closed", Description: "## Done when\nx"},
+		bd.Bead{ID: "ws-bodyless", Kind: contract.KindInitiative, Status: "open", Description: "seed"},
+		bd.Bead{ID: "ws-bl-kid", Parent: "ws-bodyless"},
+		bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Parent: "ws-b"},
+		bd.Bead{ID: "ws-defog", Parent: "ws-chart"},
+		bd.Bead{ID: "ws-direct", Parent: "ws-a"},
+		bd.Bead{ID: "ws-twin", Parent: "ws-a"},
+		bd.Bead{ID: "ws-closed", Parent: "ws-done"},
+		bd.Bead{ID: "ws-deep", Parent: "ws-defog"},
+		bd.Bead{ID: "ws-bad", Parent: "ws-missing"})
 	ids := func() (out []string) {
 		for _, o := range adoptionOffers("ws-sig") {
 			out = append(out, o.ID)
@@ -114,10 +99,7 @@ func TestAdoptionOffersClimbDedupeAndSurviveErrors(t *testing.T) {
 		{"source read error skips source", []string{"ws-gone", "ws-direct"}, []string{"ws-a"}},
 		{"read error skips source", []string{"ws-bad", "ws-direct"}, []string{"ws-a"}},
 	} {
-		srcs = nil
-		for _, id := range c.srcs {
-			srcs = append(srcs, bd.Bead{ID: id}) // dep-list rows carry no Parent
-		}
+		f.Mutate("ws-sig", func(b *bd.Bead) { b.DiscoveredFrom = c.srcs })
 		if got := ids(); !slices.Equal(got, c.want) {
 			t.Errorf("%s: offers = %v, want %v", c.name, got, c.want)
 		}
@@ -125,7 +107,8 @@ func TestAdoptionOffersClimbDedupeAndSurviveErrors(t *testing.T) {
 }
 
 func TestLaunchSurvivesFailingOfferSeam(t *testing.T) {
-	swap(t, &show, func(string) (bd.Bead, error) { return bd.Bead{}, errors.New("read failed") })
+	f := bdtest.New(t, bd.Bead{ID: "ws-sig", Kind: contract.KindSignal})
+	f.FailOn("Show", "ws-sig", errors.New("read failed"))
 	h := &stubHarness{}
 	if _, err := (Luffy{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-sig", Kind: contract.KindSignal}); err != nil {
 		t.Fatalf("Launch: %v", err)

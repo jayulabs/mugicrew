@@ -13,9 +13,10 @@ import (
 // the filing crewmate's bead, and the beads it is ordered against.
 type ErrandFiling struct {
 	Title, Body, DraftedBy string
-	After                  []string // the Errand is blocked by each: after a land, or after another Errand
-	Before                 []string // each is blocked by the Errand: before a land
-	Outside                bool     // keep the Errand outside any Initiative
+	After                  []string   // the Errand is blocked by each: after a land, or after another Errand
+	Before                 []string   // each is blocked by the Errand: before a land
+	Outside                bool       // keep the Errand outside any Initiative
+	Serializer             Serializer // the create's exclusion for the placement read (ADR 0459 §3); nil is a plain insert
 }
 
 // NewErrand files an Errand as DraftedBy's Draft in one atomic create (ADR 0350): a direct
@@ -28,15 +29,19 @@ func NewErrand(f ErrandFiling) (id, line string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	deps := []string{"discovered-from:" + f.DraftedBy}
+	deps := []Edge{{Type: "discovered-from", To: f.DraftedBy}}
 	for _, a := range f.After {
-		deps = append(deps, "blocked-by:"+a)
+		deps = append(deps, Edge{Type: "blocks", To: a}) // blocked-by:<a> on the cli
+	}
+	s := Successor{Kind: contract.KindErrand, DraftedBy: f.DraftedBy, Parent: parent, Title: stripTitle(f.Title, "kind", string(contract.KindErrand)), Description: withFactLine(f.Body, line), Serializer: f.Serializer}
+	spec, err := successorSpec("", s, deps...)
+	if err != nil {
+		return "", "", err
 	}
 	for _, b := range f.Before {
-		deps = append(deps, "blocks:"+b)
+		spec.Incoming = append(spec.Incoming, Edge{From: b, Type: "blocks"}) // blocks:<b> on the cli
 	}
-	s := Successor{Kind: contract.KindErrand, DraftedBy: f.DraftedBy, Parent: parent, Title: stripTitle(f.Title, "kind", string(contract.KindErrand)), Description: withFactLine(f.Body, line)}
-	id, err = run(successorCreateArgs("", s, deps...)...)
+	id, err = core.Create(spec)
 	if err != nil {
 		return "", "", err
 	}

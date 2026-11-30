@@ -4,12 +4,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
@@ -17,38 +19,39 @@ import (
 	"jayulabs.org/mugicrew/liveness"
 )
 
-// runStub scripts the host's seams: the bead the re-read returns, Dispatch's
-// outcome, and what the bd writes did.
+// runStub scripts the host's seams: Dispatch's outcome and the adopted hold. The bd half
+// is a seeded bdtest graph, read back by end state.
 type runStub struct {
-	bead        bd.Bead
-	showErr     error
+	fake        *bdtest.Fake
 	outcome     dispatch.Outcome
 	dispatchErr error
-	unclaimErr  error
-	unpauseErr  error
 	block       chan struct{} // Dispatch waits on it when set
 
-	unclaimed, unpaused, paused []string
-	heldAtUnpause               []bool
-	dispatched                  int
-	effort                      string
-	hold                        *liveness.Hold
+	dispatched int
+	effort     string
+	hold       *liveness.Hold
+}
+
+// heldCore records whether the effort's hold was held at each write the host makes.
+type heldCore struct {
+	bd.Core
+	held *[]bool
+}
+
+func (c heldCore) Unclaim(id string, g bd.IfAssignee) error {
+	*c.held = append(*c.held, liveness.Held(id))
+	return c.Core.Unclaim(id, g)
+}
+
+func (c heldCore) RemoveLabel(ids []string, label string) error {
+	*c.held = append(*c.held, liveness.Held(ids[0]))
+	return c.Core.RemoveLabel(ids, label)
 }
 
 func (s *runStub) install(t *testing.T) {
 	t.Helper()
-	oshow, ounclaim, opause, ounpause, odisp, oadopt, ocrew := runShow, runUnclaim, runPause, runUnpause, runDispatch, runAdopt, runCrew
-	t.Cleanup(func() {
-		runShow, runUnclaim, runPause, runUnpause, runDispatch, runAdopt, runCrew = oshow, ounclaim, opause, ounpause, odisp, oadopt, ocrew
-	})
-	runShow = func(string) (bd.Bead, error) { return s.bead, s.showErr }
-	runUnclaim = func(id string) error { s.unclaimed = append(s.unclaimed, id); return s.unclaimErr }
-	runPause = func(id, cause string) error { s.paused = append(s.paused, id+":"+cause); return nil }
-	runUnpause = func(id, cause string) error {
-		s.unpaused = append(s.unpaused, cause)
-		s.heldAtUnpause = append(s.heldAtUnpause, liveness.Held(id))
-		return s.unpauseErr
-	}
+	oadopt, ocrew, odisp := runAdopt, runCrew, runDispatch
+	t.Cleanup(func() { runAdopt, runCrew, runDispatch = oadopt, ocrew, odisp })
 	runAdopt = func(fd int, id string) (*liveness.Hold, error) {
 		if fd != 3 {
 			return nil, errors.New("bad fd")
@@ -71,13 +74,14 @@ func (s *runStub) install(t *testing.T) {
 func newRunStub(t *testing.T, labels ...string) *runStub {
 	t.Helper()
 	t.Setenv("BEADS_DIR", t.TempDir())
-	b := bd.Bead{ID: "mc-r", Kind: contract.KindBuild, Status: "in_progress", Labels: labels}
+	b := bdtest.Claimed(bd.Bead{ID: "mc-r", Kind: contract.KindBuild, Labels: labels})
+	fake := bdtest.New(t, b)
 	hold, err := liveness.Acquire(b.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hold.Release)
-	s := &runStub{bead: b, hold: hold}
+	s := &runStub{fake: fake, hold: hold}
 	s.install(t)
 	return s
 }
@@ -96,7 +100,7 @@ func TestRunHostExitCodes(t *testing.T) {
 		unpauseErr error
 		code       int
 		unclaimed  bool
-		unpaused   []string
+		unpaused   []string // paused: causes lifted by the end
 		events     []string
 		lastLine   string // substring of the output's last line
 		dispatched bool
@@ -113,16 +117,21 @@ func TestRunHostExitCodes(t *testing.T) {
 		{name: "foreign-hold kept on a refusal", labels: []string{foreign}, outcome: dispatch.Outcome{Cut: dispatch.CutHeld}, code: 11, lastLine: "held", dispatched: true},
 		{name: "failing lifted when clean", labels: []string{failing}, code: 0, unpaused: []string{bd.PausedFailing}, events: []string{"effort.resumed"}, dispatched: true},
 		{name: "failing kept when the effort errs", labels: []string{failing}, dispErr: boom, code: 1, dispatched: true},
-		{name: "lift error", labels: []string{failing}, unpauseErr: liftBoom, code: 12, unpaused: []string{bd.PausedFailing}, lastLine: bd.PausedFailing, dispatched: true},
-		{name: "failed dispatch and lift error", labels: []string{foreign}, outcome: dispatch.Outcome{Cut: dispatch.CutOK}, dispErr: boom, unpauseErr: liftBoom, code: 1, unpaused: []string{bd.PausedForeignHold}, dispatched: true},
+		{name: "lift error", labels: []string{failing}, unpauseErr: liftBoom, code: 12, lastLine: bd.PausedFailing, dispatched: true},
+		{name: "failed dispatch and lift error", labels: []string{foreign}, outcome: dispatch.Outcome{Cut: dispatch.CutOK}, dispErr: boom, unpauseErr: liftBoom, code: 1, dispatched: true},
 		{name: "bad lock-fd", argv: []string{"mc-r", "--lock-fd=9"}, code: 10, unclaimed: true, events: []string{"run.failed", "claim.released"}},
 		{name: "unparseable lock-fd", argv: []string{"mc-r", "--lock-fd=x"}, code: 10, unclaimed: true, events: []string{"run.failed", "claim.released"}},
 		{name: "failed re-read", showErr: boom, code: 10, unclaimed: true, events: []string{"run.failed", "claim.released"}},
-		{name: "failed re-read and unclaim", showErr: boom, unclaimErr: liftBoom, code: 10, unclaimed: true, events: []string{"run.failed", "claim.failed"}},
+		{name: "failed re-read and unclaim", showErr: boom, unclaimErr: liftBoom, code: 10, events: []string{"run.failed", "claim.failed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newRunStub(t, tc.labels...)
-			s.showErr, s.outcome, s.dispatchErr, s.unclaimErr, s.unpauseErr = tc.showErr, tc.outcome, tc.dispErr, tc.unclaimErr, tc.unpauseErr
+			s.outcome, s.dispatchErr = tc.outcome, tc.dispErr
+			for verb, err := range map[string]error{"Show": tc.showErr, "Unclaim": tc.unclaimErr, "RemoveLabel": tc.unpauseErr} {
+				if err != nil {
+					s.fake.FailOn(verb, "mc-r", err)
+				}
+			}
 			evs := eventlogtest.Capture(t)
 			argv := tc.argv
 			if argv == nil {
@@ -135,18 +144,17 @@ func TestRunHostExitCodes(t *testing.T) {
 			if (s.dispatched == 1) != tc.dispatched {
 				t.Errorf("dispatched %d times; want dispatched=%v", s.dispatched, tc.dispatched)
 			}
-			if got := len(s.unclaimed) == 1; got != tc.unclaimed {
-				t.Errorf("host unclaimed = %v; want %v", s.unclaimed, tc.unclaimed)
+			end := s.fake.Bead("mc-r")
+			if got := end.Status == "open" && end.Assignee == ""; got != tc.unclaimed {
+				t.Errorf("host released the claim = %v (%s, %q); want %v", got, end.Status, end.Assignee, tc.unclaimed)
 			}
-			if strings.Join(s.unpaused, ",") != strings.Join(tc.unpaused, ",") {
-				t.Errorf("lifted %v; want %v", s.unpaused, tc.unpaused)
-			}
-			for _, h := range s.heldAtUnpause {
-				if !h {
-					t.Error("hold released before a pause lift")
+			for _, cause := range []string{bd.PausedForeignHold, bd.PausedFailing} {
+				lifted := slices.Contains(tc.labels, "paused:"+cause) && !end.HasLabel("paused:"+cause)
+				if lifted != slices.Contains(tc.unpaused, cause) {
+					t.Errorf("paused:%s lifted = %v; want %v", cause, lifted, slices.Contains(tc.unpaused, cause))
 				}
 			}
-			if liveness.Held(s.bead.ID) && tc.argv == nil { // a refused fd was never adopted: the stub still holds it
+			if liveness.Held("mc-r") && tc.argv == nil { // a refused fd was never adopted: the stub still holds it
 				t.Error("hold still held after the host returned")
 			}
 			if tc.lastLine != "" {
@@ -185,7 +193,7 @@ func TestRunHostExitCodes(t *testing.T) {
 // A pre-Dispatch failure's run.failed is an Error event carrying the bead and an effort id.
 func TestRunHostPreDispatchFailureIsRunFailed(t *testing.T) {
 	s := newRunStub(t)
-	s.showErr = errors.New("boom")
+	s.fake.FailOn("Show", "mc-r", errors.New("boom"))
 	evs := eventlogtest.Capture(t)
 	runHost([]string{"mc-r", "--lock-fd=3"}, make(chan os.Signal), io.Discard)
 	for _, e := range *evs {
@@ -226,8 +234,8 @@ func TestRunHostSecondSignalAbandons(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("host did not exit on the second signal")
 	}
-	if len(s.paused) != 1 || s.paused[0] != "mc-r:"+bd.PausedAbandoned {
-		t.Errorf("paused = %v; want mc-r:abandoned", s.paused)
+	if !s.fake.Bead("mc-r").HasLabel("paused:" + bd.PausedAbandoned) {
+		t.Errorf("labels = %v; want paused:abandoned", s.fake.Bead("mc-r").Labels)
 	}
 	var abandoned bool
 	for _, e := range *evs {
@@ -272,11 +280,13 @@ func TestRunHostHoldsTheLockUntilAfterTheRelease(t *testing.T) {
 		showErr error
 	}{{"dispatched", nil}, {"failed start", errors.New("boom")}} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newRunStub(t)
-			s.showErr = tc.showErr
+			s := newRunStub(t, "paused:"+bd.PausedFailing) // the lift writes under the hold too
+			if tc.showErr != nil {
+				s.fake.FailOn("Show", "mc-r", tc.showErr)
+			}
 			var heldIn []bool
-			unclaim, disp := runUnclaim, runDispatch
-			runUnclaim = func(id string) error { heldIn = append(heldIn, liveness.Held(id)); return unclaim(id) }
+			t.Cleanup(bd.Use(heldCore{Core: s.fake, held: &heldIn}))
+			disp := runDispatch
 			runDispatch = func(c contract.Ctx, cm contract.Crewmate, b bd.Bead, out io.Writer, id string, f dispatch.InflightFunc) (dispatch.Outcome, error) {
 				heldIn = append(heldIn, liveness.Held(b.ID))
 				return disp(c, cm, b, out, id, f)

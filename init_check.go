@@ -17,8 +17,8 @@ import (
 // check format only; live checks stay in doctor.
 
 func checkLandStrategy(v string) string {
-	if v != git.LandStrategyLocal && v != git.LandStrategyGitlab {
-		return fmt.Sprintf("land strategy is %s or %s", git.LandStrategyLocal, git.LandStrategyGitlab)
+	if v != git.LandStrategyLocal && v != git.LandStrategyPush && v != git.LandStrategyGitlab {
+		return fmt.Sprintf("land strategy is %s, %s or %s", git.LandStrategyLocal, git.LandStrategyPush, git.LandStrategyGitlab)
 	}
 	return ""
 }

@@ -72,12 +72,23 @@ func Drafts(creator string) ([]Bead, error) {
 // Returns the published ids: nil only when nothing was done, empty when the batch
 // landed just the edges and close.
 func Publish(creator string, edges []Edge, closing *Closing) ([]string, error) {
+	var closings []Closing
+	if closing != nil {
+		closings = []Closing{*closing}
+	}
+	return PublishAll(creator, edges, closings)
+}
+
+// PublishAll is Publish with several finishing closes, run in order in the one batch: a
+// Chart respin closes the Remnant, then its parent Chart, which bd accepts once the
+// Remnant is closed in the same transaction.
+func PublishAll(creator string, edges []Edge, closings []Closing) ([]string, error) {
 	drafts, err := Drafts(creator)
 	if err != nil {
 		return nil, err
 	}
 	ids := IDs(drafts)
-	ops := publishOps(drafts, edges, closing)
+	ops := publishOpsAll(drafts, edges, closings)
 	if len(ops) == 0 {
 		return nil, nil
 	}
@@ -94,6 +105,15 @@ func Publish(creator string, edges []Edge, closing *Closing) ([]string, error) {
 // testable without a db: the final edges, every Draft to open, then the finishing close. A
 // kind-prefixed Draft title is stripped in its open op, never rejected (ADR 0097).
 func publishOps(drafts []Bead, edges []Edge, closing *Closing) []Op {
+	var closings []Closing
+	if closing != nil {
+		closings = []Closing{*closing}
+	}
+	return publishOpsAll(drafts, edges, closings)
+}
+
+// publishOpsAll is publishOps over any number of finishing closes, in order.
+func publishOpsAll(drafts []Bead, edges []Edge, closings []Closing) []Op {
 	var ops []Op
 	for _, e := range edges {
 		ops = append(ops, EdgeOp(e.From, e.To, e.Type))
@@ -105,8 +125,8 @@ func publishOps(drafts []Bead, edges []Edge, closing *Closing) []Op {
 		}
 		ops = append(ops, OpenOp(d.ID, title))
 	}
-	if closing != nil {
-		ops = append(ops, CloseOp(closing.ID, closing.Reason))
+	for _, c := range closings {
+		ops = append(ops, CloseOp(c.ID, c.Reason))
 	}
 	return ops
 }

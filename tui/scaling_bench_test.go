@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/session"
@@ -128,8 +129,8 @@ func scaleDrain(m Model, cmd tea.Cmd) Model {
 }
 
 // scaleModel is a 200×50 TUI on the fixture's default load and its event log, on tabKey.
-func scaleModel(f *scaleFix, tabKey string, keys ...tea.Msg) Model {
-	mirrorBeads = f.dflt
+func scaleModel(tb testing.TB, f *scaleFix, tabKey string, keys ...tea.Msg) Model {
+	bdtest.New(tb, f.dflt...) // a Graph-entry reload reads the fixture
 	m, _ := New(nil, nil).WithLog(eventlog.New(f.log, func(string) {})).Update(tea.WindowSizeMsg{Width: 200, Height: 50})
 	mm := m.(Model)
 	mm.loading = false
@@ -149,12 +150,12 @@ func scaleModel(f *scaleFix, tabKey string, keys ...tea.Msg) Model {
 
 type scalePath struct {
 	name string
-	op   func(f *scaleFix) func()
+	op   func(tb testing.TB, f *scaleFix) func()
 }
 
-func keyOp(tab string, setup ...tea.Msg) func(f *scaleFix) func() {
-	return func(f *scaleFix) func() {
-		m := scaleModel(f, tab, setup...)
+func keyOp(tab string, setup ...tea.Msg) func(tb testing.TB, f *scaleFix) func() {
+	return func(tb testing.TB, f *scaleFix) func() {
+		m := scaleModel(tb, f, tab, setup...)
 		return func() {
 			n, cmd := m.Update(runeKey("j"))
 			m = scaleDrain(n.(Model), cmd)
@@ -166,12 +167,12 @@ func keyOp(tab string, setup ...tea.Msg) func(f *scaleFix) func() {
 var scalePaths = []scalePath{
 	{"LogsKeyWords", keyOp("$", runeKey("/"), runeKey("l"), runeKey("a"), runeKey("n"), runeKey("d"), tea.KeyMsg{Type: tea.KeyEnter})},
 	{"LogsKey", keyOp("$")},
-	{"LogsFrame", func(f *scaleFix) func() {
-		m := scaleModel(f, "$")
+	{"LogsFrame", func(tb testing.TB, f *scaleFix) func() {
+		m := scaleModel(tb, f, "$")
 		return func() { _ = m.View() }
 	}},
-	{"GraphKeyAny", func(f *scaleFix) func() {
-		m := scaleModel(f, "4")
+	{"GraphKeyAny", func(tb testing.TB, f *scaleFix) func() {
+		m := scaleModel(tb, f, "4")
 		n, _ := m.Update(loadedOf(f.all)) // s any shows every closed bead: they are loaded
 		m = n.(Model)
 		g := m.tabAt(tabGraph).(graphTab)
@@ -184,8 +185,8 @@ var scalePaths = []scalePath{
 		}
 	}},
 	{"GraphKey", keyOp("4")},
-	{"FoldLoad", func(f *scaleFix) func() {
-		m, msg := scaleModel(f, "4"), loadedOf(f.dflt)
+	{"FoldLoad", func(tb testing.TB, f *scaleFix) func() {
+		m, msg := scaleModel(tb, f, "4"), loadedOf(f.dflt)
 		return func() { m.Update(msg) }
 	}},
 }
@@ -200,7 +201,7 @@ func BenchmarkScaling(b *testing.B) {
 		b.Run(p.name, func(b *testing.B) {
 			allocs := map[string]float64{}
 			for _, sc := range scales {
-				op := p.op(scaleFixture(b, sc))
+				op := p.op(b, scaleFixture(b, sc))
 				op()
 				allocs[sc.name] = testing.AllocsPerRun(3, op)
 				b.Run(sc.name, func(b *testing.B) {

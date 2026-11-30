@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"jayulabs.org/mugicrew/bd/bdtest"
 )
 
 // fixWS is a healthy doctor Workspace whose [jira] site is acme, with acli on
@@ -158,6 +159,7 @@ func TestDoctorDispatch(t *testing.T) {
 
 // doctor fix is no graph-required verb: in a repo with no bead graph it still runs.
 func TestDoctorFixRunsWithNoBeadGraph(t *testing.T) {
+	bdtest.RealBd(t) // the skip and the PATH; the child keeps the CLI Core
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)

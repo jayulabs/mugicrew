@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
@@ -53,9 +52,8 @@ func TestInitiativeFormRefField(t *testing.T) {
 	}
 
 	// required: a title but no ref is refused before any create
-	seam(t, &newInitiative, func(string, string, string) (string, error) { t.Fatal("filed"); return "", nil })
 	m := press(t, typeText(t, refForm(t), "Seed"), ctrlS())
-	if len(m.modals) != 1 || !strings.Contains(view(m), "ref required") {
+	if len(m.modals) != 1 || !strings.Contains(view(m), "ref required") || len(filedOf(t, contract.KindInitiative)) != 0 {
 		t.Errorf("blank ref:\n%s", view(m))
 	}
 	m = press(t, refForm(t), ctrlS())
@@ -64,24 +62,20 @@ func TestInitiativeFormRefField(t *testing.T) {
 	}
 
 	// unique: a clash flashes in the form and files nothing
-	seam(t, &initiativesByRef, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "mc-old"}}, nil })
 	m = typeText(t, refForm(t), "Seed")
+	graph(t).Seed(bd.Bead{ID: "mc-old", Kind: contract.KindInitiative, Container: true, Status: "closed", ExternalRef: "PROJ-1"}) // a closed Initiative still carries the ref
 	m = typeText(t, press(t, m, tabKey()), " PROJ-1 ")
 	m = press(t, m, ctrlS())
-	if len(m.modals) != 1 || !strings.Contains(view(m), "mc-old") {
+	if len(m.modals) != 1 || !strings.Contains(view(m), "mc-old") || len(filedOf(t, contract.KindInitiative)) != 0 {
 		t.Errorf("clash:\n%s", view(m))
 	}
 }
 
 func TestInitiativeFormRefTrimmedAndPassed(t *testing.T) {
-	var got string
-	seam(t, &initiativesByRef, func(string) ([]bd.Bead, error) { return nil, nil })
-	seam(t, &newInitiative, func(_, _, ref string) (string, error) { got = ref; return "i1", nil })
-	seam(t, &updateBead, func(string, []string) error { return errors.New("no update expected") })
 	m := typeText(t, refForm(t), "Seed")
 	m = typeText(t, press(t, m, tabKey()), " PROJ-1 ")
 	press(t, m, ctrlS())
-	if got != "PROJ-1" {
-		t.Errorf("ref = %q, want PROJ-1", got)
+	if got := filedOf(t, contract.KindInitiative); len(got) != 1 || got[0].ExternalRef != "PROJ-1" {
+		t.Errorf("filed %+v, want one Initiative with ref PROJ-1", got)
 	}
 }

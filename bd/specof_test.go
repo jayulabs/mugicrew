@@ -55,3 +55,37 @@ func TestSpecOfWalksThroughRollbacks(t *testing.T) {
 		}
 	}
 }
+
+// causedByAcrossRespin reads a wanted predecessor off the chain, hopping a respin Chart
+// → its Remnant → the landed Chart (ADR 0434) when the Chart itself has none.
+func TestCausedByAcrossRespin(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		from     string
+		want     contract.Kind
+		causedBy map[string]string
+		landed   map[string]string
+		got      string
+		wantOK   bool
+	}{
+		{"own edge wins", "c2", contract.KindSignal, map[string]string{"c2/signal": "s2", "c2/remnant": "rm", "c1/signal": "s1"}, map[string]string{"rm": "c1"}, "s2", true},
+		{"respin chart reaches the signal", "c2", contract.KindSignal, map[string]string{"c2/remnant": "rm", "c1/signal": "s1"}, map[string]string{"rm": "c1"}, "s1", true},
+		{"respin of a respin", "c3", contract.KindSignal, map[string]string{"c3/remnant": "rm2", "c2/remnant": "rm1", "c1/signal": "s1"}, map[string]string{"rm2": "c2", "rm1": "c1"}, "s1", true},
+		{"no remnant", "c2", contract.KindSignal, nil, nil, "", false},
+		{"remnant of no chart", "c2", contract.KindSignal, map[string]string{"c2/remnant": "rm"}, nil, "", false},
+		{"cycle", "c2", contract.KindSignal, map[string]string{"c2/remnant": "r2", "c1/remnant": "r1"}, map[string]string{"r2": "c1", "r1": "c2"}, "", false},
+	} {
+		causedBy := func(id string, k contract.Kind) (string, bool, error) {
+			p, ok := c.causedBy[id+"/"+string(k)]
+			return p, ok, nil
+		}
+		chartOf := func(rem string) (string, bool, error) {
+			p, ok := c.landed[rem]
+			return p, ok, nil
+		}
+		got, ok, err := causedByAcrossRespin(c.from, c.want, causedBy, chartOf)
+		if err != nil || got != c.got || ok != c.wantOK {
+			t.Errorf("%s: got %q,%v,%v; want %q,%v", c.name, got, ok, err, c.got, c.wantOK)
+		}
+	}
+}

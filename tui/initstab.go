@@ -140,6 +140,14 @@ func (m Model) initWaitsOf() map[string]bool {
 // Initiative itself are out of the subtree counts; waiting reads focusScope (Initiative included), so it
 // matches the back bar's ●N.
 func (m Model) initStatsOf() map[string]initStats {
+	out, _ := m.initStatsCounted()
+	return out
+}
+
+// initStatsCounted is initStatsOf plus its steps: one per iteration of each loop over
+// m.beads, plus the hops of its subtree calls. A test reads the steps instead of a clock.
+func (m Model) initStatsCounted() (map[string]initStats, int) {
+	steps := 0
 	g := m.gateData()
 	out := map[string]initStats{}
 	// Checkpoint id -> waiter ids, one pass: graphData.waiters per Checkpoint is O(n) each.
@@ -147,6 +155,7 @@ func (m Model) initStatsOf() map[string]initStats {
 	byID := make(map[string]*bd.Bead, len(m.beads))
 	waiters := map[string][]string{}
 	for i, b := range m.beads {
+		steps++
 		byID[b.ID] = &m.beads[i]
 		if b.Kind == contract.KindErrand && execLive(b) {
 			for _, id := range b.BlockedBy {
@@ -155,6 +164,7 @@ func (m Model) initStatsOf() map[string]initStats {
 		}
 	}
 	for _, cp := range m.beads {
+		steps++
 		if cp.Kind != contract.KindCheckpoint {
 			continue
 		}
@@ -165,13 +175,16 @@ func (m Model) initStatsOf() map[string]initStats {
 		}
 	}
 	for _, in := range m.beads {
+		steps++
 		if in.Kind != contract.KindInitiative {
 			continue
 		}
 		var st initStats
-		sub := subtree(m.beads, in.ID)
+		sub, hops := subtreeCounted(m.beads, in.ID)
+		steps += hops
 		scope := maps.Clone(sub) // the waiters join a copy: the counts below read sub
 		for _, cp := range m.beads {
+			steps++
 			if sub[cp.ID] && cp.Kind == contract.KindCheckpoint {
 				for _, w := range waiters[cp.ID] {
 					scope[w] = true
@@ -179,6 +192,7 @@ func (m Model) initStatsOf() map[string]initStats {
 			}
 		}
 		for i, b := range m.beads {
+			steps++
 			if !sub[b.ID] || b.ID == in.ID {
 				continue
 			}
@@ -201,13 +215,14 @@ func (m Model) initStatsOf() map[string]initStats {
 			}
 		}
 		for i, b := range m.beads {
+			steps++
 			if scope[b.ID] && m.waiting(m.beads[i]) {
 				st.waiting++
 			}
 		}
 		out[in.ID] = st
 	}
-	return out
+	return out, steps
 }
 
 // folded: Closed starts folded, Open unfolded.

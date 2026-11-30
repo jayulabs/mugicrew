@@ -1,6 +1,7 @@
 # A Robin discussion is an off-spine `discussion` bead, opened with shell-wide `D`
 
 Status: Accepted
+Amended by: ADR 0435 (mugicrew-robin-fixes-eligible-signals-on-the-human-s-numbered-list-yes) (Robin may also reject, duplicate, merge, adopt and edit eligible Signals on the human's yes)
 Supersedes in part: ADR 0192 §1–4 (the `C` key, the synthetic id, the rows from the tmux session table)
 Date: 2026-10-15
 
@@ -22,13 +23,18 @@ provenance. It also removes the one hard break the seam inventory found:
    (ADR 0113). Only a human launches it, the loop never dispatches it, and it
    is never a member of a Chart, Checkpoint or Initiative.
 2. **Key and modal.** Shell-wide `D` opens the Robin modal (ADR 0192 §2's
-   picker chrome; lowercase `d` is untouched). `+ New discussion` creates the
-   bead, titled `Discussion <YYYY-MM-DD HH:MM>`, and launches it, claimed like
-   any HITL bead. The rows are the open `discussion` beads, joined with their
+   picker chrome; lowercase `d` is untouched). `+ New discussion` opens a
+   one-field "New Discussion" form asking for an optional title; enter creates
+   the bead under the trimmed title, or `Discussion <YYYY-MM-DD HH:MM>` when the
+   field is blank, and launches it, claimed like any HITL bead; esc files
+   nothing. The rows are the open `discussion` beads, joined with their
    tmux state, and show title, age and state. The status bar reads
    `<title> · Robin discussion` and flips the normal way (ADR 0066 §4).
 3. **Done.** When the human says they are finished, Robin retitles her bead to
-   the topic, writes a short summary in its notes, closes it, and prints the
+   the topic only when its title is the timestamp title (`Discussion
+   <YYYY-MM-DD HH:MM>`, the whole title); any other title, a typed one or a
+   Retrospective's, she keeps. Either way she writes a short summary in its
+   notes, closes it, and prints the
    standard closing line. Auto-exit (ADR 0111) fires, and the clean exit
    publishes her Drafts on the normal `settle` path.
 4. **Drop and resume.** `x`, behind the y/n dialog, deletes her Drafts and

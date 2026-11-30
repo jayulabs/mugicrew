@@ -22,6 +22,9 @@ type RemnantBody struct {
 	kept                []KeptEntry
 	children            []ChildEntry
 	errands             []string
+	strandedBeads       []string
+	strandedPaths       []string
+	strandedUnknown     string
 }
 
 // KeptEntry is one `Kept: <branch> <rest>` line: the effort branch, what follows it, and
@@ -39,6 +42,12 @@ type ChildEntry struct {
 const (
 	keptPrefix  = "Kept: "
 	childPrefix = "Child: "
+
+	// A Chart Remnant's exits record the stranded work they read (ADR 0434 point 4):
+	// one line per bead, one per path, or one line that the list is unknown.
+	strandedBeadPrefix    = "Stranded-bead: "
+	strandedPathPrefix    = "Stranded-path: "
+	strandedUnknownPrefix = "Stranded-unknown: "
 )
 
 var (
@@ -79,6 +88,15 @@ func ParseRemnantBody(body string) RemnantBody {
 		}
 		if v, ok := strings.CutPrefix(l, childPrefix); ok {
 			r.children = append(r.children, ChildEntry{ID: FirstWord(v), Value: v})
+		}
+		if v, ok := strings.CutPrefix(l, strandedBeadPrefix); ok && FirstWord(v) != "" {
+			r.strandedBeads = append(r.strandedBeads, v)
+		}
+		if v, ok := strings.CutPrefix(l, strandedPathPrefix); ok && v != "" {
+			r.strandedPaths = append(r.strandedPaths, v)
+		}
+		if v, ok := strings.CutPrefix(l, strandedUnknownPrefix); ok && r.strandedUnknown == "" {
+			r.strandedUnknown = v
 		}
 		if v, ok := strings.CutPrefix(l, "Errand: "); ok && FirstWord(v) != "" {
 			r.errands = append(r.errands, v)
@@ -157,6 +175,27 @@ func (r RemnantBody) ErrandIDs() []string {
 	}
 	return out
 }
+
+// StrandedBeads is each Stranded-bead: value (`<id> <kind> <title>`), in body order.
+func (r RemnantBody) StrandedBeads() []string { return r.strandedBeads }
+
+// StrandedPaths is each Stranded-path: value, in body order.
+func (r RemnantBody) StrandedPaths() []string { return r.strandedPaths }
+
+// StrandedUnknown is the Stranded-unknown: value, "" when the exit has not recorded the
+// stranded list as unknown.
+func (r RemnantBody) StrandedUnknown() string { return r.strandedUnknown }
+
+// FormatStrandedBead is a Stranded-bead: line for a bead.
+func FormatStrandedBead(id, kind, title string) string {
+	return strings.TrimRight(strandedBeadPrefix+id+" "+kind+" "+title, " ")
+}
+
+// FormatStrandedPath is a Stranded-path: line for path.
+func FormatStrandedPath(path string) string { return strandedPathPrefix + path }
+
+// FormatStrandedUnknown is the Stranded-unknown: line, written when no range can be read.
+func FormatStrandedUnknown(why string) string { return strandedUnknownPrefix + why }
 
 // FormatRemnantHeader is a Remnant's first lines: the prose header naming the landed
 // container and sha, then Landed-tip:, then strandedLine when it is not empty.

@@ -110,3 +110,15 @@ func TestFormatRemnantRoundTrip(t *testing.T) {
 		t.Fatalf("round trip: %+v", r)
 	}
 }
+
+func TestRemnantBodyParsesStrandedLinesApartFromTheStrandedRange(t *testing.T) {
+	r := ParseRemnantBody("Remnant of c, which a Forge merge landed at s.\nLanded-tip: t\nStranded: t..h\n" +
+		FormatStrandedBead("b1", "build", "Do it") + "\n" + FormatStrandedPath("docs/a b.md") + "\n" + FormatStrandedUnknown("gone"))
+	if r.StrandedRange() != "t..h" || len(r.StrandedBeads()) != 1 || r.StrandedBeads()[0] != "b1 build Do it" ||
+		len(r.StrandedPaths()) != 1 || r.StrandedPaths()[0] != "docs/a b.md" || r.StrandedUnknown() != "gone" {
+		t.Errorf("%+v", r)
+	}
+	if got, changed := appendMissing("x\n"+FormatStrandedBead("b1", "build", "Old title"), []string{FormatStrandedBead("b1", "build", "New title")}); changed {
+		t.Errorf("a retitled bead line appended twice: %q", got)
+	}
+}

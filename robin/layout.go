@@ -49,7 +49,7 @@ func layout(entries []Entry) string {
 	var b strings.Builder
 	b.WriteString("## Workspace layout\n\n")
 	b.WriteString("The Workspace repo itself: its root GLOSSARY-MAP.md, GLOSSARY.md, docs/adr/ and .mugicrew/CREW.md.\n\n")
-	b.WriteString("Declared Contexts (names and paths only; for a Context at <path>, its domain sources are <path>/GLOSSARY.md, <path>/docs/adr/ and <path>/.mugicrew/CREW.md, read if present):\n\n")
+	b.WriteString("Declared Contexts (for one at <path>: <path>/GLOSSARY.md, <path>/docs/adr/ and <path>/.mugicrew/CREW.md, read if present):\n\n")
 	for _, e := range entries {
 		p := strings.TrimSuffix(e.Path, "/")
 		if e.Repo {

@@ -7,13 +7,6 @@ import (
 	"jayulabs.org/mugicrew/cfglayer"
 )
 
-// The bd legs of intake, indirected so tests file no bead.
-var (
-	NewSignalWithRef = bd.NewSignalWithRef
-	CarrierOf        = bd.CarrierOf
-	Retire           = bd.Retire
-)
-
 // IntakeResult is what Intake filed. Key is the resolved key (it differs from
 // the typed one when Jira renamed the item); Carrier is "" unless the new
 // Signal was superseded onto a live carrier of the same ref.
@@ -46,17 +39,17 @@ func Intake(root, typed string) (IntakeResult, error) {
 	}
 	body := fmt.Sprintf("Jira work item %[1]s: https://%[2]s/browse/%[1]s\n\nTriage reads this work item from Jira; this body only points at it:\n\n    acli jira workitem view %[1]s\n", it.Key, site)
 	ref := "jira-" + it.Key
-	carrier, found, err := CarrierOf(ref) // before filing: the new Signal carries the ref too
+	carrier, found, err := bd.CarrierOf(ref) // before filing: the new Signal carries the ref too
 	if err != nil {
 		return IntakeResult{Key: it.Key}, fmt.Errorf("intake jira %s: %w", typed, err)
 	}
-	id, err := NewSignalWithRef(it.Key+": "+it.Summary, body, ref)
+	id, err := bd.NewSignalWithRef(it.Key+": "+it.Summary, body, ref, bd.AcceptedRace("0466", "3: jira intake carrier"))
 	if err != nil {
 		return IntakeResult{Key: it.Key}, fmt.Errorf("intake jira %s: %w", typed, err)
 	}
 	res := IntakeResult{ID: id, Key: it.Key}
 	if found { // a re-intake closes duplicate: <carrier> through the reason-first door, kept as lineage, never a second effort (ADR 0006, ADR 0399)
-		if err := Retire(id, carrier.ID, bd.DuplicateReason+" "+carrier.ID); err != nil {
+		if err := bd.Retire(id, carrier.ID, bd.DuplicateReason+" "+carrier.ID); err != nil {
 			return res, fmt.Errorf("intake jira %s: filed %s but could not supersede it onto %s: %w", typed, id, carrier.ID, err)
 		}
 		res.Carrier = carrier.ID

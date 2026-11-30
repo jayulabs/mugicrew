@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/forge"
 )
@@ -14,17 +15,29 @@ func pipelineErrandBody(t *testing.T, name, path string, kind contract.Kind, rea
 	t.Helper()
 	pl := forge.Pipeline{ID: 42, Status: "failed", WebURL: "https://gl/p/42", Ref: plRef}
 	r := &jinbeSeamRec{head: "cafef00d", jobs: []forge.Job{{ID: 5, Name: "unit", WebURL: "https://gl/j/5", FailureReason: reason}}}
-	stubJinbeSeams(t, r)
 	var body string
-	bd.SpawnBlockingErrand = func(_, _, _, b, _ string) (string, bool, error) { body = b; return "t", true, nil }
 	var err error
-	if name == "revert" || name == "revert-infra" {
-		rb := bd.Bead{ID: "ws-rb", Title: "Ship", Description: "Retried: pipeline 42\nMR link: https://gl/mr/7\n"}
+	if name == "revert" || name == "revert-infra" { // the Rollback leg files its Errand on a seeded graph
+		stubJinbeGitSeams(t, r)
+		g := bdtest.New(t, bdtest.Claimed(bd.Bead{ID: "ws-rb", Kind: contract.KindRollback, Title: "Ship", Description: "Retried: pipeline 42\nMR link: https://gl/mr/7\n"}))
+		rb := g.Bead("ws-rb")
 		err = revertPipelineFailed(&rb, rbLeg{mrPath: path}, 7, pl)
+		if err == nil {
+			rows, gerr := g.Edges("ws-rb", bd.Down, "blocks")
+			if gerr != nil || len(rows) != 1 {
+				t.Fatalf("hold Errands = %v, %v, want one blocking the Rollback", rows, gerr)
+			}
+			body = rows[0].Description
+		}
 	} else {
 		l := openLanding("cafef00d")
 		l.Description += "\nMR: !7\nMR link: https://gl/mr/7\nRetried: pipeline 42\n"
-		_, err = pipelineFailed(l, bd.Bead{ID: "ws-cp", Kind: kind, Title: "Ship"}, legs{mrPath: path}, pl)
+		cp := bd.Bead{ID: "ws-cp", Kind: kind, Title: "Ship", Status: "in_progress"}
+		g := seedLandingRig(t, r, l, cp)
+		_, err = pipelineFailed(g.Bead("ws-land"), cp, legs{mrPath: path}, pl)
+		if holds := holdsOn(t, "ws-cp"); err == nil && len(holds) == 1 {
+			body = holds[0].Description
+		}
 	}
 	if err != nil {
 		t.Fatal(err)

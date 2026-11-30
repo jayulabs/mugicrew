@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
@@ -191,8 +192,7 @@ func TestPrototypePromptIntegratesEffortBranch(t *testing.T) {
 // ADR 0157: a labelled container appends exactly the focus line; no table or an
 // unlabelled container leaves the prompt as today's, with no bd read when no table.
 func TestLaunchPrototypeFocus(t *testing.T) {
-	old := showBead
-	t.Cleanup(func() { showBead = old })
+	f := bdtest.New(t)
 	launch := func() string {
 		h := &stubHarness{}
 		if _, err := (Sanji{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-proto", Kind: contract.KindPrototype}); err != nil {
@@ -209,22 +209,21 @@ func TestLaunchPrototypeFocus(t *testing.T) {
 		os.WriteFile(d+"/.mugicrew/config.toml", []byte(cfg), 0o644)
 		t.Chdir(d)
 	}
-	showBead = func(string) (bd.Bead, error) { t.Fatal("bd show on a no-context Workspace"); return bd.Bead{}, nil }
 	repoDir("")
 	base := launch()
-	label := ""
-	showBead = func(id string) (bd.Bead, error) {
-		if id == "ws-proto" {
-			return bd.Bead{ID: id, Parent: "ws-chart"}, nil
-		}
-		return bd.Bead{ID: id, Labels: []string{label}}, nil
+	if len(f.Calls()) != 0 {
+		t.Errorf("bd read on a no-context Workspace: %v", f.Calls())
 	}
+	label := ""
+	f.Seed(bd.Bead{ID: "ws-proto", Parent: "ws-chart"}, bd.Bead{ID: "ws-chart"})
 	repoDir("[context.mugicrew]\npath = \"apps/mugicrew\"\n")
 	label = "kind:chart"
+	f.Mutate("ws-chart", func(b *bd.Bead) { b.Labels = []string{label} })
 	if got := launch(); got != base {
 		t.Error("unlabelled container changed the prompt")
 	}
 	label = "context:mugicrew"
+	f.Mutate("ws-chart", func(b *bd.Bead) { b.Labels = []string{label} })
 	want := base + "\n\n" + contexts.FocusLine(map[string]string{"mugicrew": "apps/mugicrew"}, bd.Bead{Labels: []string{label}})
 	if got := launch(); got != want || got == base {
 		t.Errorf("labelled prompt = old + focus line wanted, got %q", got)
@@ -285,5 +284,12 @@ func TestPrototypePromptNamesBdBuiltCloseReasons(t *testing.T) {
 		if !strings.Contains(flat, want) {
 			t.Errorf("prototype prompt must contain %q:\n%s", want, flat)
 		}
+	}
+}
+
+func TestPrototypePromptHasAnAdoptedLeg(t *testing.T) {
+	got := prototypePrompt("ws-proto", "/tmp/mugicrew-wt-1/wt")
+	if !strings.Contains(got, "Adopted: line") || !strings.Contains(got, "Build no new throwaway") {
+		t.Errorf("prototype prompt lacks the Adopted: leg:\n%s", got)
 	}
 }

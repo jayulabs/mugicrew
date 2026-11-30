@@ -14,6 +14,14 @@ const CSS_LOAD = /url\(\s*["']?(?:https?:)?\/\/[^)]+\)|@import\s+["']?(?:https?:
 const NPM_PACKAGE = 'https://www.npmjs.com/package/@jayulabs/mugicrew';
 const NPM_LINK = new RegExp(`href="${NPM_PACKAGE.replace(/[./]/g, '\\$&')}"`);
 
+const LEFT_NAV = ['Learn', 'Try it'];
+
+// Labels of the navbar links before the right-hand items group, in order.
+function leftNavLabels(head) {
+  const nav = head.split('navbar__items--right')[0];
+  return [...nav.matchAll(/<a\b[^>]*class="[^"]*navbar__link[^"]*"[^>]*>([\s\S]*?)<\/a>/g)].map((m) => m[1].replace(/<[^>]*>/g, '').trim());
+}
+
 export function checkStyle(dir) {
   const errs = [];
   for (const route of [...ROUTES, ...LEARN_ROUTES]) {
@@ -27,6 +35,8 @@ export function checkStyle(dir) {
     const [head, foot = ''] = html.split('<footer');
     if (!NPM_LINK.test(head)) errs.push(`${route}: header has no link to ${NPM_PACKAGE}`);
     if (!NPM_LINK.test(foot)) errs.push(`${route}: footer has no link to ${NPM_PACKAGE}`);
+    const left = leftNavLabels(head);
+    if (left.join(',') !== LEFT_NAV.join(',')) errs.push(`${route}: header left items are [${left.join(', ')}], want [${LEFT_NAV.join(', ')}]`);
   }
   for (const f of htmlPages(dir)) {
     for (const m of fs.readFileSync(path.join(dir, f), 'utf8').match(HTML_LOAD) ?? []) {

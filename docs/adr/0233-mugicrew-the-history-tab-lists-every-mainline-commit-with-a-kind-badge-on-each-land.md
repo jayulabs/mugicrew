@@ -1,6 +1,6 @@
 # ADR 0233: The History tab lists every mainline commit, with a kind badge on each land
 
-Status: Accepted
+Status: Accepted (§2–§3 amended by ADR 0426, a-history-land-or-revert-row-falls-back…)
 Date: 2026-10-16
 
 Spec mc-ydm8 (History lists every mainline commit as a row, with a kind badge on

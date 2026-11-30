@@ -41,6 +41,8 @@ func TestLiveHead(t *testing.T) {
 			unclosed: unclosedSet("sp2"), succ: map[string][]string{"sp": {"cp"}}, sup: map[string][]string{"sp": {"sp2"}}, from: "sp", want: "sp2", wantOK: true},
 		{name: "escalated chart",
 			unclosed: unclosedSet("c2"), succ: map[string][]string{"c": {"sp"}, "sp": {"cp"}}, sup: map[string][]string{"c": {"c2"}}, from: "c", want: "c2", wantOK: true},
+		{name: "respun chart",
+			unclosed: unclosedSet("c2"), succ: map[string][]string{"s": {"c"}, "c2": {"sp"}}, sup: map[string][]string{"c": {"c2"}}, from: "s", want: "c2", wantOK: true},
 		{name: "backtracks from a closed first successor",
 			unclosed: unclosedSet("cp2"), succ: map[string][]string{"c": {"sp", "sp2"}, "sp2": {"cp2"}}, sup: map[string][]string{"sp": {"sp2"}}, from: "c", want: "cp2", wantOK: true},
 		{name: "landed checkpoint", succ: map[string][]string{"s": {"c"}, "c": {"sp"}, "sp": {"cp"}}, from: "s"},

@@ -43,6 +43,12 @@ const MaxSize = 10 << 20
 // process running inside an effort stamps it on every event (ADR 0029 §2).
 const EffortEnv = "MUGICREW_EFFORT"
 
+// PublishEnv names the file a worktree child leaves its effort's intent in, for
+// the parent's publish (Spec D6). Set only on the dispatch child, whose reconcile
+// verb reads and unsets it once, so a nested reconcile has no Publisher. It lives
+// here, beside EffortEnv, so dispatch and session share one definition.
+const PublishEnv = "MUGICREW_PUBLISH"
+
 // Files are the event log's files in append order: the .1 backup, then the live
 // file (ADR 0028 §4).
 func Files(path string) []string { return []string{path + ".1", path} }
@@ -414,7 +420,7 @@ func RecordForgeReview(b bd.Bead, event ForgeReviewEvent, extra ...any) {
 	slog.Log(context.Background(), level, "forge_review."+string(event), append(BeadAttrs(b), extra...)...)
 }
 
-// RecordGate records a gate.* event of a Checkpoint Landing's pre-land build (ADR
+// RecordGate records a gate.* event of a Checkpoint's or Chart's Landing's pre-land build (ADR
 // 0151): every one carries the Landing's attrs plus the pin, base and composed shas
 // and the attempt (1–3), then extra. Levels: started and passed Info, failed and
 // infra Error, pending Warn. Called around Jinbe's seams so git and the nix wrapper

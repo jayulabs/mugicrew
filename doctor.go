@@ -205,6 +205,7 @@ var doctorChecks = []check{
 	checkGate,
 	checkSequences,
 	checkGitlab,
+	checkPush,
 	checkJira,
 	checkOldFormSpecs,
 	checkProfiles,
@@ -298,6 +299,7 @@ func bdStoreRows(root, mode string) []result {
 var (
 	doctorBackupRemote   = backup.Remote
 	doctorBackupUnpushed = backup.Unpushed
+	doctorBackupWide     = backup.WideCredsFile
 	doctorNow            = time.Now
 )
 
@@ -344,13 +346,27 @@ func backupRows(root, mode string) []result {
 			"the backup remote is off this machine's filesystem",
 			manual("backup", "point the backup remote at an off-machine mount or a remotesapi, per install.md's Backup section"))
 	}
+	// A wide credential file warns on the same row; when the file:// warning
+	// holds that row too, the two merge so neither hides the other. Warning
+	// only: a mode never fails doctor and never stops a push.
+	if path, wide := doctorBackupWide(); wide {
+		chmod := "chmod 600 " + path + " (install.md's Backup section, Credentials)"
+		if rows[0].status == stWarn {
+			rows[0].detail += "; " + path + " is readable beyond its owner"
+			rows[0].pre += "; " + path + " is mode 0600"
+			rows[0].fix.steps = append(rows[0].fix.steps, chmod)
+		} else {
+			rows[0] = problem(stWarn, backupRow, backup.RedactURL(url)+"; "+path+" is readable beyond its owner",
+				path+" is mode 0600", manual("backup", chmod))
+		}
+	}
 	count, oldest, err := doctorBackupUnpushed(where.Path)
 	now := doctorNow()
 	switch {
 	case err != nil:
 		rows = append(rows, problem(stWarn, backupStaleRow, "unpushed commits unreadable: "+firstLine(err.Error()),
-			"the backup remote has a first push and its unpushed commits are readable",
-			manual("backup", "do install.md's Backup section's First push, or see its Troubleshooting list")))
+			"mugicrew backup push has run and its unpushed commits are readable",
+			manual("backup", "run `mugicrew backup push`, or see install.md's Backup troubleshooting list")))
 	case backup.Stale(oldest, now):
 		rows = append(rows, problem(stWarn, backupStaleRow,
 			fmt.Sprintf("%d commits unpushed, oldest %s", count, now.Sub(oldest).Round(time.Minute)),
@@ -377,7 +393,7 @@ func checkBdActor(root string) []result {
 		return []result{quiet(stSkip, "bd actor", "cannot read the actor from bd; claims fall back to "+name)}
 	}
 	if user, device, ok := strings.Cut(name, "@"); ok && user != "" && device != "" {
-		return append([]result{quiet(stOK, "bd actor", name)}, checkBareClaims(root, user, name)...)
+		return append([]result{quiet(stOK, "bd actor", name)}, checkBareClaims(user, name)...)
 	}
 	bare, _, _ := strings.Cut(name, "@")
 	if bare == "" {
@@ -390,16 +406,12 @@ func checkBdActor(root string) []result {
 	}
 }
 
-// doctorBareClaims lists the in-progress beads assigned to the bare name; a var so
-// tests stub it.
-var doctorBareClaims = bd.InProgressAssignedTo
-
 // checkBareClaims lists in-progress beads still assigned to the bare user once the
 // actor carries a Device. The fix is safe: one bd update guarded by --if-assignee, so
 // a bead changed meanwhile is left alone. Every bare claim was made on this Device
 // before sharing (ADR 0376 §5), so it doesn't try to tell Devices apart.
-func checkBareClaims(root, bare, actor string) []result {
-	beads, err := doctorBareClaims(root, bare)
+func checkBareClaims(bare, actor string) []result {
+	beads, err := bd.InProgressAssignedTo(bare)
 	if err != nil {
 		return []result{quiet(stSkip, "bare-name claims", "cannot list beads: "+firstLine(err.Error()))}
 	}
@@ -416,9 +428,6 @@ func checkBareClaims(root, bare, actor string) []result {
 		fix{safe: argv, steps: []string{"run `mugicrew doctor fix`; a bead whose assignee changed meanwhile is left alone on purpose, even if bd then exits non-zero"}})}
 }
 
-// doctorLegacyTasks lists the beads still labelled kind:task; a var so tests stub it.
-var doctorLegacyTasks = bd.LegacyTaskBeads
-
 // checkLegacyTasks warns while any bead still carries kind:task, the label ADR 0354
 // retired. The fix is safe: `mugicrew errand relabel` moves each to kind:errand
 // (ADR 0355). It stays behind no version flag. It skips when the graph is unreadable:
@@ -427,7 +436,7 @@ func checkLegacyTasks(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "task beads", "no git repo")}
 	}
-	beads, err := doctorLegacyTasks(root)
+	beads, err := bd.LegacyTaskBeads("")
 	if err != nil {
 		return []result{quiet(stSkip, "task beads", "cannot list beads: "+firstLine(err.Error()))}
 	}
@@ -720,12 +729,8 @@ func checkOldFormSpecs(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "old-form specs", "no git repo")}
 	}
-	out, err := doctorBD(root, "list", "--label", "kind:spec", "-n", "0", "--json")
-	var specs []struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
-	}
-	if err != nil || json.Unmarshal([]byte(out), &specs) != nil {
+	specs, err := bd.ListByLabel("kind:spec")
+	if err != nil {
 		return []result{quiet(stSkip, "old-form specs", "cannot list open Specs")}
 	}
 	var rows []result

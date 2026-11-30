@@ -46,7 +46,7 @@ var table = map[contract.Kind]Entry{
 	contract.KindSurvey:        {Owner: "nami", Mode: HITL, Container: false}, // the Chart's charting leaf: a human launches it, never the loop
 	contract.KindChartConflict: {Owner: "nami", Mode: AFK, Container: false},  // ADR 0011/0030, 0079/0080: Chart-land conflict, resolved by Nami's AFK arm
 	contract.KindSpec:          {Owner: "zoro", Mode: AFK, Container: false},  // FR1: an open Spec is an AFK leaf Zoro reconciles to a Checkpoint skeleton
-	contract.KindRemnant:       {Owner: "zoro", Mode: HITL, Container: false}, // the landed-early Checkpoint's stranded work: a human launches it, never the loop
+	contract.KindRemnant:       {Owner: "zoro", Mode: HITL, Container: false}, // the landed-early container's stranded work: a human launches it, never the loop; Zoro owns a Checkpoint's, RemnantOwner resolves Nami for a Chart's
 	contract.KindPivot:         {Owner: "zoro", Mode: HITL, Container: false}, // ADR 0043 (amends ADR 0005 §6): Inbox-surfaced, never dispatched AFK (FR26)
 
 	// Checkpoint tail, landed ahead of the owning packages — the loop
@@ -80,6 +80,17 @@ func Lookup(kind contract.Kind) (Entry, error) {
 		return Entry{}, fmt.Errorf("registry: unknown kind %q has no owner", kind)
 	}
 	return e, nil
+}
+
+// RemnantOwner is the owner of a Remnant whose landed container is of kind landed (ADR
+// 0434 point 2). The table is keyed by kind alone and holds a Checkpoint's owner for
+// remnant; a Remnant whose parent is a Chart is Nami's HITL session, so a launch
+// resolves the owner here.
+func RemnantOwner(landed contract.Kind) string {
+	if landed == contract.KindChart {
+		return table[contract.KindChart].Owner
+	}
+	return table[contract.KindRemnant].Owner
 }
 
 // AutoApproveFailedLabel is the sticky fallback marker on an Approval whose AFK

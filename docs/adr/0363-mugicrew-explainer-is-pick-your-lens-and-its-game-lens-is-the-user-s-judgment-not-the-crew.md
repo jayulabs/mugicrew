@@ -1,6 +1,6 @@
 # ADR 0363: The explainer is "pick your lens", and its game lens is the user's judgment, not the crew
 
-Status: Accepted
+Status: Superseded by ADR 0427 (the-lens-pages-are-retired…)
 Date: 2026-10-28
 
 Chart mc-tmuh9 (public mugicrew explainer site with three framings). Settles

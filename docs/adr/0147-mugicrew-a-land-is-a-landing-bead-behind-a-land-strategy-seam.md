@@ -1,6 +1,6 @@
 # ADR 0147: A land is a Landing bead behind a land-strategy seam
 
-Status: Accepted (amended by ADR 0185)
+Status: Accepted (amended by ADR 0185; §3 amended by ADR 0456 (mugicrew-push-is-a-third-land-strategy…))
 Date: 2026-10-13
 
 Spec mc-sl6m, from Chart mc-9kvd. A Checkpoint or Chart land was a step inside
@@ -33,6 +33,10 @@ Amendment of ADR 0069. It cross-references ADR 0145, which already amends ADR
    (`"local" | "gitlab"`, default `local`) resolves like `auto_exit`. Anything
    else fails the Landing naming the value. It never falls back to `local`: a
    remote-truth repo must not get a local mainline land by accident.
+
+   > **Amended by ADR 0456:** the value set is `"local" | "push" | "gitlab"`, and
+   > the no-fallback rule covers a nested repo, which never lands locally under
+   > a remote-truth strategy.
 4. **Jinbe is the only land caller.** He owns `landing` for both Checkpoint and
    Chart. Nami and the Checkpoint reconcile spawn it but never call `Land`. The
    conflict classification and filing that Jinbe and Nami duplicated move into

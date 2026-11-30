@@ -20,13 +20,10 @@ import (
 	"jayulabs.org/mugicrew/registry"
 )
 
-// The run-now host's seams: bd's reads and writes, Dispatch, the adopted hold and
-// the crew, vars so the exit-code table is testable without a live bd or a spawn.
+// The run-now host's seams: Dispatch, the adopted hold and the crew, vars so the
+// exit-code table is testable without a spawn. Its bd writes go through bd itself,
+// which a test seeds with a bdtest graph.
 var (
-	runShow     = bd.Show
-	runUnclaim  = bd.Unclaim
-	runPause    = bd.Pause
-	runUnpause  = bd.Unpause
 	runDispatch = dispatch.Dispatch
 	runAdopt    = adoptLockFd
 	runCrew     = crew
@@ -99,7 +96,7 @@ func runHost(argv []string, sig <-chan os.Signal, out io.Writer) int {
 		e := in
 		mu.Unlock()
 		if e.Bead.ID != "" {
-			dispatch.Abandon([]dispatch.Inflight{e}, runPause)
+			dispatch.Abandon([]dispatch.Inflight{e}, bd.Pause)
 		}
 		if e.Hold != nil {
 			e.Hold.Release()
@@ -117,7 +114,7 @@ func hostWork(argv []string, effortID string, out io.Writer, set func(func(*disp
 		slog.Error("run.failed", append(eventlog.BeadAttrs(b), "effort", effortID, "err", err.Error())...)
 		fmt.Fprintln(out, "mugicrew run:", err)
 		if b.ID != "" {
-			if uerr := eventlog.RecordClaim(b, "claim.released", runUnclaim(b.ID), "effort", effortID); uerr != nil {
+			if uerr := eventlog.RecordClaim(b, "claim.released", bd.Unclaim(b.ID), "effort", effortID); uerr != nil {
 				fmt.Fprintln(out, "mugicrew run: unclaim:", uerr)
 			}
 		}
@@ -144,7 +141,7 @@ func hostWork(argv []string, effortID string, out io.Writer, set func(func(*disp
 	}
 	set(func(in *dispatch.Inflight) { in.Bead, in.Hold = b, hold })
 	ctx, crews := newCtx(), runCrew()
-	if b, err = runShow(b.ID); err != nil { // a pause written since the press is honoured; the labels drive the lifts
+	if b, err = bd.Show(b.ID); err != nil { // a pause written since the press is honoured; the labels drive the lifts
 		b = bd.Bead{ID: argv[0]}
 		return fail(err)
 	}
@@ -163,7 +160,7 @@ func hostWork(argv []string, effortID string, out io.Writer, set func(func(*disp
 	var lerr error
 	var label string
 	lift := func(cause string, attrs ...any) {
-		if uerr := runUnpause(b.ID, cause); uerr != nil {
+		if uerr := bd.Unpause(b.ID, cause); uerr != nil {
 			lerr, label = errors.Join(lerr, fmt.Errorf("lift paused:%s: %w", cause, uerr)), cause
 			return
 		}

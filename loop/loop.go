@@ -206,7 +206,7 @@ func (l *Loop) Run(sig <-chan os.Signal, onState func(State)) (r *Restart, err e
 	}
 	// Old beads must not fail silently under this binary: refuse before taking work,
 	// and relabel nothing unasked (ADR 0355).
-	if err := refuseLegacyTasks("."); err != nil {
+	if err := bd.RefuseLegacyTasks(""); err != nil {
 		return nil, err
 	}
 	l.onState = onState
@@ -449,7 +449,7 @@ wait:
 	l.mu.Lock()
 	in = l.snapshotLocked()
 	l.mu.Unlock()
-	dispatch.Abandon(in, pauseBead)
+	dispatch.Abandon(in, bd.Pause)
 	slog.Warn("loop.forced", "inflight", len(in))
 	return nil, false, ErrForced
 }
@@ -695,19 +695,19 @@ func (l *Loop) tick() error {
 	StampModeSnapshots() // live: an Approval's mode follows this tick's setting (ADR 0346)
 	effortSet.Store(memoEfforts(effortRefsAcross))
 	reapIntegrated(tickEfforts())
-	ready, err := readyBeads()
+	ready, err := bd.Ready()
 	if err != nil {
 		return err
 	}
-	inProgress, err := inProgressBeads()
+	inProgress, err := bd.InProgress()
 	if err != nil {
 		return err
 	}
-	paused, err := pausedBeads()
+	paused, err := bd.PausedList()
 	if err != nil {
 		return err
 	}
-	open, err := openBeads()
+	open, err := bd.OpenList()
 	if err != nil {
 		return err
 	}
@@ -779,7 +779,7 @@ func retireStragglers(open []bd.Bead) (map[string]bool, error) {
 	}
 	retired := map[string]bool{}
 	for _, p := range parents {
-		cp, err := showBead(p)
+		cp, err := bd.Show(p)
 		if err != nil {
 			return nil, err
 		}
@@ -789,7 +789,7 @@ func retireStragglers(open []bd.Bead) (map[string]bool, error) {
 		if len(kids[p]) == 0 { // only a spared Watch listed
 			continue
 		}
-		if err := forceCloseBeads(kids[p], cp.CloseReason); err != nil {
+		if err := bd.ForceCloseAll(kids[p], cp.CloseReason); err != nil {
 			return nil, err
 		}
 		slog.Warn("sweep.straggler", "checkpoint", p, "ids", kids[p])
@@ -812,7 +812,7 @@ func retireStragglers(open []bd.Bead) (map[string]bool, error) {
 		if b.Kind != contract.KindPivot || b.Status != "open" || gating[b.ID] {
 			continue
 		}
-		targets, err := gateTargets(b.ID)
+		targets, err := bd.GateTargets(b.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -823,7 +823,7 @@ func retireStragglers(open []bd.Bead) (map[string]bool, error) {
 			continue
 		}
 		cps := strings.Join(bd.IDs(targets), ", ")
-		if err := closeBead(b.ID, "superseded: gated Checkpoint "+cps+" closed"); err != nil {
+		if err := bd.Close(b.ID, "superseded: gated Checkpoint "+cps+" closed"); err != nil {
 			return nil, err
 		}
 		slog.Warn("sweep.straggler", "checkpoint", cps, "ids", []string{b.ID})
@@ -974,7 +974,7 @@ func (l *Loop) paceNotDue(b bd.Bead) bool {
 	switch b.Kind {
 	case contract.KindLatch:
 		poll = l.JiraPoll
-		if sys, _, err := brook.Watches(b.Description); err == nil && sys == "mr" {
+		if sys, _, _, err := brook.Watches(b.Description); err == nil && sys == "mr" {
 			poll = l.GitlabPoll
 		}
 	case contract.KindLanding, contract.KindMRWatch:
@@ -1027,7 +1027,7 @@ func (l *Loop) dispatch(b bd.Bead) {
 		slog.Warn("loop.no_owner", eventlog.BeadAttrs(b)...)
 		return
 	}
-	refused, err := dispatch.Admit(l.Ctx, b, pauseBead)
+	refused, err := dispatch.Admit(l.Ctx, b, bd.Pause)
 	if err != nil {
 		slog.Error("loop.tick_failed", "err", err.Error())
 	}
@@ -1047,7 +1047,7 @@ func (l *Loop) dispatch(b bd.Bead) {
 	l.mu.Unlock()
 	l.wg.Add(1)
 	l.running.Add(1)
-	run, live := runEffort, liveAFK
+	run, live := runEffort, LiveAFK(bd.ListAll, liveness.Alive)
 	go func() {
 		defer func() {
 			l.running.Add(-1)
@@ -1099,7 +1099,7 @@ func (l *Loop) countHold(b bd.Bead, id string, o dispatch.Outcome) {
 		l.resetCount(&l.held, b.ID)
 		return
 	}
-	l.tally(&l.held, b, bd.PausedForeignHold, pauseBead, "skips", "effort", id, "branch", o.Branch, "holder", o.Holder.Path)
+	l.tally(&l.held, b, bd.PausedForeignHold, bd.Pause, "skips", "effort", id, "branch", o.Branch, "holder", o.Holder.Path)
 }
 
 // countFailure keeps b's consecutive failed-effort count (ADR 0078 §2): an effort
@@ -1121,7 +1121,7 @@ func (l *Loop) countFailure(b bd.Bead, effortID string, o dispatch.Outcome, err 
 	case o.Aborted: // the human's stop, not the bead's failure
 	case b.Kind == contract.KindApproval:
 		fellBack := func(id, cause string) error {
-			if merr := markBead(id, cause); merr != nil {
+			if merr := bd.AddLabel(id, cause); merr != nil {
 				return merr
 			}
 			slog.Warn("effort.fell_back", append(eventlog.BeadAttrs(b), "cause", cause, "failures", PauseAfter, "effort", effortID, "error", err.Error())...)
@@ -1129,7 +1129,7 @@ func (l *Loop) countFailure(b bd.Bead, effortID string, o dispatch.Outcome, err 
 		}
 		l.tally(&l.failing, b, registry.AutoApproveFailedLabel, fellBack, "failures")
 	default:
-		l.tally(&l.failing, b, bd.PausedFailing, pauseBead, "failures", "effort", effortID, "error", err.Error())
+		l.tally(&l.failing, b, bd.PausedFailing, bd.Pause, "failures", "effort", effortID, "error", err.Error())
 	}
 }
 
@@ -1185,12 +1185,12 @@ func resume(ready []bd.Bead) {
 		if !bd.PausedBy(b, bd.PausedForeignHold) {
 			continue
 		}
-		branch, foreign, err := foreignHeld(b, liveAFK)
+		branch, foreign, err := foreignHeld(b, LiveAFK(bd.ListAll, liveness.Alive))
 		if err == nil && foreign {
 			continue
 		}
 		if err == nil {
-			err = unpauseBead(b.ID, bd.PausedForeignHold)
+			err = bd.Unpause(b.ID, bd.PausedForeignHold)
 		}
 		if err != nil {
 			slog.Error("loop.tick_failed", "err", err.Error())
@@ -1212,7 +1212,7 @@ func resumeProfiles(ctx contract.Ctx, ready []bd.Bead) {
 		if _, reason := dispatch.Unrunnable(ctx, b); reason != nil {
 			continue
 		}
-		if err := unpauseBead(b.ID, bd.PausedProfile); err != nil {
+		if err := bd.Unpause(b.ID, bd.PausedProfile); err != nil {
 			slog.Error("loop.tick_failed", "err", err.Error())
 			continue
 		}
@@ -1257,7 +1257,7 @@ func pauseContexts(lists ...[]bd.Bead) {
 		}
 		switch held := bd.PausedBy(b, bd.PausedContext); {
 		case hold && !held:
-			if err := pauseBead(b.ID, bd.PausedContext); err != nil {
+			if err := bd.Pause(b.ID, bd.PausedContext); err != nil {
 				slog.Error("loop.tick_failed", "err", err.Error())
 				continue
 			}
@@ -1271,7 +1271,7 @@ func pauseContexts(lists ...[]bd.Bead) {
 				}
 			}
 		case !hold && held:
-			if err := unpauseBead(b.ID, bd.PausedContext); err != nil {
+			if err := bd.Unpause(b.ID, bd.PausedContext); err != nil {
 				slog.Error("loop.tick_failed", "err", err.Error())
 				continue
 			}
@@ -1280,21 +1280,14 @@ func pauseContexts(lists ...[]bd.Bead) {
 	}
 }
 
-// Seams over the bd reads and writes, the claim, the effort run and the hold
+// Seams over the claim, the effort run and the hold
 // lookup, so drain/force and the pause are testable with no live bd or subprocess.
 var (
-	readyBeads, inProgressBeads = bd.Ready, bd.InProgress
-	pausedBeads, showBead       = bd.PausedList, bd.Show
-	openBeads, forceCloseBeads  = bd.OpenList, bd.ForceCloseAll
-	gateTargets, closeBead      = bd.GateTargets, bd.Close
-	claimBead, runEffort        = dispatch.Claim, dispatch.Dispatch
-	pauseBead, unpauseBead      = bd.Pause, bd.Unpause
-	markBead                    = bd.AddLabel
-	declaredContexts            = contexts.Contexts
-	declaredRepos               = contexts.Repos
-	rootHasBranch               = git.Repo("").HasBranch
-	foreignHeld                 = dispatch.ForeignHeld
-	liveAFK                     = LiveAFK(bd.ListAll, liveness.Alive)
+	claimBead, runEffort = dispatch.Claim, dispatch.Dispatch
+	declaredContexts     = contexts.Contexts
+	declaredRepos        = contexts.Repos
+	rootHasBranch        = git.Repo("").HasBranch
+	foreignHeld          = dispatch.ForeignHeld
 )
 
 // LiveAFK is the shared live-AFK reader (ADR 0068 §5): every IsActiveAFKEffort
@@ -1372,17 +1365,16 @@ func IsCheckpointCandidate(b bd.Bead) bool {
 	return err == nil && e.Mode == registry.AFK && e.Container && b.Kind == contract.KindCheckpoint
 }
 
-// refuseLegacyTasks is Run's start check, the predicate doctor and the TUI share; a
-// var so tests never reach a live bd.
-var refuseLegacyTasks = bd.RefuseLegacyTasks
-
 // effortSet is the current tick's effort-ref set, resolved lazily and at most once per tick
 // (Spec FR 46): the Workspace's refs plus each declared child's, so a nested leaf's
 // unintegrated effort holds its container. Until the first tick installs it (the TUI's
 // run-now reuse can run before then) tickEfforts is nil and the bd gates read the set
 // themselves.
 var (
-	effortSet        atomic.Pointer[func() *git.EffortSet]
+	effortSet atomic.Pointer[func() *git.EffortSet]
+	// effortRefsAcross is loop's one bd.X binding: a git read of the cwd repo, not a
+	// bead-store read (ADR 0064, ADR 0465 §4). The later module-wide binding scan must
+	// allow it.
 	effortRefsAcross = bd.EffortRefsAcross
 )
 
@@ -1517,7 +1509,6 @@ func containerStep(b bd.Bead) string {
 
 // Seams under the reap, so the loop's tests run with no live bd/git.
 var (
-	reapBeads      = bd.ListByID
 	reapCheckedOut = func(r git.Repo) (map[string]bool, error) { return r.CheckedOut() }
 	reapDelete     = func(r git.Repo, branch string) error { return r.DeleteBranch(branch) }
 )
@@ -1532,7 +1523,7 @@ func reapIntegrated(set *git.EffortSet) {
 		return
 	}
 	ids := slices.Sorted(maps.Keys(set.Integrated))
-	beads, err := reapBeads(ids)
+	beads, err := bd.ListByID(ids)
 	if err != nil {
 		slog.Warn("branch.reap_failed", "err", err.Error())
 		return

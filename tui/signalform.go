@@ -67,9 +67,9 @@ type signalForm struct {
 	snap    sigVals
 	raw     string // the bead's description as bd holds it, for the clash check
 	err     string
-	noun    string                                        // "Signal" or "Initiative": what a create files
-	create  func(title, desc, ref string) (string, error) // the create seam, captured when the form opened
-	withRef bool                                          // the form has a required ref field
+	noun    string                                                  // "Signal" or "Initiative": what a create files
+	create  func(title, desc, ref string, prio int) (string, error) // the create, captured when the form opened
+	withRef bool                                                    // the form has a required ref field
 	ref     line
 }
 
@@ -82,10 +82,18 @@ func (f signalForm) order() []int {
 }
 
 func signalFormDialog(id string, v sigVals) dialog {
-	return formDialog(id, v, "Signal", func(t, d, _ string) (string, error) { return newSignal(t, d) })
+	return formDialog(id, v, "Signal", func(t, d, _ string, prio int) (string, error) { return bd.NewSignalAt(t, d, birthPrio(prio)) })
 }
 
-func formDialog(id string, v sigVals, noun string, create func(string, string, string) (string, error)) dialog {
+// birthPrio is the priority a create is born at: nil, bd's default, when the form left it at the default.
+func birthPrio(prio int) *int {
+	if prio == defaultPrio {
+		return nil
+	}
+	return &prio
+}
+
+func formDialog(id string, v sigVals, noun string, create func(string, string, string, int) (string, error)) dialog {
 	ta := textarea.New()
 	ta.ShowLineNumbers, ta.Prompt, ta.CharLimit, ta.MaxHeight = false, "", 0, 0
 	ta.Cursor.SetMode(cursor.CursorStatic) // the shell routes no blink messages
@@ -106,19 +114,19 @@ func newSignalForm() dialog { return signalFormDialog("", sigVals{prio: defaultP
 // newInitiativeForm is the Initiatives tab's create form; withRef adds the ref field
 // Enforce external ID requires, checked unique before the create.
 func newInitiativeForm(withRef bool) dialog {
-	d := formDialog("", sigVals{prio: defaultPrio}, "Initiative", func(t, desc, ref string) (string, error) {
-		// late-bound, so a test's seam swapped after the form opened still applies
-		if ref != "" {
-			// ponytail: check-then-create, no lock for the accepted race
-			hits, err := initiativesByRef(ref)
-			if err != nil {
-				return "", err
-			}
-			if len(hits) > 0 {
-				return "", fmt.Errorf("ref %q is already carried by Initiative %s", ref, hits[0].ID)
-			}
+	d := formDialog("", sigVals{prio: defaultPrio}, "Initiative", func(t, desc, ref string, prio int) (string, error) {
+		if ref == "" {
+			return bd.NewInitiativeUnder(t, desc, ref, birthPrio(prio), nil)
 		}
-		return newInitiative(t, desc, ref)
+		// check-then-create: the guard read is an accepted race (ADR 0438 §2)
+		hits, err := bd.InitiativesByRef(ref)
+		if err != nil {
+			return "", err
+		}
+		if len(hits) > 0 {
+			return "", fmt.Errorf("ref %q is already carried by Initiative %s", ref, hits[0].ID)
+		}
+		return bd.NewInitiativeUnder(t, desc, ref, birthPrio(prio), bd.AcceptedRace("0438", "2: initiative external ref"))
 	})
 	d.sf.withRef = withRef
 	return d
@@ -336,15 +344,7 @@ func (m Model) createSignal(d dialog, v sigVals) (tea.Model, tea.Cmd) {
 	}
 	m = m.pop()
 	return m.startWrite(pend, "filing", func() writeDoneMsg {
-		id, err := d.sf.create(v.title, v.desc, strings.TrimSpace(d.sf.ref.text))
-		if err == nil && v.prio != defaultPrio {
-			if perr := updateBead(id, []string{"--priority", strconv.Itoa(v.prio)}); perr != nil {
-				return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
-					m.setStatus("create: filed " + d.sf.noun + " " + id + " but its priority was not set: " + perr.Error())
-					return m, tea.Batch(m.load(), m.recordRecent(id))
-				}}
-			}
-		}
+		id, err := d.sf.create(v.title, v.desc, strings.TrimSpace(d.sf.ref.text), v.prio)
 		return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
 			if err != nil {
 				return m.retry(d, "create", err)
@@ -364,8 +364,12 @@ func (m Model) editSignal(d dialog, v sigVals) (tea.Model, tea.Cmd) {
 	}
 	m = m.pop()
 	return m.startAct(id, "updating", func() writeDoneMsg {
-		err := func() error {
-			cur, err := showBead(id)
+		// The re-read, the compare and the write run under the land lock (ADR 0438 §2), so a
+		// line a land-locked writer added to a Chart, Checkpoint or MR Watch body since the form
+		// opened is seen by the compare, not dropped by the write. The lock is not reentrant:
+		// nothing in here takes it again.
+		err := bd.WithLandLock(func(land bd.Serializer) error {
+			cur, err := bd.Show(id)
 			if err != nil {
 				return err
 			}
@@ -373,27 +377,27 @@ func (m Model) editSignal(d dialog, v sigVals) (tea.Model, tea.Cmd) {
 				return fmt.Errorf("%s is closed", id)
 			}
 			now := valsOf(cur)
-			var args []string
+			var fs []bd.FieldValue
 			if v.title != snap.title {
 				if now.title != snap.title {
 					return fmt.Errorf("title changed elsewhere")
 				}
-				args = append(args, "--title", v.title)
+				fs = append(fs, bd.FieldValue{Field: bd.TitleField, Value: v.title})
 			}
 			if v.prio != snap.prio {
 				if now.prio != snap.prio {
 					return fmt.Errorf("priority changed elsewhere")
 				}
-				args = append(args, "--priority", strconv.Itoa(v.prio))
+				fs = append(fs, bd.FieldValue{Field: bd.Priority, Value: strconv.Itoa(v.prio)})
 			}
 			if v.desc != snap.desc {
 				if now.desc != raw {
 					return fmt.Errorf("description changed elsewhere")
 				}
-				args = append(args, "--description", v.desc)
+				fs = append(fs, bd.FieldValue{Field: bd.Description, Value: v.desc})
 			}
-			return updateBead(id, args)
-		}()
+			return bd.SetFields(id, fs, land) // all of them or none: a failure leaves nothing for the retry to refuse
+		})
 		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.setStatus("edit: " + err.Error()) // status too: the form is pushed after, which defers it

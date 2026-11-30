@@ -95,12 +95,19 @@ type outcome struct {
 	writes      []string
 }
 
-func press1(t *testing.T, m Model, calls *[]string, k string) outcome {
+// baseFrame is m's frame with its status cleared: the frame press1 compares a press against.
+func baseFrame(m Model) string {
+	m.status = ""
+	return m.View()
+}
+
+// press1 presses k on m; base is baseFrame(m), rendered once by the caller across its keys.
+func press1(t *testing.T, m Model, base string, calls *[]string, k string) outcome {
 	t.Helper()
 	*calls = nil
 	m.status = ""
 	next, cmd := send(t, m, runeKey(k))
-	o := outcome{handled: cmd != nil || next.View() != m.View()}
+	o := outcome{handled: cmd != nil || next.View() != base}
 	next = settle(t, next, cmd)
 	o.status = next.status
 	if n := len(next.modals); n > 0 {
@@ -378,8 +385,9 @@ func TestBeadVerbParity(t *testing.T) {
 						if got := verbSet(m.tabBindings()); len(got) != 0 {
 							t.Errorf("no-bead row hints %v", got)
 						}
+						frame := baseFrame(m)
 						for _, k := range verbKeys() {
-							if o := press1(t, m, calls, k); !o.handled || !strings.HasPrefix(o.status, "nothing selected") && !strings.Contains(o.status, "Unparented") {
+							if o := press1(t, m, frame, calls, k); !o.handled || !strings.HasPrefix(o.status, "nothing selected") && !strings.Contains(o.status, "Unparented") {
 								t.Errorf("%q on a no-bead row: handled=%v status %q", k, o.handled, o.status)
 							}
 						}
@@ -395,8 +403,12 @@ func TestBeadVerbParity(t *testing.T) {
 					if got := verbSet(m.tabExtra()); !slices.Equal(got, wantE) {
 						t.Errorf("%s: ?-only %v, want %v", b.ID, got, wantE)
 					}
+					frame, refFrame := baseFrame(m), baseFrame(ref)
 					for _, k := range verbKeys() {
-						got, want := press1(t, m, calls, k), press1(t, ref, calls, k)
+						graph(t).Replace(m.beads...) // each press starts from the same graph: the first one's write must not change the second's gate
+						got := press1(t, m, frame, calls, k)
+						graph(t).Replace(m.beads...)
+						want := press1(t, ref, refFrame, calls, k)
 						if fmt.Sprint(got) != fmt.Sprint(want) {
 							t.Errorf("%s: %q\n got  %+v\n want %+v", b.ID, k, got, want)
 						}
@@ -410,7 +422,7 @@ func TestBeadVerbParity(t *testing.T) {
 // c on a Checkup answers a reason, where it was once bound but silent.
 func TestCheckupRowRefusesC(t *testing.T) {
 	m, calls := verbModel(t)
-	if o := press1(t, onRow(m, "ck"), calls, "c"); !strings.Contains(o.status, "Checkup") || o.top != "" {
+	if o := press1(t, onRow(m, "ck"), baseFrame(onRow(m, "ck")), calls, "c"); !strings.Contains(o.status, "Checkup") || o.top != "" {
 		t.Errorf("c on a Checkup: %+v", o)
 	}
 }
@@ -441,7 +453,7 @@ func TestWOnGraphRows(t *testing.T) {
 // A pending write answers "write in flight" before A's own gate.
 func TestWriteInFlightPrecedesRelease(t *testing.T) {
 	m, calls := verbModel(t)
-	if o := press1(t, onRow(m, "kid"), calls, "A"); !strings.Contains(o.status, "write in flight") {
+	if o := press1(t, onRow(m, "kid"), baseFrame(onRow(m, "kid")), calls, "A"); !strings.Contains(o.status, "write in flight") {
 		t.Errorf("A on a pending bead: %+v", o)
 	}
 }
@@ -501,10 +513,10 @@ func TestIdeateUnhintedXAnswers(t *testing.T) {
 	if slices.Contains(verbSet(m.tabBindings()), "x") {
 		t.Fatalf("fixture row hints x: %s", hintsOf(m))
 	}
-	got := press1(t, m, calls, "x")
+	got := press1(t, m, baseFrame(m), calls, "x")
 	ref := onRow(m, "loose")
 	ref.tab = tabGraph
-	if want := press1(t, ref, calls, "x"); got.status == "" || fmt.Sprint(got) != fmt.Sprint(want) {
+	if want := press1(t, ref, baseFrame(ref), calls, "x"); got.status == "" || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("x on Ideate %+v, want Graph's %+v", got, want)
 	}
 }

@@ -13,11 +13,12 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 )
 
 // transcriptWorkspace is a git repo whose event log and claude config dir hold two
-// sessions of mc-t (s1111111 ended, s1222222 pruned), with bd faked.
-func transcriptWorkspace(t *testing.T) {
+// sessions of mc-t (s1111111 ended, s1222222 pruned), on a seeded graph.
+func transcriptWorkspace(t *testing.T) (g *bdtest.Fake) {
 	t.Helper()
 	ws := t.TempDir()
 	if err := exec.Command("git", "init", "-q", ws).Run(); err != nil {
@@ -40,14 +41,8 @@ func transcriptWorkspace(t *testing.T) {
 {"type":"assistant","timestamp":"2026-10-15T08:00:01Z","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]}}
 {"type":"user","timestamp":"2026-10-15T08:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"x"}]}}
 `), 0o644)
-	old := showBead
-	t.Cleanup(func() { showBead = old })
-	showBead = func(id string) (bd.Bead, error) {
-		if id == "mc-nope" {
-			return bd.Bead{}, errors.New("not found")
-		}
-		return bd.Bead{ID: id}, nil
-	}
+	g = bdtest.New(t, bd.Bead{ID: "mc-t", Status: "open"}, bd.Bead{ID: "mc-quiet", Status: "open"}, bd.Bead{ID: "mc-l", Status: "open"}) // mc-nope stays unseeded: no such bead
+	return g
 }
 
 func TestTranscriptVerb(t *testing.T) {
@@ -258,8 +253,8 @@ func TestSessionEnded(t *testing.T) {
 }
 
 func TestTranscriptBdErrorPassesThrough(t *testing.T) {
-	transcriptWorkspace(t)
-	showBead = func(string) (bd.Bead, error) { return bd.Bead{}, errors.New("bd show: timeout") }
+	g := transcriptWorkspace(t)
+	g.FailOn("Show", "mc-t", errors.New("bd show: timeout"))
 	err := runTranscript([]string{"mc-t"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "no bead") {
 		t.Errorf("err = %v", err)

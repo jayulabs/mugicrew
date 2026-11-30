@@ -108,14 +108,11 @@ func TestSpineOf(t *testing.T) {
 	}
 }
 
-func TestSpineReadsCSV(t *testing.T) {
-	orun := run
-	t.Cleanup(func() { run = orun })
-	run = func(args ...string) (string, error) {
-		return "issue_id,depends_on_issue_id,type,status,status,label,label\n" +
-			"ch,sig,caused-by,closed,open,kind:chart,kind:signal\n" +
-			"sig,sig,self,open,open,kind:signal,kind:signal\n", nil
-	}
+func TestSpineWalksTheSkeleton(t *testing.T) {
+	useSkeleton(t, &skelCore{sk: Skeleton{
+		Beads: []SkeletonBead{{ID: "ch", Kind: "chart", Status: "closed"}, {ID: "sig", Kind: "signal", Status: "open"}, {ID: "x", Kind: "errand", Status: "open"}},
+		Edges: []SkeletonEdge{{"ch", "sig", "caused-by"}, {"x", "sig", "blocks"}},
+	}})
 	ids, open, err := Spine("sig")
 	if err != nil || open != true || !slices.Equal(ids, []string{"ch", "sig"}) {
 		t.Errorf("Spine = %v %v %v", ids, open, err)

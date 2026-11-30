@@ -20,14 +20,17 @@ func (e *NoGraphError) Error() string {
 
 func (e *NoGraphError) Unwrap() error { return e.Err }
 
-// GraphDir resolves the Bead Graph from dir the way bd does (FR4: in-tree
+// GraphDir resolves the Bead Graph from dir through the installed Core: see Core.GraphDir.
+func GraphDir(dir string) (string, error) { return core.GraphDir(dir) }
+
+// GraphDir resolves the Bead Graph from root the way bd does (FR4: in-tree
 // .beads/, .beads/redirect, BEADS_DIR, contributor routing) by asking bd where,
 // and returns its absolute dir. bd exiting non-zero is a *NoGraphError; bd
 // itself missing or unrunnable is a plain error.
-func GraphDir(dir string) (string, error) {
-	out, err := runIn(dir, "where", "--json")
+func (cli) GraphDir(root string) (string, error) {
+	out, err := runIn(root, "where", "--json")
 	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) {
-		return "", &NoGraphError{Dir: dir, Err: err}
+		return "", &NoGraphError{Dir: root, Err: err}
 	}
 	if err != nil {
 		return "", err

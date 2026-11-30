@@ -1,6 +1,6 @@
 # ADR 0413: mugicrew bd core's Create is a single insert or a read-then-create under a Serializer, and its Deps are typed edges from the new bead
 
-Status: Accepted
+Status: Accepted; §3 and the Consequences amended by ADR 0425 (mugicrew-create-carries-metadata…)
 Date: 2026-10-29
 
 Amends ADR 0380 (mugicrew-the-bd-core-types-its-write-class…).

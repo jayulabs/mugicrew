@@ -27,18 +27,6 @@ import (
 	"jayulabs.org/mugicrew/registry"
 )
 
-// The bd reads Launch makes, as seams so the render tests stay off a real bd.
-var (
-	show           = bd.Show
-	specOf         = bd.SpecOf
-	surgeriesOf    = bd.SurgeriesOf
-	discoveredFrom = bd.DiscoveredFromSources
-	orderEdges     = bd.OrderEdges
-	closeOnPublish = bd.CloseOnPublish
-	edgesOnPublish = bd.EdgesOnPublish
-	runSession     = bd.RunSession
-)
-
 // Luffy is the concrete adjudicator crewmate. It carries no state; the harness
 // arrives on the ctx (spec §4), mirroring Sanji.
 type Luffy struct {
@@ -61,7 +49,7 @@ func (l Luffy) Run(ctx contract.Ctx, bead contract.Bead) error {
 	if bead.Kind != contract.KindSignal {
 		return fmt.Errorf("luffy.Run: kind %q is neither a Signal nor an Approval", bead.Kind)
 	}
-	b, err := show(bead.ID)
+	b, err := bd.Show(bead.ID)
 	if err != nil {
 		return err
 	}
@@ -79,9 +67,11 @@ func (Luffy) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchComman
 	var prompt string
 	switch bead.Kind {
 	case contract.KindSignal:
-		sig, _ := show(bead.ID) // a failed read only drops the Jira section
+		sig, _ := bd.Show(bead.ID) // a failed read only drops the Jira section
 		var require []string
-		if set := initiativesSetting(); sig.Parent == "" && set.Required {
+		set := initiativesSetting()
+		offers := adoptionOffers(bead.ID)
+		if sig.Parent == "" && set.Required {
 			inis, err := openInitiatives()
 			if err != nil {
 				return nil, fmt.Errorf("luffy.Launch: %w", err)
@@ -89,9 +79,10 @@ func (Luffy) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchComman
 			require = append(require, requireSection(bead.ID, inis, set.ExternalRef))
 		}
 		require = append(require, memberSectionFor(sig)) // a parented Signal gets no requireSection
-		prompt = triagePrompt(bead.ID, sig.ExternalRef, bd.ContextOf(sig), sig.Description, declaredContexts(), adoptionOffers(bead.ID), require...)
+		require = append(require, looseSectionFor(sig, offers, set.Required))
+		prompt = triagePrompt(bead.ID, sig.ExternalRef, bd.ContextOf(sig), sig.Description, declaredContexts(), offers, require...)
 	case contract.KindInitiative:
-		ini, err := show(bead.ID)
+		ini, err := bd.Show(bead.ID)
 		if err != nil {
 			return nil, fmt.Errorf("luffy.Launch: %w", err)
 		}
@@ -101,17 +92,18 @@ func (Luffy) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchComman
 		if err != nil {
 			return nil, fmt.Errorf("luffy.Launch: %w", err)
 		}
-		a, _ := show(bead.ID) // a failed read only drops the fallback line
+		a, _ := bd.Show(bead.ID) // a failed read only drops the fallback line
 		strategy, err := git.LandStrategyName()
 		if err != nil {
 			slog.Warn("luffy.launch_strategy_read_failed", "bead", bead.ID, "err", err) // reads as local, as StampModeSnapshots does
 			strategy = git.LandStrategyLocal
 		}
+		// push takes the non-gitlab leg: no MR, so the ordinary Approval prompt (ADR 0456 §5)
 		prompt, err = withRespin(withCarried(approvalPrompt(bead.ID, chart, hasSpec, surgeries, a.HasLabel(registry.AutoApproveFailedLabel), strategy == git.LandStrategyGitlab), carriedLapsFor(a)), parent)
 		if err != nil {
 			return nil, fmt.Errorf("luffy.Launch: respin packet: %w", err)
 		}
-		prompt = contexts.FocusUnder(prompt, bead.ID, show)
+		prompt = contexts.FocusUnder(prompt, bead.ID, bd.Show)
 	default:
 		return nil, fmt.Errorf("luffy.Launch: kind %q is not a launchable HITL kind", bead.Kind)
 	}
@@ -231,21 +223,21 @@ var paneProcedure string
 // skips the Checkpoint-only intent read), and otherwise whether the parent Checkpoint
 // serves a Spec and its Surgeries in filing order (none when the Approval has no parent).
 func intentBehind(approvalID string) (parent bd.Bead, chart, hasSpec bool, surgeries []bd.Bead, err error) {
-	approval, err := show(approvalID)
+	approval, err := bd.Show(approvalID)
 	if err != nil || approval.Parent == "" {
 		return bd.Bead{}, false, false, nil, err
 	}
-	parent, err = show(approval.Parent)
+	parent, err = bd.Show(approval.Parent)
 	if err != nil {
 		return bd.Bead{}, false, false, nil, err
 	}
 	if parent.Kind == contract.KindChart {
 		return parent, true, false, nil, nil
 	}
-	if _, hasSpec, err = specOf(approval.Parent); err != nil {
+	if _, hasSpec, err = bd.SpecOf(approval.Parent); err != nil {
 		return bd.Bead{}, false, false, nil, err
 	}
-	surgeries, err = surgeriesOf(approval.Parent)
+	surgeries, err = bd.SurgeriesOf(approval.Parent)
 	return parent, false, hasSpec, surgeries, err
 }
 
@@ -367,7 +359,7 @@ func approveBullet(approvalID string, gitlab bool) string {
 // Anything else (another strategy or kind, an Approval without the fallback marker, one
 // already closed, or a body with no Packet beyond the pin) does nothing.
 func OpenFallbackMR(approvalID string) error {
-	a, err := show(approvalID)
+	a, err := bd.Show(approvalID)
 	if err != nil || a.Kind != contract.KindApproval || !a.Open() || !a.HasLabel(registry.AutoApproveFailedLabel) {
 		return err
 	}
@@ -383,7 +375,7 @@ func OpenFallbackMR(approvalID string) error {
 		slog.Warn("luffy.fallback_mr_no_packet", "bead", approvalID, "err", err)
 		return nil // the Packet was never written: nothing to open an MR with
 	}
-	container, err := show(a.Parent)
+	container, err := bd.Show(a.Parent)
 	if err != nil {
 		return err
 	}
@@ -409,8 +401,12 @@ func approvalPromptAFKWait(approvalID string, chart, hasSpec bool, surgeries []b
 // headless session that writes the Decision Packet, check its outcome line and the
 // written packet, then hand the approved close to the publish with the session's
 // Drafts. Any miss is an error and closes nothing.
+//
+// The dispatched Approval is claimed by the dispatching actor, and the re-approval
+// History write (appendHistory) runs under bd.UnderClaim of that Approval. A hand-run
+// `mugicrew reconcile` is outside the serializer contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1).
 func runApproval(ctx contract.Ctx, bead contract.Bead) error {
-	a, err := show(bead.ID)
+	a, err := bd.Show(bead.ID)
 	if err != nil || !a.Open() {
 		return err // already closed by a prior dispatch: no double close
 	}
@@ -429,7 +425,7 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 	}
 	auto := ReadAutoApprove()
 	line := afkHistoryLine(auto)                            // read once: the prompt and the check share it
-	waits := strategy == git.LandStrategyGitlab && !auto.On // the human's un-draft approves: no History ending
+	waits := strategy == git.LandStrategyGitlab && !auto.On // push takes the non-gitlab leg; the human's un-draft approves: no History ending
 	prompt := approvalPromptAFK(bead.ID, chart, hasSpec, surgeries, line)
 	if waits {
 		line, prompt = "", approvalPromptAFKWait(bead.ID, chart, hasSpec, surgeries)
@@ -438,11 +434,11 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 	if err != nil {
 		return fmt.Errorf("luffy: respin packet: %w", err)
 	}
-	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(prompt, bead.ID, show))
+	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(prompt, bead.ID, bd.Show))
 	if err != nil {
 		return err
 	}
-	a, outcome, _, open, err := runSession(ctx, inv, show)
+	a, outcome, _, open, err := bd.RunSession(ctx, inv, bd.Show)
 	if err != nil || !open {
 		return err // swept or closed during the run: done, no further writes
 	}
@@ -453,7 +449,7 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 		return fmt.Errorf("luffy.Run: approval %s: %w", bead.ID, err)
 	}
 	if strategy == git.LandStrategyGitlab {
-		container, err := show(a.Parent)
+		container, err := bd.Show(a.Parent)
 		if err != nil {
 			return fmt.Errorf("luffy.Run: approval %s: %w", bead.ID, err)
 		}
@@ -473,10 +469,10 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 			return fmt.Errorf("luffy.Run: approval %s: open MR: %w", bead.ID, err)
 		}
 		if waits {
-			return edgesOnPublish(ctx, bead.ID, nil) // no-close publish (ADR 0079 §5): offshoot Drafts publish, the Approval stays open
+			return bd.EdgesOnPublish(ctx, bead.ID, nil) // no-close publish (ADR 0079 §5): offshoot Drafts publish, the Approval stays open
 		}
 	}
-	return closeOnPublish(ctx, bead.ID, bd.ApprovedReason, nil)
+	return bd.CloseOnPublish(ctx, bead.ID, bd.ApprovedReason, nil)
 }
 
 // checkPacket requires the written Approval body to keep the claimed pin verbatim

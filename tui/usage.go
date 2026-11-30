@@ -26,11 +26,11 @@ const (
 	usageMaxBackoff = 3600 * time.Second
 	usageFloor      = 60 * time.Second  // entering Stats and f5 on it read only past this
 	usageStale      = 600 * time.Second // the band dims a good read older than this
+	usageInterval   = 300 * time.Second // the background poll's period (tests defuse the tick in timerCmd)
 )
 
 var (
-	clock         = time.Now          // the poller's clock, a var so cadence tests pin it
-	usageInterval = 300 * time.Second // the background poll, a var so tests don't wait on its tick
+	clock = time.Now // the poller's clock, a var so cadence tests pin it
 
 	usageWarnSty lipgloss.Style // the caution colour
 	usageErrSty  lipgloss.Style // the red error colour
@@ -70,7 +70,7 @@ func (m Model) WithUsage(read usageReader) Model {
 }
 
 func usageTick() tea.Cmd {
-	return tea.Tick(usageInterval, func(time.Time) tea.Msg { return usageTickMsg{} })
+	return timerCmd(usageInterval, func(time.Time) tea.Msg { return usageTickMsg{} })
 }
 
 // pollUsage is a usageTickMsg: read unless a RetryAfter backoff is in force, and

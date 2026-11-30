@@ -20,6 +20,8 @@ func TestChartOutcome(t *testing.T) {
 		{"landed with Spec", "", "landed", "abcdef0123456789", []bd.Bead{spec, landing}},
 		{"specced with Spec", "specced: sp", "landed", "abcdef0123456789", []bd.Bead{spec, landing}},
 		{"specced without Spec", "specced: sp", "closed", "", nil},
+		{"respun with landed sha", "respun: ws-new", "respun", "abcdef0123456789", []bd.Bead{landing}},
+		{"respun without a Landing", "respun: ws-new", "respun", "", nil},
 		{"handed back", "handed back: no", "handed back", "", nil},
 		{"rejected", "rejected by human", "rejected", "", nil},
 		{"duplicate", "duplicate: orig", "superseded", "", nil},

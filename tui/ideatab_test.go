@@ -19,6 +19,8 @@ func sig(id, status string, prio int, parent string) bd.Bead {
 	return bd.Bead{ID: id, Kind: contract.KindSignal, Status: status, Title: "sig " + id, Priority: prio, Parent: parent, Created: epoch}
 }
 
+func claimed(b bd.Bead, a string) bd.Bead { b.Assignee = a; return b }
+
 func ini(id, status, title string, prio int) bd.Bead {
 	return bd.Bead{ID: id, Kind: contract.KindInitiative, Container: true, Status: status, Title: title, Priority: prio, Description: "## Done when\n- done\n", Created: epoch}
 }
@@ -47,6 +49,7 @@ func shape(rs []ideaRow) (out []string) {
 }
 
 func TestIdeaList(t *testing.T) {
+	t.Cleanup(bd.PinActor("me"))
 	alive := session.Info{State: session.Alive}
 	exited := session.Info{State: session.Exited}
 	ev := sig("ev", "open", 0, "")
@@ -59,8 +62,8 @@ func TestIdeaList(t *testing.T) {
 	}{
 		{"empty", nil, nil, []string{"+"}},
 		{"drafts hidden, open kept", []bd.Bead{sig("a", "deferred", 0, ""), sig("b", "open", 1, "")}, nil, []string{"+", "# No Initiative", "b"}},
-		{"in_progress needs a session", []bd.Bead{sig("a", "in_progress", 1, ""), sig("b", "in_progress", 1, ""), sig("c", "in_progress", 1, "")},
-			map[string]session.Info{"a": alive, "b": exited}, []string{"+", "# No Initiative", "a", "b"}},
+		{"in_progress needs a session, or is gone", []bd.Bead{sig("a", "in_progress", 1, ""), sig("b", "in_progress", 1, ""), sig("c", "in_progress", 1, ""), claimed(sig("d", "in_progress", 1, ""), "them")},
+			map[string]session.Info{"a": alive, "b": exited}, []string{"+", "# No Initiative", "a", "b", "c"}},
 		{"closed and non-Signals and events out", []bd.Bead{sig("a", "closed", 0, ""), ev, {ID: "x", Kind: contract.KindBuild, Status: "open"}}, nil, []string{"+"}},
 		{"initiative groups by beadCmp, closed marked, No Initiative last, drained listed with its hint",
 			[]bd.Bead{ini("i2", "open", "Two", 2), ini("i1", "open", "One", 1), ini("i0", "closed", "Zero", 0), ini("ie", "open", "Empty", 0),
@@ -273,13 +276,13 @@ func TestIdeateEnterTriages(t *testing.T) {
 	m, calls := keysModel(t)
 	m, cmd := send(t, ideaAt(t, m, "mc-1"), enterKey())
 	m = settle(t, m, cmd)
-	if !has(*calls, "hitlClaim mc-1") || !has(*calls, "startSession mc-1") || !has(*calls, "switchSession mc-1") {
+	if !claimedByMe(t, "mc-1") || !has(*calls, "startSession mc-1") || !has(*calls, "switchSession mc-1") {
 		t.Errorf("fresh Signal: calls %v", *calls)
 	}
 
 	m, calls = keysModel(t) // alive: attach, no claim
 	m = press(t, ideaAt(t, m, "mc-long-22"), enterKey())
-	if !has(*calls, "switchSession mc-long-22") || has(*calls, "hitlClaim") {
+	if !has(*calls, "switchSession mc-long-22") || claimedByMe(t, "mc-long-22") {
 		t.Errorf("alive: %v", *calls)
 	}
 
@@ -295,27 +298,25 @@ func TestIdeateEnterTriages(t *testing.T) {
 		t.Fatal("exited: no resume command")
 	}
 	settle(t, m, cmd)
-	if !has(*calls, "resume mc-1") || has(*calls, "hitlClaim") {
+	if !has(*calls, "resume mc-1") || claimedByMe(t, "mc-1") {
 		t.Errorf("exited: %v", *calls)
 	}
 
 	m, calls = keysModel(t) // open blockers ask first
 	m = press(t, ideaAt(t, m, "blk"), enterKey())
-	if len(m.modals) != 1 || m.modals[0].kind != confirm || has(*calls, "hitlClaim") {
+	if len(m.modals) != 1 || m.modals[0].kind != confirm || claimedByMe(t, "blk") {
 		t.Errorf("blocked: modals %v calls %v", m.modals, *calls)
 	}
 
 	m, calls = keysModel(t) // a write in flight refuses
 	m.pending = map[string]string{"mc-1": "updating"}
 	m = press(t, ideaAt(t, m, "mc-1"), enterKey())
-	if s := statusOf(m); !strings.Contains(s, "write in flight") || has(*calls, "hitlClaim") {
+	if s := statusOf(m); !strings.Contains(s, "write in flight") || claimedByMe(t, "mc-1") {
 		t.Errorf("pending: status %q calls %v", s, *calls)
 	}
 }
 
 func TestIdeateRejectOnlyOpenUnclaimed(t *testing.T) {
-	var id string
-	seam(t, &closeBead, func(i, r string) error { id = i; return nil })
 	m, _ := keysModel(t)
 	o := ideaAt(t, m, "mc-long-22")
 	if strings.Contains(ideaHints(o), "reject") {
@@ -329,16 +330,19 @@ func TestIdeateRejectOnlyOpenUnclaimed(t *testing.T) {
 		t.Errorf("z not hinted: %s", ideaHints(o))
 	}
 	o = press(t, press(t, o, runeKey("z")), enterKey())
-	if id != "mc-1" {
-		t.Errorf("rejected %q", id)
+	if b := graph(t).Bead("mc-1"); b.Status != "closed" || b.CloseReason != rejectDefault {
+		t.Errorf("mc-1 is %s %q, want closed: %s", b.Status, b.CloseReason, rejectDefault)
+	}
+	if b := graph(t).Bead("mc-long-22"); b.Status == "closed" {
+		t.Error("a refused reject closed mc-long-22")
 	}
 }
 
 func TestIdeateSharedActions(t *testing.T) {
-	m, calls := keysModel(t)
+	m, _ := keysModel(t)
 	m = press(t, ideaAt(t, m, "mc-1"), runeKey("+"))
-	if !has(*calls, "updateBead mc-1 [--priority 0]") {
-		t.Errorf("+: %v", *calls)
+	if got := graph(t).Bead("mc-1").Priority; got != 0 {
+		t.Errorf("+: priority on the graph P%d, want P0", got)
 	}
 	stubExec(t)
 	t.Setenv("EXPLORER", "ls")
@@ -349,10 +353,11 @@ func TestIdeateSharedActions(t *testing.T) {
 	if len(o.modals) != 1 || o.modals[0].kind != picker {
 		t.Errorf("a: %v", o.modals)
 	}
-	var released string
-	seam(t, &releaseChain, func(h string) error { released = h; return nil })
-	if o = press(t, m, runeKey("A")); released != "mc-1" || len(o.modals) != 0 {
-		t.Errorf("A released %q, modals %v", released, o.modals)
+	if graph(t).Bead("mc-1").Parent == "" {
+		t.Fatal("mc-1 starts outside an Initiative")
+	}
+	if o = press(t, m, runeKey("A")); graph(t).Bead("mc-1").Parent != "" || len(o.modals) != 0 {
+		t.Errorf("A left mc-1 in %q, modals %v", graph(t).Bead("mc-1").Parent, o.modals)
 	}
 }
 
@@ -519,10 +524,9 @@ func TestIdeateBacklogSignalKeys(t *testing.T) {
 	}
 }
 
-// reprio presses key k on the Signal id in the Ideate tab; updateBead is stubbed.
+// reprio presses key k on the Signal id in the Ideate tab; the write lands on the test's graph.
 func reprio(t *testing.T, m Model, id string, k tea.KeyMsg) Model {
 	t.Helper()
-	seam(t, &updateBead, func(string, []string) error { return nil })
 	for i := 0; ideaSel(m) != id; i++ {
 		if i > 20 {
 			t.Fatalf("cannot reach %s", id)
@@ -539,8 +543,11 @@ func cursorKey(m Model) string {
 }
 
 func TestIdeateReprioritiseKeepsCursor(t *testing.T) {
+	t.Cleanup(bd.PinActor("me"))
 	model := func(unfold bool) Model {
-		m := ideaModel(t, 100, 24, backlogBeads(), nil)
+		bs := backlogBeads()
+		bs[4].Assignee = "them" // in triage elsewhere with no session: unlisted, so the No Initiative group starts empty
+		m := ideaModel(t, 100, 24, bs, nil)
 		if unfold {
 			m = press(t, ideaAt(t, m, backlogKey), runeKey(" "))
 		}
@@ -681,6 +688,7 @@ func TestIdeateInitiativeHeaderEnterAndDetail(t *testing.T) {
 // A selected Signal that left the list (closed, or in_progress with its session gone)
 // falls back to the create row even when its group header is still there.
 func TestIdeateCursorFallsBackToCreateRowWhenSignalLeaves(t *testing.T) {
+	t.Cleanup(bd.PinActor("me"))
 	bs := func() []bd.Bead {
 		return []bd.Bead{ini("i", "open", "Init", 1), sig("a", "open", 1, "i"), sig("b", "open", 1, "i"), sig("c", "in_progress", 1, "i")}
 	}
@@ -691,7 +699,7 @@ func TestIdeateCursorFallsBackToCreateRowWhenSignalLeaves(t *testing.T) {
 		sess     map[string]session.Info
 	}{
 		{"closed", "a", func(b []bd.Bead) { b[1].Status = "closed" }, sess},
-		{"session gone", "c", func([]bd.Bead) {}, nil},
+		{"claimed by another device", "c", func(b []bd.Bead) { b[3].Assignee = "them" }, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := ideaAt(t, ideaModel(t, 100, 24, bs(), sess), c.id)
@@ -837,7 +845,7 @@ func TestIdeatePause(t *testing.T) {
 	m, calls := keysModel(t)
 	o, cmd := send(t, ideaAt(t, m, "mc-long-22"), runeKey("p"))
 	o = settle(t, o, cmd)
-	if !has(*calls, "pauseBead mc-long-22") || !strings.Contains(statusOf(o), "paused mc-long-22") {
+	if !pausedOn(t, "mc-long-22", "manual") || !strings.Contains(statusOf(o), "paused mc-long-22") {
 		t.Errorf("pause: calls %v status %q", *calls, statusOf(o))
 	}
 	if got := hintsOf(ideaAt(t, m, "mc-long-22")); !strings.Contains(got, "p pause · x drop") {
@@ -852,7 +860,7 @@ func TestIdeatePause(t *testing.T) {
 	}
 	o, cmd = send(t, ideaAt(t, m, "mc-1"), runeKey("p"))
 	o = settle(t, o, cmd)
-	if !has(*calls, "unpauseBead mc-1") || !strings.Contains(statusOf(o), "unpaused mc-1") {
+	if pausedOn(t, "mc-1", "manual") || !strings.Contains(statusOf(o), "unpaused mc-1") {
 		t.Errorf("unpause: calls %v status %q", *calls, statusOf(o))
 	}
 
@@ -894,11 +902,6 @@ func TestIdeateClosingReadsLiveNotActionable(t *testing.T) {
 // +/- on a row that stands for an Initiative bumps the Initiative through the shared
 // bumpPriority; rows that stand for no bead stay inert and unhinted.
 func TestIdeateInitiativeRowsReprioritise(t *testing.T) {
-	var calls []string
-	seam(t, &updateBead, func(id string, args []string) error {
-		calls = append(calls, id+" "+strings.Join(args, " "))
-		return nil
-	})
 	members := func(i bd.Bead) []bd.Bead {
 		return []bd.Bead{i, sig("mc-1", "open", 1, i.ID)}
 	}
@@ -910,37 +913,37 @@ func TestIdeateInitiativeRowsReprioritise(t *testing.T) {
 		beads []bd.Bead
 		row   string
 		k     string
-		want  string
+		want  int // the priority the graph holds afterwards, -1 when nothing is written
 	}{
-		{"header +", members(ini("i", "open", "Init", 2)), "i:i", "+", "i --priority 1"},
-		{"header =", members(ini("i", "open", "Init", 2)), "i:i", "=", "i --priority 1"},
-		{"header -", members(ini("i", "open", "Init", 2)), "i:i", "-", "i --priority 3"},
-		{"header _", members(ini("i", "open", "Init", 2)), "i:i", "_", "i --priority 3"},
-		{"drained hint row", drained(ini("i", "open", "Init", 2)), "h:i", "+", "i --priority 1"},
-		{"drained header", drained(ini("i", "open", "Init", 2)), "i:i", "-", "i --priority 3"},
-		{"combined row", drained(ini("i", "open", "Init", 2)), "act:i", "+", "i --priority 1"},
-		{"P0 + stops", members(ini("i", "open", "Init", 0)), "i:i", "+", ""},
-		{"P4 - stops", members(ini("i", "open", "Init", 4)), "i:i", "-", ""},
-		{"closed refused", members(ini("i", "closed", "Init", 2)), "i:i", "+", ""},
+		{"header +", members(ini("i", "open", "Init", 2)), "i:i", "+", 1},
+		{"header =", members(ini("i", "open", "Init", 2)), "i:i", "=", 1},
+		{"header -", members(ini("i", "open", "Init", 2)), "i:i", "-", 3},
+		{"header _", members(ini("i", "open", "Init", 2)), "i:i", "_", 3},
+		{"drained hint row", drained(ini("i", "open", "Init", 2)), "h:i", "+", 1},
+		{"drained header", drained(ini("i", "open", "Init", 2)), "i:i", "-", 3},
+		{"combined row", drained(ini("i", "open", "Init", 2)), "act:i", "+", 1},
+		{"P0 + stops", members(ini("i", "open", "Init", 0)), "i:i", "+", -1},
+		{"P4 - stops", members(ini("i", "open", "Init", 4)), "i:i", "-", -1},
+		{"closed refused", members(ini("i", "closed", "Init", 2)), "i:i", "+", -1},
 	} {
-		calls = nil
-		m := ideaModel(t, 100, 24, c.beads, nil)
-		if c.name == "P4 - stops" { // a parked Initiative lists under the folded Backlog
-			m = press(t, ideaAt(t, m, backlogKey), runeKey(" "))
-		}
-		m = ideaAt(t, m, c.row)
-		if h := hintsOf(m); !strings.Contains(h, "+/- prio") != (c.name == "closed refused") {
-			t.Errorf("%s: hints %q", c.name, h)
-		}
-		o, cmd := send(t, m, runeKey(c.k))
-		settle(t, o, cmd)
-		got := strings.Join(calls, ";")
-		if got != c.want {
-			t.Errorf("%s: updateBead %q, want %q", c.name, got, c.want)
-		}
-		if c.want == "" && !strings.Contains(o.status, "already P") && !strings.Contains(o.status, "closed — priority unchanged") {
-			t.Errorf("%s: status %q", c.name, o.status)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			m := ideaModel(t, 100, 24, c.beads, nil)
+			if c.name == "P4 - stops" { // a parked Initiative lists under the folded Backlog
+				m = press(t, ideaAt(t, m, backlogKey), runeKey(" "))
+			}
+			m = ideaAt(t, m, c.row)
+			if h := hintsOf(m); !strings.Contains(h, "+/- prio") != (c.name == "closed refused") {
+				t.Errorf("%s: hints %q", c.name, h)
+			}
+			o, cmd := send(t, m, runeKey(c.k))
+			settle(t, o, cmd)
+			if got := graph(t).Bead("i").Priority; c.want >= 0 && got != c.want {
+				t.Errorf("%s: priority on the graph P%d, want P%d", c.name, got, c.want)
+			}
+			if c.want < 0 && !strings.Contains(o.status, "already P") && !strings.Contains(o.status, "closed — priority unchanged") {
+				t.Errorf("%s: status %q", c.name, o.status)
+			}
+		})
 	}
 	m := ideaModel(t, 100, 24, append(members(ini("i", "open", "Init", 2)), sig("loose", "open", 2, "")), nil)
 	for _, row := range []string{"i:", ""} {
@@ -948,8 +951,7 @@ func TestIdeateInitiativeRowsReprioritise(t *testing.T) {
 		if h := hintsOf(m); strings.Contains(h, "prio") {
 			t.Errorf("%q hints %q offer prio", row, h)
 		}
-		calls = nil
-		if o, cmd := send(t, m, runeKey("+")); cmd != nil || len(calls) != 0 || !strings.HasPrefix(o.status, "nothing selected") {
+		if o, cmd := send(t, m, runeKey("+")); cmd != nil || !strings.HasPrefix(o.status, "nothing selected") {
 			t.Errorf("+ on %q: status %q", row, o.status)
 		}
 	}
@@ -1014,7 +1016,7 @@ func TestIdeaListBacklogNestsParkedInitiative(t *testing.T) {
 }
 
 func TestIdeateNestedBacklogInitiativeView(t *testing.T) {
-	calls := stubActions(t)
+	stubActions(t)
 	bs := []bd.Bead{ini("p", "open", "Park", 3), sig("m1", "open", 1, "p")}
 	m := ideaModel(t, 100, 24, bs, nil)
 	m = press(t, ideaAt(t, m, backlogKey), runeKey(" "))
@@ -1024,12 +1026,12 @@ func TestIdeateNestedBacklogInitiativeView(t *testing.T) {
 	}
 	m = press(t, ideaAt(t, m, "i:p"), runeKey(" ")) // fold the nested header, then move it with +
 	o, cmd := send(t, ideaAt(t, m, "i:p"), runeKey("+"))
-	if len(*calls) != 0 {
-		t.Fatalf("calls before settle %v", *calls)
+	if got := graph(t).Bead("p").Priority; got != 3 {
+		t.Fatalf("priority P%d before settle, want the write not yet made (P3)", got)
 	}
 	o = settle(t, o, cmd)
-	if len(*calls) != 1 || (*calls)[0] != "updateBead p [--priority 2]" {
-		t.Errorf("calls %v", *calls)
+	if got := graph(t).Bead("p").Priority; got != 2 {
+		t.Errorf("priority on the graph P%d, want P2", got)
 	}
 	moved := []bd.Bead{ini("p", "open", "Park", 2), sig("m1", "open", 1, "p")}
 	o, _ = send(t, o, loadedMsg{beads: moved, live: map[string]bool{}})
@@ -1082,7 +1084,6 @@ func TestIdeateFoldedBacklogCountsAndGuttersNestedGroups(t *testing.T) {
 // With Backlog folded, a selected row of a backlogged group falls back to the Backlog
 // header, not the create row (ADR 0315 §9).
 func TestIdeateBacklogFoldMovesCursorToBacklogHeader(t *testing.T) {
-	seam(t, &updateBead, func(string, []string) error { return nil })
 	drained := func() []bd.Bead {
 		return []bd.Bead{ini("d", "open", "Done", 2), {ID: "x", Kind: contract.KindBuild, Status: "closed", Parent: "d", Created: epoch}}
 	}
@@ -1119,18 +1120,11 @@ func TestIdeateBacklogFoldMovesCursorToBacklogHeader(t *testing.T) {
 // settles and the refresh lands, the cursor sits on the Backlog header.
 func TestIdeateBacklogFoldMovesCursorOnMinusKey(t *testing.T) {
 	bs := []bd.Bead{ini("p", "open", "Park", 2), sig("m1", "open", 1, "p")}
-	seam(t, &updateBead, func(id string, args []string) error {
-		for i := range bs {
-			if bs[i].ID == id && len(args) == 2 && args[0] == "--priority" {
-				bs[i].Priority = 3
-			}
-		}
-		return nil
-	})
 	m := foldBacklog(ideaModel(t, 100, 24, bs, nil))
 	m = ideaAt(t, m, "i:p")
 	m, cmd := send(t, m, runeKey("-"))
 	m = settle(t, m, cmd)
+	bs[0].Priority = graph(t).Bead("p").Priority // the refresh reads what the graph holds
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}})
 	if got := cursorKey(m); got != backlogKey {
 		t.Errorf("cursor on %q, want the Backlog header", got)

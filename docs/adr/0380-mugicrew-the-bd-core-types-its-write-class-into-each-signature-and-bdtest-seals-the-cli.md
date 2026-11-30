@@ -1,6 +1,6 @@
 # ADR 0380: mugicrew bd core types each write's ADR 0070 class into its signature, names three serializer kinds, and bdtest seals the bd CLI
 
-Status: Accepted; Create's surface amended by ADR 0413
+Status: Accepted; Create's surface amended by ADR 0413; §3's seal of three amended to four by ADR 0438 (mugicrew-tui-keypress-writes-are-ruled-per-site…) §3
 Date: 2026-10-28
 
 Chart: Bead-level bd interface and bdtest fake, proven on dispatch. Settles the
@@ -32,7 +32,7 @@ var stubbed.
 2. **CAS guards stay inside the free functions.** For example,
    `bd.Unclaim(id)` is `core.Unclaim(id, bd.Mine())`. Callers don't change. The
    Serializer is the only class argument a call site writes.
-3. **There are three serializer kinds:**
+3. **There are four serializer kinds** (three here; the fourth, an accepted race, is ADR 0438 §3's `bd.AcceptedRace`, which the fake accepts without a check):
    - `bd.UnderClaim(id)`, the claim on the predecessor, container or creator;
    - a lock token that only its `With…` func mints, such as
      `bd.WithLandLock(func(land Serializer) error)`;

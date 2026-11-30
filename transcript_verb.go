@@ -110,7 +110,7 @@ func transcriptVerb(argv []string, w io.Writer) error {
 	}
 	bead := fs.Arg(0)
 	inheritGraph()
-	if _, err := showBead(bead); err != nil {
+	if _, err := bd.Show(bead); err != nil {
 		if bd.IsNotFound(err) {
 			return fmt.Errorf("mugicrew: no bead %s", bead)
 		}

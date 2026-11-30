@@ -8,6 +8,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/git"
 )
 
 type fake struct {
@@ -54,9 +55,14 @@ func (f *fake) seams() Seams {
 		OpenChildren: func(string) ([]bd.Bead, error) { return f.children, nil },
 		OpenPivots:   func(string) ([]bd.Bead, error) { return f.pivots, nil },
 		AppendLines: func(id string, ls ...string) error {
-			f.appended = append(f.appended, ls...)
 			b := f.beads[id]
-			b.Description += "\n" + strings.Join(ls, "\n")
+			for _, l := range ls { // as bd.AppendLines: a line already in the body is skipped
+				if slices.Contains(strings.Split(b.Description, "\n"), l) {
+					continue
+				}
+				f.appended = append(f.appended, l)
+				b.Description += "\n" + l
+			}
 			f.beads[id] = b
 			return nil
 		},
@@ -319,5 +325,139 @@ func TestChildLinesPutsKeptBeforeChild(t *testing.T) {
 	got, err = ChildLines(k, "r", func(bd.Bead) (string, error) { return "", nil })
 	if err != nil || len(got) != 1 || got[0] != ChildLine(k, "r") {
 		t.Fatalf("empty kept: ChildLines = %q, %v", got, err)
+	}
+}
+
+// A Chart's Remnant is a child of its Chart and never counts among the Chart's own
+// stranded children; a Chart's open Approval is stranded work even with an MR: line,
+// where a Checkpoint's is closeLanded's to un-draft (ADR 0434 point 1).
+func TestStrandedChildrenSkipsRemnantAndApprovalSkipIsCheckpointOnly(t *testing.T) {
+	kids := []bd.Bead{
+		{ID: "rem", Kind: contract.KindRemnant, Status: "open"},
+		{ID: "land", Kind: contract.KindLanding, Status: "open"},
+		{ID: "ap", Kind: contract.KindApproval, Status: "open", Description: "MR: !7"},
+		{ID: "b", Kind: contract.KindBuild, Status: "open"},
+	}
+	open := func(string) ([]bd.Bead, error) { return slices.Clone(kids), nil }
+	ids := func(bs []bd.Bead) []string {
+		var out []string
+		for _, b := range bs {
+			out = append(out, b.ID)
+		}
+		return out
+	}
+	got, err := StrandedChildren(open, bd.Bead{ID: "ch", Kind: contract.KindChart})
+	if err != nil || !slices.Equal(ids(got), []string{"ap", "b"}) {
+		t.Errorf("chart: %v, %v", ids(got), err)
+	}
+	got, err = StrandedChildren(open, bd.Bead{ID: "cp", Kind: contract.KindCheckpoint})
+	if err != nil || !slices.Equal(ids(got), []string{"b"}) {
+		t.Errorf("checkpoint: %v, %v", ids(got), err)
+	}
+}
+
+// chartFake is a Remnant whose landed container is a Chart, with its stranded range read
+// through a fake git.
+func chartFake(work git.StrandedWork) (*fake, Seams) {
+	f := newFake("Remnant of ch, which a Forge merge landed at s1.\nLanded-tip: abc\nStranded: abc..def\nKept: effort/k1 c1..h1\nChild: k1 build Do")
+	f.beads["cp"] = bd.Bead{ID: "cp", Title: "Cp", Kind: contract.KindChart, Status: "open"}
+	f.beads["b1"] = bd.Bead{ID: "b1", Title: "Do it", Kind: contract.KindBuild}
+	s := f.seams()
+	s.Stranded = func(tip, head string) (git.StrandedWork, error) {
+		if tip != "abc" || head != "def" {
+			return git.StrandedWork{}, errors.New("read the wrong range " + tip + ".." + head)
+		}
+		return work, nil
+	}
+	return f, s
+}
+
+var chartWork = git.StrandedWork{Known: true, Beads: []git.StrandedBead{{Kind: "build", ID: "b1"}}, Paths: []string{"docs/a.md"}}
+
+func TestChartDropRecordsTheStrandedWorkThenDeletesOnlyItsRefs(t *testing.T) {
+	f, s := chartFake(chartWork)
+	f.branches = map[string]bool{"chart/cp": true, "checkpoint/cp": true, "effort/k1": true, "prototype/cp": true}
+	del := s.DeleteBranch
+	s.DeleteBranch = func(n string) error {
+		if !strings.Contains(f.beads["r"].Description, "Stranded-bead: b1 build Do it") {
+			t.Errorf("%s deleted before the stranded lines were written", n)
+		}
+		return del(n)
+	}
+	if _, err := Drop(s, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"chart/cp", "effort/k1"}; !slices.Equal(f.deleted, want) {
+		t.Errorf("deleted %v want %v", f.deleted, want)
+	}
+	rb := bd.ParseRemnantBody(f.beads["r"].Description)
+	if !slices.Equal(rb.StrandedBeads(), []string{"b1 build Do it"}) || !slices.Equal(rb.StrandedPaths(), []string{"docs/a.md"}) {
+		t.Errorf("body %q", f.beads["r"].Description)
+	}
+	if f.closed["r"] != "dropped" || len(f.closed) != 1 {
+		t.Errorf("closed %v", f.closed)
+	}
+}
+
+func TestChartOffshootFilesOneSignalKeepsRefsAndRecordsTheWork(t *testing.T) {
+	f, s := chartFake(chartWork)
+	f.branches = map[string]bool{"chart/cp": true, "effort/k1": true}
+	res, err := Offshoot(s, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 0 || len(f.filed) != 1 || f.closed["r"] != "offshoot: sig1" || res.Signal != "sig1" {
+		t.Errorf("deleted %v filed %v closed %v", f.deleted, f.filed, f.closed)
+	}
+	for _, want := range []string{"Stranded bead: b1 build Do it", "Stranded path: docs/a.md"} {
+		if !strings.Contains(f.filed[0], want) {
+			t.Errorf("signal lacks %q:\n%s", want, f.filed[0])
+		}
+	}
+	// a re-run after a crash that left the Remnant open reuses the Signal and appends no line twice
+	delete(f.closed, "r")
+	if _, err := Offshoot(s, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.filed) != 1 || strings.Count(f.beads["r"].Description, "Stranded-path: docs/a.md") != 1 {
+		t.Errorf("re-run filed %d, body %q", len(f.filed), f.beads["r"].Description)
+	}
+}
+
+func TestChartExitWithTheTipGoneRecordsOneUnknownLine(t *testing.T) {
+	f, s := chartFake(git.StrandedWork{})
+	if _, err := Offshoot(s, "r"); err != nil {
+		t.Fatal(err)
+	}
+	rb := bd.ParseRemnantBody(f.beads["r"].Description)
+	if rb.StrandedUnknown() == "" || len(rb.StrandedBeads())+len(rb.StrandedPaths()) != 0 {
+		t.Errorf("body %q", f.beads["r"].Description)
+	}
+}
+
+func TestChartExitsRefuseWhileABlockerFreezesTheChartOrAChildRuns(t *testing.T) {
+	for name, run := range map[string]func(Seams) error{
+		"drop":     func(s Seams) error { _, err := Drop(s, "r"); return err },
+		"offshoot": func(s Seams) error { _, err := Offshoot(s, "r"); return err },
+	} {
+		f, s := chartFake(chartWork)
+		f.branches = map[string]bool{"chart/cp": true}
+		s.OpenBlockers = func(id string) ([]bd.Bead, error) {
+			if id == "cp" {
+				return []bd.Bead{{ID: "e", Title: "Gate"}}, nil
+			}
+			return nil, nil
+		}
+		if err := run(s); err == nil || !strings.Contains(err.Error(), "frozen") {
+			t.Errorf("%s: err = %v, want a frozen refusal", name, err)
+		}
+		if len(f.deleted)+len(f.appended)+len(f.filed)+len(f.closed) != 0 {
+			t.Errorf("%s: a refusal wrote: %+v", name, f)
+		}
+		f, s = chartFake(chartWork)
+		f.children = []bd.Bead{{ID: "run", Title: "Running", Kind: contract.KindBuild, Status: "in_progress"}}
+		if err := run(s); err == nil || len(f.appended) != 0 || len(f.closed) != 0 {
+			t.Errorf("%s: a running child did not hold the exit: %v %+v", name, err, f.closed)
+		}
 	}
 }

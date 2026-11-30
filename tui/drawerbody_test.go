@@ -12,8 +12,7 @@ import (
 
 // Defog and Exec drawers end with the shared bead body, Initiative head rows included.
 func TestDefogDrawerSharedBody(t *testing.T) {
-	var calls []string
-	m := commentModel(t, 0, &calls) // stubs listComments; the beads are replaced below
+	m := commentModel(t, 0) // the beads are replaced below
 	beads, sess := defogFixture()
 	for i := range beads {
 		switch beads[i].ID {
@@ -26,6 +25,8 @@ func TestDefogDrawerSharedBody(t *testing.T) {
 		}
 	}
 	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: sess})
+	seedComments(t, "ini", 2, "ini remark")
+	seedComments(t, "c", 1, "chart remark")
 	m = press(t, treesOpen(m), runeKey("2"))
 	tab := m.tabAt(tabDefog).(defogTab)
 	byID := func(id string) *bd.Bead { return tab.g.beadByID(id) }
@@ -56,13 +57,13 @@ func TestDefogDrawerSharedBody(t *testing.T) {
 	// the fetch hook follows the head row's Initiative; summary rows fetch nothing
 	m = defogAt(t, m, "i:ini")
 	m = press(t, m, runeKey("d"))
-	if len(calls) != 1 || calls[0] != "ini" {
-		t.Errorf("dHead fetched %v, want [ini]", calls)
+	tab = m.tabAt(tabDefog).(defogTab)
+	if d := text(dRow{kind: dHead, init: byID("ini")}); !strings.Contains(d, "ini remark") || strings.Contains(d, "chart remark") {
+		t.Errorf("dHead drawer must show the Initiative's comments only:\n%s", d)
 	}
 }
 
 func TestExecDrawerSharedBody(t *testing.T) {
-	var calls []string
 	beads := execDetailFixture()
 	for i := range beads {
 		switch beads[i].ID {
@@ -75,9 +76,8 @@ func TestExecDrawerSharedBody(t *testing.T) {
 		}
 	}
 	m, _ := execModel(t, beads)
-	orig := listComments
-	t.Cleanup(func() { listComments = orig })
-	listComments = func(id string) ([]bd.Comment, error) { calls = append(calls, id); return nil, nil }
+	seedComments(t, "i1", 1, "i1 remark")
+	seedComments(t, "cl", 1, "cl remark")
 	m = unfolded(t, m)
 	tab := m.tabAt(tabExecute).(execTab)
 	byID := func(id string) *bd.Bead { return tab.g.beadByID(id) }
@@ -103,12 +103,14 @@ func TestExecDrawerSharedBody(t *testing.T) {
 
 	m = execAt(t, m, "i:i1")
 	m = press(t, m, runeKey("d"))
-	if len(calls) != 1 || calls[0] != "i1" {
-		t.Errorf("Initiative row fetched %v, want [i1]", calls)
+	tab = m.tabAt(tabExecute).(execTab)
+	if d := text(eRow{kind: eSec, init: byID("i1")}); !strings.Contains(d, "i1 remark") {
+		t.Errorf("Initiative row's drawer lacks its comments:\n%s", d)
 	}
 	m = execAt(t, m, "cpA/closed")
 	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: map[string]session.Info{}})
-	if len(calls) != 1 {
-		t.Errorf("eSum row fetched: %v", calls)
+	tab = m.tabAt(tabExecute).(execTab)
+	if d := text(eRow{kind: eClosed, b: byID("cl")}); strings.Contains(d, "cl remark") {
+		t.Errorf("eSum row fetched comments:\n%s", d)
 	}
 }

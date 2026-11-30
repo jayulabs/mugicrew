@@ -1233,8 +1233,8 @@ func TestRevertForwardAndIdempotent(t *testing.T) {
 }
 
 // MainlineLog reads first-parent mainline newest first with each commit's land and
-// revert trailer ids: a land, a legacy Spec anchor, a plain commit, a revert, and a merge
-// whose second parent's trailer must not surface.
+// revert trailer ids: a land, a legacy Spec anchor, a plain commit, a revert, and a
+// trailerless merge, which reads its second parent's trailer and subject.
 func TestMainlineLog(t *testing.T) {
 	newRepo(t)
 	land := landCheckpoint(t, "a", "a.txt")
@@ -1263,7 +1263,7 @@ func TestMainlineLog(t *testing.T) {
 		t.Fatalf("MainlineLog: %v", err)
 	}
 	want := []MainlineCommit{
-		{SHA: merge, Subject: "merge side"},
+		{SHA: merge, Kind: "checkpoint", Lands: "side", Subject: "side"},
 		{SHA: rev, Reverts: "a"},
 		{SHA: stray, Kind: "checkpoint", Lands: "z", Subject: "stray"},
 		{SHA: chart, Kind: "chart", Lands: "c", Subject: "land chart"},
@@ -1283,6 +1283,52 @@ func TestMainlineLog(t *testing.T) {
 	}
 	if got, _ := MainlineLog(2); len(got) != 2 || got[0].SHA != merge {
 		t.Errorf("MainlineLog(n=2) = %+v, want the newest 2", got)
+	}
+}
+
+// mergeSide merges a side branch of one commit (message subject, body) into mainline
+// with --no-ff and the given merge message, returning the merge's sha.
+func mergeSide(t *testing.T, name, file, subject, body, mergeMsg string) string {
+	t.Helper()
+	mustGit(t, "checkout", "-b", name)
+	writeFile(t, file, name+"\n")
+	mustGit(t, "add", ".")
+	mustGit(t, "commit", "-m", subject, "-m", body)
+	mustGit(t, "checkout", Mainline())
+	mustGit(t, "merge", "--no-ff", "-m", mergeMsg, name)
+	return mustGit(t, "rev-parse", "HEAD")
+}
+
+// A merge-method land: a no-ff merge's own trailer wins, a trailerless merge reads its
+// second parent (land and revert), an untrailered second parent stays plain, and
+// several merges in one window all read right.
+func TestMainlineLogReadsMergeSecondParent(t *testing.T) {
+	newRepo(t)
+	land := mergeSide(t, "s1", "1.txt", "feat: one", "Checkpoint: one", "Merge branch 's1' into main")
+	rev := mergeSide(t, "s2", "2.txt", "revert: feat: one", "Reverts-Checkpoint: one", "Merge branch 's2' into main")
+	own := mergeSide(t, "s3", "3.txt", "feat: three", "Checkpoint: three", "Merge s3\n\nChart: own")
+	plain := mergeSide(t, "s4", "4.txt", "human work", "no trailer", "Merge branch 's4' into main")
+	chart := mergeSide(t, "s5", "5.txt", "feat: five", "Chart: five", "Merge branch 's5' into main")
+
+	got, err := MainlineLog(5)
+	if err != nil {
+		t.Fatalf("MainlineLog: %v", err)
+	}
+	want := []MainlineCommit{
+		{SHA: chart, Kind: "chart", Lands: "five", Subject: "feat: five"},
+		{SHA: plain, Subject: "Merge branch 's4' into main"},
+		{SHA: own, Kind: "chart", Lands: "own", Subject: "Merge s3"},
+		{SHA: rev, Reverts: "one", Subject: "revert: feat: one"},
+		{SHA: land, Kind: "checkpoint", Lands: "one", Subject: "feat: one"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("MainlineLog = %+v, want %d commits", got, len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.SHA != w.SHA || g.Kind != w.Kind || g.Lands != w.Lands || g.Reverts != w.Reverts || g.Subject != w.Subject || g.Time.IsZero() {
+			t.Errorf("commit %d = %+v, want %+v", i, g, w)
+		}
 	}
 }
 
@@ -2208,8 +2254,17 @@ func TestLandStrategyByName(t *testing.T) {
 			t.Errorf("LandStrategyByName(%q) = (%v, %v)", name, s != nil, err)
 		}
 	}
-	if _, err := LandStrategyByName("svn"); err == nil || !strings.Contains(err.Error(), `"svn"`) {
-		t.Errorf("unknown name err = %v, want one naming svn", err)
+	if _, err := LandStrategyByName(LandStrategyPush); err != nil {
+		t.Errorf("LandStrategyByName(push) = %v", err)
+	}
+	_, err := LandStrategyByName("svn")
+	if err == nil || !strings.Contains(err.Error(), `"svn"`) {
+		t.Fatalf("unknown name err = %v, want one naming svn", err)
+	}
+	for _, name := range []string{"local", "push", "gitlab"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("unknown name err = %v, want it to name %s", err, name)
+		}
 	}
 }
 
@@ -2761,5 +2816,156 @@ func TestWithCommitPin(t *testing.T) {
 				t.Errorf("WithCommitPin(%q) = (%q, %v), want (%q, %v)", tc.body, got, changed, tc.want, tc.changed)
 			}
 		})
+	}
+}
+
+// A replay seed that returns a landed file to its pre-Chart content passes the check
+// anchored on the stranded range, which the merge-base anchor would flag as stray.
+func TestCheckReplayResolvedAnchorsOnTheStrandedRange(t *testing.T) {
+	newRepo(t)
+	commitFile(t, "landed.txt", "pre\n")
+	mustGit(t, "checkout", "-b", "chart/x")
+	commitFile(t, "landed.txt", "chart\n")
+	from := mustGit(t, "rev-parse", "HEAD") // the landed tip
+	commitFile(t, "landed.txt", "pre\n")    // stranded: back to its pre-Chart content
+	commitFile(t, "new.txt", "stranded\n")
+	head := mustGit(t, "rev-parse", "HEAD")
+	mustGit(t, "checkout", Mainline())
+	commitFile(t, "landed.txt", "chart, squashed\n") // the squash landed it (its own commit, not the Chart's)
+	commitFile(t, "main.txt", "mainline\n")
+	base := mustGit(t, "rev-parse", "HEAD")
+	mustGit(t, "checkout", "-b", "seed")
+	mustGit(t, "checkout", head, "--", "landed.txt", "new.txt")
+	mustGit(t, "commit", "-m", "seed")
+	if err := Repo("").CheckReplayResolved(base, head, from); err != nil {
+		t.Errorf("anchored check = %v, want nil", err)
+	}
+	wantCheckFailure(t, CheckResolved(base, head), 3, "landed.txt")
+	commitFile(t, "main.txt", "clobbered\n")
+	wantCheckFailure(t, Repo("").CheckReplayResolved(base, head, from), 3, "main.txt")
+}
+
+// A gate-failed chart-conflict's check (ADR 0443) relaxes assertion 3 to Markdown paths
+// and nothing else: assertions 1 and 2 and any other stray path fail as on the plain check.
+func TestCheckGateFailedResolved(t *testing.T) {
+	check := func(base, tip string) error { return Repo("").CheckGateFailedResolved(base, tip) }
+	t.Run("a stray Markdown path passes, and fails the plain check", func(t *testing.T) {
+		base, tip := resolveRepo(t)
+		commitFile(t, "docs/notes.md", "fixed\n")
+		if err := check(base, tip); err != nil {
+			t.Errorf("gate-failed check = %v, want nil", err)
+		}
+		wantCheckFailure(t, CheckResolved(base, tip), 3, "docs/notes.md")
+	})
+	t.Run("a stray non-Markdown path fails assertion 3 naming it", func(t *testing.T) {
+		base, tip := resolveRepo(t)
+		commitFile(t, "docs/notes.md", "fixed\n")
+		commitFile(t, "main.txt", "clobbered\n")
+		wantCheckFailure(t, check(base, tip), 3, "main.txt")
+	})
+	t.Run("a dirty tree fails assertion 1", func(t *testing.T) {
+		base, tip := resolveRepo(t)
+		writeFile(t, "chart.txt", "uncommitted\n")
+		wantCheckFailure(t, check(base, tip), 1, "chart.txt")
+	})
+	t.Run("base not an ancestor fails assertion 1", func(t *testing.T) {
+		base, tip := resolveRepo(t)
+		mustGit(t, "reset", "--hard", tip)
+		wantCheckFailure(t, check(base, tip), 1, "")
+	})
+	t.Run("a numbered-file clash fails assertion 2", func(t *testing.T) {
+		base, tip := resolveRepo(t)
+		addADR(t, "0001-chart.md")
+		mustGit(t, "checkout", Mainline())
+		addADR(t, "0001-main.md")
+		base = mustGit(t, "rev-parse", "HEAD")
+		mustGit(t, "checkout", "chart/x")
+		mustGit(t, "rebase", base)
+		wantCheckFailure(t, check(base, tip), 2, "")
+	})
+}
+
+// envSpy logs GIT_TERMINAL_PROMPT, GIT_ASKPASS and the helper count per git call
+// (never the whole environment). Empty GIT_ASKPASS logs as an empty field..
+func envSpy(t *testing.T) string {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "env.log")
+	script := "#!/bin/sh\necho \"$*|${GIT_TERMINAL_PROMPT-unset}|${GIT_ASKPASS-unset}|${GIT_CONFIG_COUNT-unset}\" >> " + logPath + "\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return logPath
+}
+
+// The helper-free leg fetches and fast-forwards local main with prompts disabled
+// and no glab helper, even for an https remote.
+func TestFetchMainlineForHelperFree(t *testing.T) {
+	_, push := forgeFixture(t)
+	want := push()
+	spy := envSpy(t)
+	got, err := FetchMainlineFor(LandStrategyLocal)
+	if err != nil || got != want {
+		t.Fatalf("FetchMainlineFor = %q, %v; want %q", got, err, want)
+	}
+	if h := mustGit(t, "rev-parse", "main"); h != want {
+		t.Errorf("main = %s, want %s", h, want)
+	}
+	b, _ := os.ReadFile(spy)
+	var fetches int
+	for _, l := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(l, "fetch ") {
+			continue
+		}
+		fetches++
+		if !strings.HasSuffix(l, "|0||unset") {
+			t.Errorf("fetch env = %q, want prompts off, empty askpass, no helper", l)
+		}
+	}
+	if fetches == 0 {
+		t.Fatal("no fetch logged")
+	}
+}
+
+// A remote path that does not exist is *RemoteNoAnswer with git's stderr verbatim,
+// distinct from MainAhead and MainDiverged; local main is not moved.
+func TestFetchMainlineForNoAnswer(t *testing.T) {
+	forgeFixture(t)
+	missing := filepath.Join(t.TempDir(), "gone.git")
+	mustGit(t, "remote", "set-url", "origin", missing)
+	local := mustGit(t, "rev-parse", "main")
+	_, err := FetchMainlineFor(LandStrategyLocal)
+	var n *RemoteNoAnswer
+	if !errors.As(err, &n) || n.Remote != "origin" || !strings.Contains(n.Stderr, missing) {
+		t.Fatalf("err = %v, want *RemoteNoAnswer{origin, stderr naming %s}", err, missing)
+	}
+	var a *MainAhead
+	var d *MainDiverged
+	if errors.As(err, &a) || errors.As(err, &d) {
+		t.Error("no answer is also ahead/diverged")
+	}
+	if h := mustGit(t, "rev-parse", "main"); h != local {
+		t.Error("no-answer fetch moved main")
+	}
+}
+
+// Ahead and diverged keep their typed refusals on the helper-free leg.
+func TestFetchMainlineForAheadDiverged(t *testing.T) {
+	_, push := forgeFixture(t)
+	mustGit(t, "commit", "--allow-empty", "-q", "-m", "unpushed")
+	var a *MainAhead
+	if _, err := FetchMainlineFor(LandStrategyLocal); !errors.As(err, &a) {
+		t.Fatalf("err = %v, want *MainAhead", err)
+	}
+	// forge moves too: diverged.
+	push()
+	var d *MainDiverged
+	if _, err := FetchMainlineFor(LandStrategyLocal); !errors.As(err, &d) {
+		t.Fatalf("err = %v, want *MainDiverged", err)
 	}
 }

@@ -10,55 +10,44 @@ import (
 )
 
 // mrStatusTick is one reconcile of a gitlab Landing whose body is body (Checked: already at
-// the fetched base, so the trial writes nothing); it returns the recorder and the error.
-func mrStatusTick(t *testing.T, mr forge.MR, body string, r *jinbeSeamRec) error {
+// the fetched base, so the trial writes nothing); it returns the Landing's body after the
+// tick, read off the seeded graph, whether the tick changed it, and the error.
+func mrStatusTick(t *testing.T, mr forge.MR, body string, r *jinbeSeamRec) (after string, wrote bool, err error) {
 	t.Helper()
 	r.head, r.landErr, r.mr = "cafef00d", &git.LandPending{MR: 7}, &mr
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nChecked: forgesha\n" + body
-	return reconcileLanding(l)
-}
-
-func countStatus(bodies []string) (n int) {
-	for _, b := range bodies {
-		n += strings.Count(b, "MR status:")
-	}
-	return
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	err = reconcileLanding(g.Bead("ws-land"))
+	after = g.Bead("ws-land").Description
+	return after, after != l.Description, err
 }
 
 func TestMRStatusRecordedOnceAndReplaced(t *testing.T) {
-	r := &jinbeSeamRec{}
-	if err := mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "need_rebase"}, "", r); err != nil {
+	after, wrote, err := mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "need_rebase"}, "", &jinbeSeamRec{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.bodies) != 1 || !strings.Contains(r.bodies[0], "\nMR status: need_rebase\n") {
-		t.Fatalf("bodies = %q, want one MR status: need_rebase", r.bodies)
+	if !wrote || strings.Count(after, "MR status:") != 1 || !strings.Contains(after, "\nMR status: need_rebase\n") {
+		t.Fatalf("body = %q, want one MR status: need_rebase", after)
 	}
-	same := &jinbeSeamRec{}
-	mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "need_rebase"}, "MR status: need_rebase\n", same)
-	if len(same.bodies) != 0 {
-		t.Errorf("unchanged status wrote %q", same.bodies)
+	if _, wrote, _ := mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "need_rebase"}, "MR status: need_rebase\n", &jinbeSeamRec{}); wrote {
+		t.Error("an unchanged status wrote the body")
 	}
-	chg := &jinbeSeamRec{}
-	mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "mergeable"}, "MR status: need_rebase\n", chg)
-	if len(chg.bodies) != 1 || countStatus(chg.bodies) != 1 || !strings.Contains(chg.bodies[0], "MR status: mergeable") {
-		t.Errorf("change wrote %q, want the line replaced", chg.bodies)
+	after, wrote, _ = mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "mergeable"}, "MR status: need_rebase\n", &jinbeSeamRec{})
+	if !wrote || strings.Count(after, "MR status:") != 1 || !strings.Contains(after, "MR status: mergeable") {
+		t.Errorf("change left %q, want the line replaced", after)
 	}
 }
 
 func TestMRStatusTransientsAndLockedWriteNothing(t *testing.T) {
 	for _, st := range []string{"unchecked", "checking", "preparing", "approvals_syncing", ""} {
-		r := &jinbeSeamRec{}
-		mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: st}, "MR status: need_rebase\n", r)
-		if len(r.bodies) != 0 {
-			t.Errorf("%q wrote %q", st, r.bodies)
+		if after, wrote, _ := mrStatusTick(t, forge.MR{IID: 7, State: "opened", DetailedMergeStatus: st}, "MR status: need_rebase\n", &jinbeSeamRec{}); wrote {
+			t.Errorf("%q wrote %q", st, after)
 		}
 	}
-	r := &jinbeSeamRec{}
-	mrStatusTick(t, forge.MR{IID: 7, State: "locked", DetailedMergeStatus: "mergeable"}, "", r)
-	if len(r.bodies) != 0 {
-		t.Errorf("locked wrote %q", r.bodies)
+	if after, wrote, _ := mrStatusTick(t, forge.MR{IID: 7, State: "locked", DetailedMergeStatus: "mergeable"}, "", &jinbeSeamRec{}); wrote {
+		t.Errorf("locked wrote %q", after)
 	}
 }
 
@@ -70,13 +59,13 @@ func TestMRStatusPendingPipelineExitsStillRecord(t *testing.T) {
 		"held":    {&forge.Pipeline{ID: 42, Status: "failed", UpdatedAt: "t1"}, "Retried: pipeline 42\nHeld: pipeline 42 t1\n"},
 		"stalled": {&forge.Pipeline{ID: 42, Status: "failed", SHA: "old"}, ""},
 	} {
-		r := &jinbeSeamRec{}
 		mr := forge.MR{IID: 7, State: "opened", SHA: "new", DetailedMergeStatus: "ci_still_running", HeadPipeline: c.pl}
-		if err := mrStatusTick(t, mr, c.body, r); err != nil {
+		after, _, err := mrStatusTick(t, mr, c.body, &jinbeSeamRec{})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if countStatus(r.bodies) != 1 {
-			t.Errorf("%s: bodies %q, want one MR status:", name, r.bodies)
+		if !strings.Contains(after, "\nMR status: ci_still_running\n") {
+			t.Errorf("%s: body %q, want one MR status:", name, after)
 		}
 	}
 }
@@ -86,27 +75,23 @@ func TestMRStatusNotWrittenWhenTheTickClosesTheLanding(t *testing.T) {
 		"conflict": {IID: 7, State: "opened", HasConflicts: true, DetailedMergeStatus: "need_rebase"},
 		"closed":   {IID: 7, State: "closed", DetailedMergeStatus: "need_rebase"},
 	} {
-		r := &jinbeSeamRec{}
-		mrStatusTick(t, mr, "", r)
-		if countStatus(r.bodies) != 0 {
-			t.Errorf("%s: wrote %q", name, r.bodies)
+		if after, wrote, _ := mrStatusTick(t, mr, "", &jinbeSeamRec{}); wrote {
+			t.Errorf("%s: wrote %q", name, after)
 		}
 	}
-	m := &jinbeSeamRec{trailerLanded: true}
-	mrStatusTick(t, forge.MR{IID: 7, State: "merged", DetailedMergeStatus: "mergeable"}, "", m)
-	if countStatus(m.bodies) != 0 {
-		t.Errorf("merged: wrote %q", m.bodies)
+	if after, wrote, _ := mrStatusTick(t, forge.MR{IID: 7, State: "merged", DetailedMergeStatus: "mergeable"}, "", &jinbeSeamRec{trailerLanded: true}); wrote {
+		t.Errorf("merged: wrote %q", after)
 	}
 }
 
 func TestMRStatusWriteFailureDoesNotFailTheTick(t *testing.T) {
 	r := &jinbeSeamRec{}
 	r.head, r.landErr, r.mr = "cafef00d", &git.LandPending{MR: 7}, &forge.MR{IID: 7, State: "opened", DetailedMergeStatus: "mergeable"}
-	stubJinbeSeams(t, r)
-	updateBody = func(string, []string) error { return errors.New("bd down") }
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nChecked: forgesha\n"
-	if err := reconcileLanding(l); err != nil || len(r.descAsserts) != 1 {
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	g.FailOn("SetField", "ws-land", errors.New("bd down"))
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil || len(r.descAsserts) != 1 {
 		t.Errorf("err %v asserts %v, want nil and the description assert run", err, r.descAsserts)
 	}
 }

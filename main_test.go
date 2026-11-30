@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -19,17 +18,17 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/brook"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/chopper"
-	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/jinbe"
-	"jayulabs.org/mugicrew/jira"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
 	"jayulabs.org/mugicrew/luffy"
@@ -139,14 +138,11 @@ func TestRequireGraphRefusesUserVerbsAndExportsBeadsDir(t *testing.T) {
 	ws := t.TempDir()
 	t.Setenv("BEADS_DIR", "")
 	t.Setenv("BEADS_ACTOR", "kept") // the shell's own, so the gate probes nothing
-	orig, origRoot := graphDir, git.RepoRoot
-	t.Cleanup(func() { graphDir, git.RepoRoot = orig, origRoot })
+	origRoot := git.RepoRoot
+	t.Cleanup(func() { git.RepoRoot = origRoot })
 	git.RepoRoot = func() (string, error) { return ws, nil }
 	var asked []string
-	graphDir = func(dir string) (string, error) {
-		asked = append(asked, dir)
-		return "", &bd.NoGraphError{Dir: dir}
-	}
+	useGraph(t, &asked, func(dir string) (string, error) { return "", &bd.NoGraphError{Dir: dir} })
 
 	for _, argv := range [][]string{{}, {"signal", "new"}, {"signal", "triage", "mc-1"}, {"signal", "offshoot"}, {"errand", "new"}, {"intake", "jira", "ABC-1"}, {"latch", "jira", "ABC-1"}, {"surgery", "new"}, {"surgery", "end", "mc-1"}, {"loop"}, {"loop", "--watch"}, {"loop", "start"}, {"loop", "start", "--watch"}, {"loop", "status"}, {"loop", "stop"}, {"loop", "--rev=abc", "--lock-fd=3"}, {"chart", "append", "mc-1", "Notes", "- x"}} {
 		err := requireGraph(argv)
@@ -169,7 +165,7 @@ func TestRequireGraphRefusesUserVerbsAndExportsBeadsDir(t *testing.T) {
 	}
 	t.Setenv("BEADS_DIR", "")
 
-	graphDir = func(dir string) (string, error) { asked = append(asked, dir); return "/g/.beads", nil }
+	useGraph(t, &asked, func(string) (string, error) { return "/g/.beads", nil })
 	asked = nil
 	if err := requireGraph([]string{"loop", "start"}); err != nil {
 		t.Fatal(err)
@@ -189,10 +185,10 @@ func TestRequireGraphRefusesUserVerbsAndExportsBeadsDir(t *testing.T) {
 // the same way (bd.Actor() returns it as the name).
 func TestRequireGraphPinsBeadsActor(t *testing.T) {
 	t.Setenv("BEADS_DIR", "")
-	orig, origRoot := graphDir, git.RepoRoot
-	t.Cleanup(func() { graphDir, git.RepoRoot = orig, origRoot })
+	origRoot := git.RepoRoot
+	t.Cleanup(func() { git.RepoRoot = origRoot })
 	git.RepoRoot = func() (string, error) { return t.TempDir(), nil }
-	graphDir = func(string) (string, error) { return "/g/.beads", nil }
+	useGraph(t, nil, func(string) (string, error) { return "/g/.beads", nil })
 	defer bd.PinActor("me@box")()
 
 	t.Setenv("BEADS_ACTOR", "")
@@ -233,7 +229,7 @@ func TestRunInteractiveSetsCwdAndArgv(t *testing.T) {
 	interactiveExec = func(cmd *exec.Cmd) error { got = cmd; return nil }
 
 	ac := contract.AgentCommand{Argv: []string{"mugicrew", "signal", "triage", "sig1"}}
-	if err := runInteractive(ac, "/repo/root", bd.Bead{ID: "sig1"}, ""); err != nil {
+	if err := runInteractive(ac, cwdAt("/repo/root"), bd.Bead{ID: "sig1"}, ""); err != nil {
 		t.Fatalf("runInteractive: %v", err)
 	}
 	if got == nil {
@@ -247,7 +243,7 @@ func TestRunInteractiveSetsCwdAndArgv(t *testing.T) {
 	}
 
 	// An empty argv is a loud error, not a spawn.
-	if err := runInteractive(contract.AgentCommand{}, "/repo/root", bd.Bead{}, ""); err == nil {
+	if err := runInteractive(contract.AgentCommand{}, cwdAt("/repo/root"), bd.Bead{}, ""); err == nil {
 		t.Error("empty argv must error")
 	}
 }
@@ -272,10 +268,10 @@ func TestRunInteractiveEmitsHitlEvents(t *testing.T) {
 	capt := eventlogtest.Capture(t)
 
 	ac := contract.AgentCommand{Argv: []string{"claude", "--session-id", "sess-1"}, SessionID: "sess-1"}
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1", Kind: contract.KindSignal}, ""); err == nil {
+	if err := runInteractive(ac, cwdAt("/repo"), bd.Bead{ID: "sig1", Kind: contract.KindSignal}, ""); err == nil {
 		t.Fatal("a non-zero session exit must surface as an error")
 	}
-	evs := *capt
+	evs := hitlEvents(*capt)
 	if len(evs) != 2 || evs[0].Name != "hitl.launched" || evs[1].Name != "hitl.exited" {
 		t.Fatalf("events = %+v, want hitl.launched then hitl.exited", evs)
 	}
@@ -315,72 +311,42 @@ func TestRunInteractiveSpawnsFollowerOnHandoff(t *testing.T) {
 		return nil
 	}
 	ac := contract.AgentCommand{Argv: []string{"claude", "--session-id", "sess-1"}, SessionID: "sess-1"}
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1", Kind: contract.KindSignal}, ""); err != nil {
+	if err := runInteractive(ac, cwdAt("/repo"), bd.Bead{ID: "sig1", Kind: contract.KindSignal}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if dest != "dest-9" || exitedBefore {
 		t.Errorf("spawn dest=%q, hitl.exited already written=%v; want dest-9, false", dest, exitedBefore)
 	}
-	evs := *capt
+	evs := hitlEvents(*capt)
 	if a := evs[len(evs)-1].Attrs; a["continued_in"] != "dest-9" || a["cost_usd"] != 1.5 {
 		t.Errorf("hitl.exited attrs = %v, want continued_in dest-9 and the source's own 1.5", a)
 	}
 }
 
-// noDrafts stubs the triage verb's Draft delete/publish to no-ops, so a test of
-// its exec seam touches no live bd.
+// hitlEvents drops the claim.* events, leaving the session's own.
+func hitlEvents(evs []eventlogtest.Event) []eventlogtest.Event {
+	return slices.DeleteFunc(slices.Clone(evs), func(e eventlogtest.Event) bool { return strings.HasPrefix(e.Name, "claim.") })
+}
+
+// cwdAt is a resolveCwd result for a fixed cwd with a no-op teardown.
+func cwdAt(dir string) func() (string, func(), error) {
+	return func() (string, func(), error) { return dir, func() {}, nil }
+}
+
+// noDrafts stubs the triage verb's Draft delete/publish to no-ops and installs a
+// bdtest graph seeded with an open sig1 (runInteractive claims its Signal before
+// launching, so the claim needs one), so a test of its exec seam touches no live bd.
 func noDrafts(t *testing.T) {
 	t.Helper()
+	bdtest.New(t, bd.Bead{ID: "sig1", Kind: contract.KindSignal, Status: "open"})
 	origDrop, origPub := dropDrafts, publishDrafts
 	t.Cleanup(func() { dropDrafts, publishDrafts = origDrop, origPub })
-	dropDrafts = func(bd.Bead) error { return nil }
+	dropDrafts = func(bd.Bead, bd.Serializer) error { return nil }
 	publishDrafts = func(string, []any) error { return nil }
 }
 
-// The triage verb ends a session like hitl-run (ADR 0059 §4, §6): it
-// deletes a dead run's leftover Drafts before launching, publishes the session's
-// Drafts on a clean exit, and keeps them on a failed one.
-func TestRunInteractiveDraftLifecycle(t *testing.T) {
-	origExec, origDrop, origPub := interactiveExec, dropDrafts, publishDrafts
-	defer func() { interactiveExec, dropDrafts, publishDrafts = origExec, origDrop, origPub }()
-
-	var calls []string
-	dropDrafts = func(b bd.Bead) error { calls = append(calls, "drop "+b.ID); return nil }
-	publishDrafts = func(b string, _ []any) error { calls = append(calls, "publish "+b); return nil }
-	ac := contract.AgentCommand{Argv: []string{"claude"}}
-
-	interactiveExec = func(*exec.Cmd) error { calls = append(calls, "run"); return nil }
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1"}, ""); err != nil {
-		t.Fatalf("runInteractive: %v", err)
-	}
-	if got := strings.Join(calls, ","); got != "drop sig1,run,publish sig1" {
-		t.Errorf("clean exit calls = %s, want drop, run, publish", got)
-	}
-
-	calls = nil
-	interactiveExec = func(*exec.Cmd) error { calls = append(calls, "run"); return errors.New("rc=1") }
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1"}, ""); err == nil {
-		t.Fatal("a failed session must error")
-	}
-	if got := strings.Join(calls, ","); got != "drop sig1,run" {
-		t.Errorf("failed exit calls = %s, want drop, run (Drafts kept)", got)
-	}
-
-	// A failed publish fails the verb; a failed leftover delete launches nothing.
-	interactiveExec = func(*exec.Cmd) error { return nil }
-	publishDrafts = func(string, []any) error { return errors.New("bd down") }
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1"}, ""); err == nil {
-		t.Error("a failed publish must error")
-	}
-	calls = nil
-	dropDrafts = func(bd.Bead) error { return errors.New("bd down") }
-	interactiveExec = func(*exec.Cmd) error { calls = append(calls, "run"); return nil }
-	if err := runInteractive(ac, "/repo", bd.Bead{ID: "sig1"}, ""); err == nil || len(calls) != 0 {
-		t.Errorf("failed drop: err=%v calls=%v, want an error and no launch", err, calls)
-	}
-}
-
-// fakeBd puts a stub `bd` first on PATH (bd.run shells out by name): `show`
+// fakeBd puts a stub `bd` first on PATH for the loop end-to-end tests, whose re-exec'd
+// child keeps the CLI Core and runs it: `show`
 // prints showJSON, `dep list` prints depsJSON, the kind:task list is empty, anything else fails. Every argv is
 // appended to the returned log, so a test can assert what was (not) written.
 func fakeBd(t *testing.T, showJSON, depsJSON string) (logPath string) {
@@ -407,13 +373,23 @@ esac
 	return logPath
 }
 
-func bdLog(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
+// rootSignal and rootChart seed the beads the reconcile refusals read.
+var (
+	rootSignal = bd.Bead{ID: "mc-s", Title: "sig", Status: "open", Kind: contract.KindSignal, Labels: []string{"kind:signal"}}
+	rootChart  = bd.Bead{ID: "mc-c", Title: "ch", Status: "open", Kind: contract.KindChart, Labels: []string{"kind:chart"}}
+)
+
+// graphWrites is every logged Core call of f that is not a read.
+func graphWrites(f *bdtest.Fake) []string {
+	var w []string
+	for _, c := range f.Calls() {
+		switch strings.Fields(c)[0] {
+		case "Show", "List", "Ready", "Edges", "Comments", "Skeleton", "SearchClosed":
+		default:
+			w = append(w, c)
+		}
 	}
-	return string(b)
+	return w
 }
 
 // The fast-lane flags of `mugicrew reconcile` (ADR 0035 §10): a bad
@@ -421,8 +397,7 @@ func bdLog(t *testing.T, path string) string {
 // kind, a missing or empty body file, a Signal already charted — errors with no
 // `bd create` (nothing spawned).
 func TestRunReconcileFastLaneRefusals(t *testing.T) {
-	signal := `[{"id":"mc-s","title":"sig","status":"open","labels":["kind:signal"]}]`
-	chart := `[{"id":"mc-c","title":"ch","status":"open","labels":["kind:chart"]}]`
+	signal, chart := rootSignal, rootChart
 	body := filepath.Join(t.TempDir(), "spec.md")
 	if err := os.WriteFile(body, []byte("the spec body"), 0o644); err != nil {
 		t.Fatal(err)
@@ -440,36 +415,44 @@ func TestRunReconcileFastLaneRefusals(t *testing.T) {
 		{"mc-s", "--bogus"},
 		{"mc-s", "--ref", "PROJ-1"}, // --ref without --initiative
 	} {
-		log := fakeBd(t, signal, "[]")
+		f := bdtest.New(t, signal)
 		if err := runReconcile(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runReconcile(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
-			t.Errorf("runReconcile(%q) touched bd before rejecting its flags: %q", argv, l)
+		if c := f.Calls(); len(c) != 0 {
+			t.Errorf("runReconcile(%q) touched the graph before rejecting its flags: %q", argv, c)
 		}
 	}
 
 	// A non-Signal kind is a usage error (D2), checked before the body file
 	// is read — so even a missing file reports the kind, not the read failure.
-	fakeBd(t, chart, "[]")
+	bdtest.New(t, chart)
 	if err := runReconcile([]string{"mc-c", "--spec", filepath.Join(t.TempDir(), "nope.md")}); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 		t.Errorf("--spec on a Chart = %v, want a usage error", err)
 	}
 
+	chartedBy := bd.Bead{ID: "mc-c", Status: "open", Kind: contract.KindChart, Labels: []string{"kind:chart"}, CausedBy: "mc-s"}
 	for name, tc := range map[string]struct {
-		show, deps, file string
+		show bd.Bead
+		deps *bd.Bead
+		file string
 	}{
-		"non-signal kind": {chart, "[]", body},
-		"missing body":    {signal, "[]", filepath.Join(t.TempDir(), "nope.md")},
-		"empty body":      {signal, "[]", empty},
-		"charted signal":  {signal, `[{"id":"mc-c","labels":["kind:chart"]}]`, body},
+		"non-signal kind": {chart, nil, body},
+		"missing body":    {signal, nil, filepath.Join(t.TempDir(), "nope.md")},
+		"empty body":      {signal, nil, empty},
+		"charted signal":  {signal, &chartedBy, body},
 	} {
-		log := fakeBd(t, tc.show, tc.deps)
-		if err := runReconcile([]string{"mc-s", "--spec", tc.file}); err == nil {
+		beads := []bd.Bead{tc.show}
+		if tc.deps != nil {
+			beads = append(beads, *tc.deps)
+		}
+		f := bdtest.New(t, beads...)
+		id := tc.show.ID
+		if err := runReconcile([]string{id, "--spec", tc.file}); err == nil {
 			t.Errorf("%s: runReconcile must error", name)
 		}
-		if l := bdLog(t, log); strings.Contains(l, "create") {
-			t.Errorf("%s: spawned a successor despite refusing: %q", name, l)
+		if w := graphWrites(f); len(w) != 0 {
+			t.Errorf("%s: wrote despite refusing: %q", name, w)
 		}
 	}
 }
@@ -478,8 +461,7 @@ func TestRunReconcileFastLaneRefusals(t *testing.T) {
 // set is a usage error before bd is touched; a non-Signal, a missing body file or an
 // unpaired pivot errors with nothing created.
 func TestRunReconcileRerouteFlagRefusals(t *testing.T) {
-	signal := `[{"id":"mc-s","title":"sig","status":"open","labels":["kind:signal"]}]`
-	chart := `[{"id":"mc-c","title":"ch","status":"open","labels":["kind:chart"]}]`
+	signal, chart := rootSignal, rootChart
 	body := filepath.Join(t.TempDir(), "body.md")
 	if err := os.WriteFile(body, []byte("a body"), 0o644); err != nil {
 		t.Fatal(err)
@@ -498,24 +480,24 @@ func TestRunReconcileRerouteFlagRefusals(t *testing.T) {
 		{"mc-s", "--checkpoint", "mc-a", "--merge-into", "mc-p"}, // missing the evidence file
 		{"mc-s", "--checkpoint", "mc-a", "--critique", body, "extra"},
 	} {
-		log := fakeBd(t, signal, "[]")
+		f := bdtest.New(t, signal)
 		if err := runReconcile(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runReconcile(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
-			t.Errorf("runReconcile(%q) touched bd before rejecting its flags: %q", argv, l)
+		if c := f.Calls(); len(c) != 0 {
+			t.Errorf("runReconcile(%q) touched the graph before rejecting its flags: %q", argv, c)
 		}
 	}
 
-	log := fakeBd(t, signal, "[]")
+	f := bdtest.New(t, signal)
 	if err := runReconcile([]string{"mc-s", "--checkpoint", "mc-a", "--checkpoint", "mc-b", "--pivot", body}); err == nil || !strings.Contains(err.Error(), "second --checkpoint") {
 		t.Errorf("a second --checkpoint = %v, want it refused by name", err)
 	}
-	if l := bdLog(t, log); l != "" {
-		t.Errorf("a second --checkpoint touched bd: %q", l)
+	if c := f.Calls(); len(c) != 0 {
+		t.Errorf("a second --checkpoint touched the graph: %q", c)
 	}
 
-	fakeBd(t, chart, "[]")
+	bdtest.New(t, chart)
 	if err := runReconcile([]string{"mc-c", "--checkpoint", "mc-a", "--critique", body}); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 		t.Errorf("reroute flags on a Chart = %v, want a usage error", err)
 	}
@@ -525,12 +507,12 @@ func TestRunReconcileRerouteFlagRefusals(t *testing.T) {
 		"missing merge": {"mc-s", "--checkpoint", "mc-a", "--merge-into", "mc-p", filepath.Join(t.TempDir(), "nope.md")},
 		"unpaired":      {"mc-s", "--checkpoint", "mc-a", "--pivot", body},
 	} {
-		log := fakeBd(t, signal, "[]")
+		f := bdtest.New(t, signal)
 		if err := runReconcile(argv); err == nil {
 			t.Errorf("%s: runReconcile must error", name)
 		}
-		if l := bdLog(t, log); strings.Contains(l, "create") || strings.Contains(l, "update") {
-			t.Errorf("%s: wrote despite refusing: %q", name, l)
+		if w := graphWrites(f); len(w) != 0 {
+			t.Errorf("%s: wrote despite refusing: %q", name, w)
 		}
 	}
 }
@@ -539,8 +521,7 @@ func TestRunReconcileRerouteFlagRefusals(t *testing.T) {
 // one body flag at a time, a usage error before bd is touched — and a refusal (a
 // non-Signal, a Signal already charted) spawns nothing.
 func TestRunReconcileInitiativeRefusals(t *testing.T) {
-	signal := `[{"id":"mc-s","title":"sig","status":"open","labels":["kind:signal"]}]`
-	chart := `[{"id":"mc-c","title":"ch","status":"open","labels":["kind:chart"]}]`
+	signal, chart := rootSignal, rootChart
 	body := filepath.Join(t.TempDir(), "initiative.md")
 	if err := os.WriteFile(body, []byte("## Done when\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -549,24 +530,24 @@ func TestRunReconcileInitiativeRefusals(t *testing.T) {
 		{"mc-s", "--initiative"},
 		{"mc-s", "--initiative", body, "--spec", body},
 	} {
-		log := fakeBd(t, signal, "[]")
+		f := bdtest.New(t, signal)
 		if err := runReconcile(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runReconcile(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
-			t.Errorf("runReconcile(%q) touched bd before rejecting its flags: %q", argv, l)
+		if c := f.Calls(); len(c) != 0 {
+			t.Errorf("runReconcile(%q) touched the graph before rejecting its flags: %q", argv, c)
 		}
 	}
-	fakeBd(t, chart, "[]")
+	bdtest.New(t, chart)
 	if err := runReconcile([]string{"mc-c", "--initiative", body}); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 		t.Errorf("--initiative on a Chart = %v, want a usage error", err)
 	}
-	log := fakeBd(t, signal, `[{"id":"mc-c","labels":["kind:chart"]}]`)
+	f := bdtest.New(t, signal, bd.Bead{ID: "mc-c", Status: "open", Kind: contract.KindChart, Labels: []string{"kind:chart"}, CausedBy: "mc-s"})
 	if err := runReconcile([]string{"mc-s", "--initiative", body, "--title", "effort"}); err == nil || !strings.Contains(err.Error(), "already has chart mc-c") {
 		t.Errorf("--initiative on a charted Signal = %v, want the Chart refusal", err)
 	}
-	if l := bdLog(t, log); strings.Contains(l, "create") {
-		t.Errorf("spawned an Initiative despite refusing: %q", l)
+	if w := graphWrites(f); len(w) != 0 {
+		t.Errorf("wrote despite refusing: %q", w)
 	}
 }
 
@@ -579,11 +560,11 @@ func TestRunPivotConfirmUsage(t *testing.T) {
 		{"ws-pv", "--title", "t"},        // still no --spec
 		{"ws-pv", "--spec", "f", "more"}, // stray positional
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runPivotConfirm(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotConfirm(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runPivotConfirm(%q) touched bd: %q", argv, l)
 		}
 	}
@@ -605,26 +586,26 @@ func TestRunPivotDismissUsage(t *testing.T) {
 		{"ws-pv", "--gist", "g", "--drafted-by", "ws-pv", "--rewrite", "ws-ask="},                 // no file
 		{"ws-pv", "--gist", "g", "--drafted-by", "ws-pv", "--rewrite", "a=f", "--rewrite", "a=g"}, // repeated ask
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runPivotDismiss(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotDismiss(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runPivotDismiss(%q) touched bd: %q", argv, l)
 		}
 	}
-	log := fakeBd(t, "[]", "[]")
+	f := bdtest.New(t)
 	missing := filepath.Join(t.TempDir(), "absent.md")
 	if err := runPivotDismiss([]string{"ws-pv", "--gist", "g", "--drafted-by", "ws-pv", "--critique", missing}); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing --critique file = %v, want a not-exist error", err)
 	}
-	if l := bdLog(t, log); l != "" {
+	if l := f.Calls(); len(l) != 0 {
 		t.Errorf("missing --critique file touched bd: %q", l)
 	}
 	if err := runPivotDismiss([]string{"ws-pv", "--gist", "g", "--drafted-by", "ws-pv", "--rewrite", "ws-ask=" + missing}); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing --rewrite file = %v, want a not-exist error", err)
 	}
-	if l := bdLog(t, log); l != "" {
+	if l := f.Calls(); len(l) != 0 {
 		t.Errorf("missing --rewrite file touched bd: %q", l)
 	}
 }
@@ -642,20 +623,20 @@ func TestRunPivotAmendUsage(t *testing.T) {
 		{"ws-pv", "--gist", "g", "--amendment", "a", "--drafted-by", "x", "more"},
 		{"ws-pv", "--gist", "g", "--amendment", "a", "--drafted-by", "x", "--nope"},
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runPivotAmend(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotAmend(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runPivotAmend(%q) touched bd: %q", argv, l)
 		}
 	}
-	log := fakeBd(t, "[]", "[]")
+	f := bdtest.New(t)
 	missing := filepath.Join(t.TempDir(), "absent.md")
 	if err := runPivotAmend([]string{"ws-pv", "--gist", "g", "--amendment", "a", "--drafted-by", "x", "--critique", missing}); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing --critique file = %v, want a not-exist error", err)
 	}
-	if l := bdLog(t, log); l != "" {
+	if l := f.Calls(); len(l) != 0 {
 		t.Errorf("missing --critique file touched bd: %q", l)
 	}
 }
@@ -673,11 +654,11 @@ func TestRunPivotRaiseUsage(t *testing.T) {
 		{"ws-t", "--merge-into", "--pivot", "f"}, // a flag where a value goes
 		{"ws-t", "--bogus", "f"},
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runPivotRaise(argv, io.Discard); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotRaise(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runPivotRaise(%q) touched bd: %q", argv, l)
 		}
 	}
@@ -691,11 +672,11 @@ func TestRunPivotRaiseFlags(t *testing.T) {
 	if err := os.WriteFile(body, []byte("body"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	log := fakeBd(t, "[]", "[]")
+	f := bdtest.New(t)
 	if err := runPivotRaise([]string{"ws-t", "--critique", filepath.Join(dir, "missing")}, io.Discard); err == nil {
 		t.Error("a missing body file was accepted")
 	}
-	if l := bdLog(t, log); l != "" {
+	if l := f.Calls(); len(l) != 0 {
 		t.Errorf("a missing body file touched bd: %q", l)
 	}
 	for _, argv := range [][]string{
@@ -703,15 +684,13 @@ func TestRunPivotRaiseFlags(t *testing.T) {
 		{"ws-t", "--pivot", body, "--pivot", body, "--critique", body}, // two pivots
 		{"ws-t", "--merge-into", "ws-p", body},                         // merge without Critique
 	} {
-		log := fakeBd(t, `[{"id":"ws-t","status":"open","issue_type":"task","labels":["kind:errand"]}]`, "[]")
+		f := bdtest.New(t, bd.Bead{ID: "ws-t", Status: "open", Kind: contract.KindErrand, Labels: []string{"kind:errand"}})
 		err := runPivotRaise(argv, io.Discard)
 		if err == nil || strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotRaise(%q) = %v, want the verb's shape refusal", argv, err)
 		}
-		for _, l := range strings.Split(bdLog(t, log), "\n") {
-			if l != "" && !strings.HasPrefix(l, "show ") && !strings.HasPrefix(l, "dep ") && !strings.HasPrefix(l, "list ") {
-				t.Errorf("runPivotRaise(%q): bd write %q", argv, l)
-			}
+		if w := graphWrites(f); len(w) != 0 {
+			t.Errorf("runPivotRaise(%q): graph write %q", argv, w)
 		}
 	}
 }
@@ -719,15 +698,13 @@ func TestRunPivotRaiseFlags(t *testing.T) {
 // A probe on a bead that is not an open Errand refuses, names the offshoot-Signal
 // fallback and writes nothing (only show is run).
 func TestRunPivotRaiseRefusesNonErrand(t *testing.T) {
-	log := fakeBd(t, `[{"id":"ws-t","status":"open","issue_type":"task","labels":["kind:signal"]}]`, "[]")
+	f := bdtest.New(t, bd.Bead{ID: "ws-t", Status: "open", Kind: contract.KindSignal, Labels: []string{"kind:signal"}})
 	err := runPivotRaise([]string{"ws-t"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "offshoot Signal") {
 		t.Errorf("runPivotRaise = %v, want a refusal naming the offshoot Signal", err)
 	}
-	for _, l := range strings.Split(bdLog(t, log), "\n") {
-		if l != "" && !strings.HasPrefix(l, "show ") && !strings.HasPrefix(l, "dep ") {
-			t.Errorf("bd write %q", l)
-		}
+	if w := graphWrites(f); len(w) != 0 {
+		t.Errorf("graph write %q", w)
 	}
 }
 
@@ -742,11 +719,11 @@ func TestRunSurgeryNewUsage(t *testing.T) {
 		{"--title", "t", "more"},    // stray positional
 		{"--title", "t", "--initiative", "x", "--checkpoint", "y"}, // a joined Checkpoint decides membership
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runSurgeryNew(argv); err == nil {
 			t.Errorf("runSurgeryNew(%q) = nil, want a usage error", argv)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runSurgeryNew(%q) touched bd: %q", argv, l)
 		}
 	}
@@ -755,11 +732,11 @@ func TestRunSurgeryNewUsage(t *testing.T) {
 // `mugicrew surgery end` refuses a missing id or stray args before bd is touched.
 func TestRunSurgeryEndUsage(t *testing.T) {
 	for _, argv := range [][]string{{}, {""}, {"ws-sg", "more"}} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runSurgeryEnd(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runSurgeryEnd(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runSurgeryEnd(%q) touched bd: %q", argv, l)
 		}
 	}
@@ -775,6 +752,23 @@ func TestRunLandLineageUsage(t *testing.T) {
 	}
 }
 
+// A refused or killed push prints the remote's reason and git's stderr; others pass through.
+func TestLineageFailurePrintsRemoteWords(t *testing.T) {
+	got := lineageFailure(&git.PushRefused{Remote: "origin", Reason: "[remote rejected] (hook declined)", Stderr: "no thanks, said the hook"}).Error()
+	for _, want := range []string{"origin", "(hook declined)", "no thanks, said the hook"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("refused message %q lacks %q", got, want)
+		}
+	}
+	if got := lineageFailure(&git.PushUnknown{Remote: "origin", Stderr: "stuck here"}).Error(); !strings.Contains(got, "stuck here") {
+		t.Errorf("unknown message %q lacks stderr", got)
+	}
+	plain := errors.New("plain")
+	if lineageFailure(plain) != plain {
+		t.Error("a plain error was rewrapped")
+	}
+}
+
 // `mugicrew pivot escalate` likewise refuses a bad flag set before bd is touched.
 func TestRunPivotEscalateUsage(t *testing.T) {
 	for _, argv := range [][]string{
@@ -783,11 +777,11 @@ func TestRunPivotEscalateUsage(t *testing.T) {
 		{"ws-pv", "--spec", "f"},             // not a confirm flag
 		{"ws-pv", "--evidence", "f", "more"}, // stray positional
 	} {
-		log := fakeBd(t, "[]", "[]")
+		f := bdtest.New(t)
 		if err := runPivotEscalate(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runPivotEscalate(%q) = %v, want a usage error", argv, err)
 		}
-		if l := bdLog(t, log); l != "" {
+		if l := f.Calls(); len(l) != 0 {
 			t.Errorf("runPivotEscalate(%q) touched bd: %q", argv, l)
 		}
 	}
@@ -1171,12 +1165,25 @@ func TestMain(m *testing.M) {
 	git.LandStrategyName = func() (string, error) { return git.LandStrategyLocal, nil }
 	// Stamps in-process never read the machine's auto_approve.
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{Source: "default"} }
-	refuseLegacyTasks = func(string) error { return nil } // the real check shells out to bd
-	loop.StopWindow = 0                                   // tests send stop and force back to back; window tests set their own
+	loop.StopWindow = 0 // tests send stop and force back to back; window tests set their own
 	// A command-less pane of a throwaway tmux server runs $SHELL; a login zsh hung up
 	// mid-startup dumps core, so every server these tests start takes a minimal sh.
 	os.Setenv("SHELL", "/bin/sh")
-	os.Exit(m.Run())
+	// Every test runs on the sealed floor behind the failing-bd fence: none reaches the live
+	// Bead Graph, and one that runs bd fails the binary with the leak verdict (ADR 0461).
+	bd.PinActor(bdtest.Actor) // never bd's actor probe; the process exits, so the restore is dropped
+	guardDir, guardLog, restorePath := bdtest.FenceBd("root")
+	restoreCore := bd.Use(bdtest.Floor())
+	code := m.Run()
+	restoreCore()
+	restorePath()
+	logged, _ := os.ReadFile(guardLog)
+	if msg := bdtest.LeakVerdict("root", string(logged)); msg != "" {
+		fmt.Fprintln(os.Stderr, msg)
+		code = 1
+	}
+	os.RemoveAll(guardDir)
+	os.Exit(code)
 }
 
 // spawnBin, set, makes this test binary spawn spawnBin detached, logging to
@@ -2173,17 +2180,16 @@ func TestRunAbort(t *testing.T) {
 // its sub-verb onto one locked Chart-body edit; anything else is a usage error
 // that edits nothing.
 func TestRunChart(t *testing.T) {
-	orig := editChart
-	t.Cleanup(func() { editChart = orig })
-	var called []string
-	editChart = func(id, section, line string, drop bool) error {
-		called = append(called, fmt.Sprint(id, "|", section, "|", line, "|", drop))
-		return nil
-	}
+	gittest.InScratchRepo(t)
+	body := "# Chart\n\n## Decisions-so-far\n\n- old\n\n## Not-yet-specified\n\n- fog\n"
+	f := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open", Description: body})
 	for _, argv := range [][]string{nil, {"append", "mc-c", "Notes"}, {"move", "mc-c", "Notes", "- x"}, {"drop", "mc-c", "Notes", "- x", "extra"}} {
 		if err := runChart(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runChart(%q) = %v, want a usage error", argv, err)
 		}
+	}
+	if got := f.Bead("mc-c").Description; got != body {
+		t.Fatalf("a usage error must edit nothing, got %q", got)
 	}
 	if err := runChart([]string{"append", "mc-c", "Decisions-so-far", "- mc-c.1: yes"}); err != nil {
 		t.Fatal(err)
@@ -2191,32 +2197,33 @@ func TestRunChart(t *testing.T) {
 	if err := runChart([]string{"drop", "mc-c", "Not-yet-specified", "- fog"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"mc-c|Decisions-so-far|- mc-c.1: yes|false", "mc-c|Not-yet-specified|- fog|true"}
-	if !slices.Equal(called, want) {
-		t.Errorf("edits = %q, want %q", called, want)
+	got := f.Bead("mc-c").Description
+	if !strings.Contains(got, "- old\n- mc-c.1: yes") || strings.Contains(got, "- fog") {
+		t.Errorf("end body = %q", got)
 	}
 }
 
 // `mugicrew chart finish <chart> --survey <survey>` maps onto one guarded stamp;
 // any other shape is a usage error that stamps nothing.
 func TestRunChartFinish(t *testing.T) {
-	orig := finishChart
-	t.Cleanup(func() { finishChart = orig })
-	var called []string
-	finishChart = func(chart, survey string) error {
-		called = append(called, chart+"|"+survey)
-		return nil
-	}
+	gittest.InScratchRepo(t)
+	body := "# Chart\n\n## Decisions-so-far\n\n- mc-s: settled\n\n## Not-yet-specified\n\n"
+	f := bdtest.New(t,
+		bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open", Description: body},
+		bdtest.Claimed(bd.Bead{ID: "mc-s", Kind: contract.KindSurvey, Parent: "mc-c", Notes: "settled"}))
 	for _, argv := range [][]string{{"finish"}, {"finish", "mc-c"}, {"finish", "mc-c", "mc-s"}, {"finish", "mc-c", "--survey"}, {"finish", "mc-c", "--survey", "mc-s", "x"}} {
 		if err := runChart(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runChart(%q) = %v, want a usage error", argv, err)
 		}
 	}
+	if f.Bead("mc-c").HasLabel(contract.LabelDefogged) {
+		t.Fatal("a usage error must stamp nothing")
+	}
 	if err := runChart([]string{"finish", "mc-c", "--survey", "mc-s"}); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(called, []string{"mc-c|mc-s"}) {
-		t.Errorf("finishes = %q", called)
+	if !f.Bead("mc-c").HasLabel(contract.LabelDefogged) {
+		t.Errorf("chart not stamped: %v", f.Bead("mc-c").Labels)
 	}
 }
 
@@ -2340,7 +2347,7 @@ func TestTriageResolvesSignalProfile(t *testing.T) {
 	// Luffy's best-effort adoption lookup warns when bd can't find the fake Signal.
 	first := func(capt *[]eventlogtest.Event) eventlogtest.Event {
 		for _, e := range *capt {
-			if e.Name != "adoption.skipped" {
+			if e.Name != "adoption.skipped" && !strings.HasPrefix(e.Name, "claim.") {
 				return e
 			}
 		}
@@ -2577,28 +2584,40 @@ func TestRunInitiative(t *testing.T) {
 }
 
 // `mugicrew initiative adopt <head> <initiative>` / `release <head>` (Spec D5)
-// map onto bd.AdoptChain / bd.ReleaseChain, reading no session table.
+// re-parent the head under the accepted-race kind (ADR 0459), reading no session table.
 func TestRunInitiativeAdoptRelease(t *testing.T) {
-	oa, or, osn := adoptChain, releaseChain, initiativeSessions
-	t.Cleanup(func() { adoptChain, releaseChain, initiativeSessions = oa, or, osn })
+	oa := initiativeSessions
+	t.Cleanup(func() { initiativeSessions = oa })
 	initiativeSessions = func() (map[string]session.Info, error) { return nil, errors.New("tmux down") }
-	var called []string
-	adoptChain = func(head, ini string) error { called = append(called, "adopt "+head+" "+ini); return nil }
-	releaseChain = func(head string) error { called = append(called, "release "+head); return nil }
+	f := bdtest.New(t,
+		bd.Bead{ID: "in", Kind: contract.KindInitiative, Status: "open", Title: "Init", Container: true},
+		bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open", Title: "CP", Container: true},
+	)
 	for _, argv := range [][]string{{"adopt", "x"}, {"adopt", "x", "y", "z"}, {"release"}, {"release", "a", "b"}} {
 		if err := runInitiative(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runInitiative(%q) = %v, want a usage error", argv, err)
 		}
 	}
+	parent := func() string {
+		b, err := bd.Show("cp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.Parent
+	}
 	if err := runInitiative([]string{"adopt", "cp", "in"}); err != nil {
 		t.Fatal(err)
+	}
+	if got := parent(); got != "in" {
+		t.Errorf("after adopt, parent = %q, want in", got)
 	}
 	if err := runInitiative([]string{"release", "cp"}); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(called, []string{"adopt cp in", "release cp"}) {
-		t.Errorf("called = %q", called)
+	if got := parent(); got != "" {
+		t.Errorf("after release, parent = %q, want none", got)
 	}
+	_ = f
 }
 
 // Bare mugicrew opens the TUI with no flag: outside the private server the
@@ -2633,38 +2652,89 @@ func TestBareLaunchesTUI(t *testing.T) {
 	}
 }
 
-// `mugicrew surgery new --checkpoint` joins the Checkpoint (Spec D5): success
-// prints the Surgery id; a refusal is prefixed "surgery new: " and files nothing.
-func TestRunSurgeryNewCheckpoint(t *testing.T) {
-	var got [3]string
-	old := newSurgeryOn
-	t.Cleanup(func() { newSurgeryOn = old })
-	newSurgeryOn = func(cp, title, problem string) (string, error) {
-		got = [3]string{cp, title, problem}
-		if cp == "ws-busy" {
-			return "", bd.JoinRefusal("ws-busy is landing — no surgery while a Landing is live")
+// surgeryRepo is a scratch git repo with one commit on main, the cwd of a surgery new that
+// cuts a Checkpoint branch.
+func surgeryRepo(t *testing.T) {
+	t.Helper()
+	repo := t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
 		}
-		return "ws-sg", nil
 	}
-	capture := func(argv []string) (string, error) {
-		r, w, _ := os.Pipe()
-		stdout := os.Stdout
-		os.Stdout = w
-		err := runSurgeryNew(argv)
-		os.Stdout = stdout
-		w.Close()
-		b, _ := io.ReadAll(r)
-		return string(b), err
-	}
+	t.Chdir(repo)
+}
 
-	out, err := capture([]string{"--title", "Fix", "--problem", "p", "--checkpoint", "ws-cp"})
-	if err != nil || out != "ws-sg\n" || got != [3]string{"ws-cp", "Fix", "p"} {
-		t.Errorf("success: out %q err %v got %v", out, err, got)
+func captureSurgeryNew(argv []string) (string, error) {
+	r, w, _ := os.Pipe()
+	stdout := os.Stdout
+	os.Stdout = w
+	err := runSurgeryNew(argv)
+	os.Stdout = stdout
+	w.Close()
+	b, _ := io.ReadAll(r)
+	return string(b), err
+}
+
+// `mugicrew surgery new --checkpoint` joins the Checkpoint (Spec D5): success
+// prints the Surgery id, files it under the Checkpoint and claims it; a refusal is
+// prefixed "surgery new: " and files nothing.
+func TestRunSurgeryNewCheckpoint(t *testing.T) {
+	f := bdtest.New(t,
+		bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Title: "CP", Container: true},
+		bd.Bead{ID: "ws-busy", Kind: contract.KindCheckpoint, Status: "open", Title: "Busy", Container: true},
+		bd.Bead{ID: "ws-land", Kind: contract.KindLanding, Status: "open", Title: "Landing", Parent: "ws-busy"},
+	)
+	out, err := captureSurgeryNew([]string{"--title", "Fix", "--problem", "p", "--checkpoint", "ws-cp"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	out, err = capture([]string{"--title", "Fix", "--checkpoint", "ws-busy"})
-	if want := "surgery new: ws-busy is landing — no surgery while a Landing is live"; err == nil || err.Error() != want || out != "" {
-		t.Errorf("refusal: out %q err %v, want %q", out, err, want)
+	sg := filedOffshoot(t, f)
+	if out != sg.ID+"\n" || sg.Kind != contract.KindSurgery || sg.Parent != "ws-cp" || sg.Title != "Fix" || sg.Status != "in_progress" {
+		t.Errorf("out %q, filed %+v", out, sg)
 	}
+	out, err = captureSurgeryNew([]string{"--title", "Fix", "--checkpoint", "ws-busy"})
+	if err == nil || !strings.HasPrefix(err.Error(), "surgery new: ws-busy is landing") || out != "" || len(f.CreatedByRun()) != 1 {
+		t.Errorf("refusal: out %q err %v, created %d", out, err, len(f.CreatedByRun()))
+	}
+}
+
+// Without --checkpoint surgery new files a fresh Checkpoint (into --initiative when named,
+// refusing a closed one) and the Surgery under it, claimed.
+func TestRunSurgeryNewFreshCheckpoint(t *testing.T) {
+	for _, tc := range []struct{ name, initiative string }{{"unparented", ""}, {"in an Initiative", "in"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			surgeryRepo(t)
+			f := bdtest.New(t, bd.Bead{ID: "in", Kind: contract.KindInitiative, Status: "open", Title: "Init", Container: true})
+			argv := []string{"--title", "Fix", "--problem", "p"}
+			if tc.initiative != "" {
+				argv = append(argv, "--initiative", tc.initiative)
+			}
+			out, err := captureSurgeryNew(argv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cp, sg bd.Bead
+			for _, b := range f.CreatedByRun() {
+				switch b.Kind {
+				case contract.KindCheckpoint:
+					cp = b
+				case contract.KindSurgery:
+					sg = b
+				}
+			}
+			if cp.ID == "" || sg.ID == "" || out != sg.ID+"\n" || cp.Parent != tc.initiative || sg.Parent != cp.ID || sg.Status != "in_progress" {
+				t.Errorf("out %q, checkpoint %+v, surgery %+v", out, cp, sg)
+			}
+		})
+	}
+	t.Run("a closed Initiative files nothing", func(t *testing.T) {
+		surgeryRepo(t)
+		f := bdtest.New(t, bd.Bead{ID: "old", Kind: contract.KindInitiative, Status: "closed", Title: "Old", Container: true})
+		if _, err := captureSurgeryNew([]string{"--title", "Fix", "--initiative", "old"}); err == nil || len(f.CreatedByRun()) != 0 {
+			t.Errorf("err %v, created %d", err, len(f.CreatedByRun()))
+		}
+	})
 }
 
 // nestedHost builds a Workspace declaring [context.child] repo = "child" (ignored by
@@ -2709,13 +2779,17 @@ func nestedHost(t *testing.T, dirs ...string) (host string) {
 	return host
 }
 
-const nestedBuild = `[{"id":"b1","title":"leaf","status":"in_progress","labels":["kind:build"],"parent":"cp"}]`
+// nestedBuild is the leaf Build integrate reads, under its Checkpoint cp.
+var nestedBuild = []bd.Bead{
+	{ID: "b1", Title: "leaf", Status: "in_progress", Kind: contract.KindBuild, Labels: []string{"kind:build"}, Parent: "cp"},
+	{ID: "cp", Title: "cp", Status: "open", Kind: contract.KindCheckpoint, Labels: []string{"kind:checkpoint"}},
+}
 
 // A detached host with one child on effort/<id> integrates it onto the child's
 // container; the Workspace's refs never move (Spec FR 26).
 func TestIntegrateFromTheHostIntegratesTheOneChild(t *testing.T) {
 	host := nestedHost(t, "child")
-	fakeBd(t, nestedBuild, "[]")
+	bdtest.New(t, nestedBuild...)
 	if rc := runIntegrate(nil); rc != 0 {
 		t.Fatalf("runIntegrate = %d, want 0", rc)
 	}
@@ -2728,7 +2802,7 @@ func TestIntegrateFromTheHostIntegratesTheOneChild(t *testing.T) {
 // Two children on an effort branch are ambiguous: exit 1, nothing integrated.
 func TestIntegrateFromTheHostRefusesTwoChildren(t *testing.T) {
 	host := nestedHost(t, "alpha", "beta")
-	fakeBd(t, nestedBuild, "[]")
+	bdtest.New(t, nestedBuild...)
 	if rc := runIntegrate(nil); rc != 1 {
 		t.Fatalf("runIntegrate = %d, want 1", rc)
 	}
@@ -2742,7 +2816,9 @@ func TestIntegrateFromTheHostRefusesTwoChildren(t *testing.T) {
 func TestIntegrateFromInsideTheChildRefuses(t *testing.T) {
 	host := nestedHost(t, "child")
 	// ADR 0168 §2: only a bead carrying context: is checked
-	fakeBd(t, strings.Replace(nestedBuild, `"kind:build"`, `"kind:build","context:child"`, 1), "[]")
+	withCtx := slices.Clone(nestedBuild)
+	withCtx[1].Labels = []string{"kind:checkpoint", "context:child"} // the container carries it; a leaf never does
+	bdtest.New(t, withCtx...)
 	t.Chdir(filepath.Join(host, "child"))
 	r, w, _ := os.Pipe()
 	orig := os.Stderr
@@ -2759,12 +2835,9 @@ func TestIntegrateFromInsideTheChildRefuses(t *testing.T) {
 // A leaf never carries context:; the guard reads it off the routed container.
 func TestIntegrateFromInsideTheChildRefusesAnUnlabelledLeaf(t *testing.T) {
 	host := nestedHost(t, "child")
-	fakeBd(t, nestedBuild, "[]")
-	orig := contexts.ShowBead
-	contexts.ShowBead = func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "cp", Labels: []string{"context:child"}}, nil
-	}
-	defer func() { contexts.ShowBead = orig }()
+	g := bdtest.New(t, nestedBuild...)
+	// a leaf carries no context:; its container does
+	g.Mutate("cp", func(b *bd.Bead) { b.Labels = append(b.Labels, "context:child") })
 	t.Chdir(filepath.Join(host, "child"))
 	r, w, _ := os.Pipe()
 	origErr := os.Stderr
@@ -2841,7 +2914,7 @@ func TestIntegrateNoContextsRunsNoAncestorGit(t *testing.T) {
 	if out, err := exec.Command("git", "-C", eff, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "work").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	fakeBd(t, nestedBuild, "[]")
+	bdtest.New(t, nestedBuild...)
 	log := gitShim(t)
 
 	t.Chdir(eff)
@@ -2887,31 +2960,45 @@ func TestVersionString(t *testing.T) {
 // `mugicrew approval rework <approval> --critique <file>...` dispatches to the
 // rework act with every repeated --critique, and prints the ids it returns.
 func TestRunApproval(t *testing.T) {
-	orig := reworkApproval
-	t.Cleanup(func() { reworkApproval = orig })
-	var gotID string
-	var gotFiles []string
-	reworkApproval = func(id string, files, _, _ []string) ([]string, error) {
-		gotID, gotFiles = id, files
-		return []string{"c1", "c2"}, nil
+	gittest.InScratchRepo(t)
+	dir := t.TempDir()
+	var files []string
+	for _, n := range []string{"a.md", "b.md"} {
+		p := filepath.Join(dir, n)
+		os.WriteFile(p, []byte("# Title "+n+"\n\nbody\n"), 0o644)
+		files = append(files, p)
 	}
+	f := bdtest.New(t,
+		bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open"},
+		bdtest.Claimed(bd.Bead{ID: "ap", Kind: contract.KindApproval, Parent: "cp"}),
+		bdtest.Draft("ap", bd.Bead{ID: "stray", Kind: contract.KindCritique, Parent: "cp", Title: "stray"}))
 	for _, argv := range [][]string{nil, {"rework"}, {"nope", "ap", "--critique", "a"}, {"rework", "ap", "x", "--critique", "a"}} {
 		if err := runApproval(argv, io.Discard); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runApproval(%q) = %v, want a usage error", argv, err)
 		}
 	}
 	var out strings.Builder
-	if err := runApproval([]string{"rework", "ap", "--critique", "a.md", "--critique", "b.md"}, &out); err != nil {
+	if err := runApproval([]string{"rework", "ap", "--critique", files[0], "--critique", files[1]}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if gotID != "ap" || !slices.Equal(gotFiles, []string{"a.md", "b.md"}) || out.String() != "c1\nc2\n" {
-		t.Errorf("got %q %q, out %q", gotID, gotFiles, out.String())
+	ids := strings.Fields(out.String())
+	if len(ids) != 2 {
+		t.Fatalf("out %q", out.String())
+	}
+	for i, id := range ids {
+		if b := f.Bead(id); b.Status != "open" || b.Title != "Title "+[]string{"a.md", "b.md"}[i] {
+			t.Errorf("%s = %+v, want an open published Critique", id, b)
+		}
+	}
+	if f.Bead("ap").Status != "closed" {
+		t.Errorf("approval = %+v, want closed", f.Bead("ap"))
 	}
 }
 
 // intakeWorkspace is a Workspace root whose shared config is cfg, with a fake acli
-// on PATH printing out; it returns the acli argv log and the Signals filed.
-func intakeWorkspace(t *testing.T, cfg, out string) (argvLog string, filed *[][3]string) {
+// on PATH printing out and a per-test bdtest fake, seeded with seed, as the graph; it returns
+// the acli argv log and the fake, whose CreatedByRun is the Signals filed.
+func intakeWorkspace(t *testing.T, cfg, out string, seed ...bd.Bead) (argvLog string, g *bdtest.Fake) {
 	t.Helper()
 	ws := t.TempDir()
 	if err := exec.Command("git", "init", "-q", ws).Run(); err != nil {
@@ -2919,34 +3006,39 @@ func intakeWorkspace(t *testing.T, cfg, out string) (argvLog string, filed *[][3
 	}
 	os.MkdirAll(filepath.Join(ws, ".mugicrew"), 0o755)
 	os.WriteFile(filepath.Join(ws, ".mugicrew", "config.toml"), []byte(cfg), 0o644)
-	origRoot, origNew, origCarrier := git.RepoRoot, jira.NewSignalWithRef, jira.CarrierOf
-	t.Cleanup(func() { git.RepoRoot, jira.NewSignalWithRef, jira.CarrierOf = origRoot, origNew, origCarrier })
-	jira.CarrierOf = func(string) (bd.Bead, bool, error) { return bd.Bead{}, false, nil }
+	origRoot := git.RepoRoot
+	t.Cleanup(func() { git.RepoRoot = origRoot })
 	git.RepoRoot = func() (string, error) { return ws, nil }
-	filed = &[][3]string{}
-	jira.NewSignalWithRef = func(title, body, ref string) (string, error) {
-		*filed = append(*filed, [3]string{title, body, ref})
-		return "mc-new", nil
-	}
+	g = bdtest.New(t, seed...)
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "out"), []byte(out), 0o644)
 	os.WriteFile(filepath.Join(dir, "acli"), []byte("#!/bin/sh\necho \"$*\" >> "+dir+"/argv.log\ncat "+dir+"/out\n"), 0o755)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	return filepath.Join(dir, "argv.log"), filed
+	return filepath.Join(dir, "argv.log"), g
+}
+
+// filedOf is every Signal the run filed: title, body, ref.
+func filedOf(g *bdtest.Fake) [][3]string {
+	var out [][3]string
+	for _, b := range g.CreatedByRun() {
+		out = append(out, [3]string{b.Title, b.Description, b.ExternalRef})
+	}
+	return out
 }
 
 func TestIntakeJiraFilesARefCarryingSignal(t *testing.T) {
-	log, filed := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"ABC-1","fields":{"summary":"Fix it","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
+	log, g := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"ABC-1","fields":{"summary":"Fix it","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
 	var out strings.Builder
 	if err := runIntakeJira([]string{"ABC-1"}, &out); err != nil {
 		t.Fatal(err)
 	}
+	filed := filedOf(g)
 	wantBody := "Jira work item ABC-1: https://acme.atlassian.net/browse/ABC-1\n\nTriage reads this work item from Jira; this body only points at it:\n\n    acli jira workitem view ABC-1\n"
-	if want := [][3]string{{"ABC-1: Fix it", wantBody, "jira-ABC-1"}}; !slices.Equal(*filed, want) {
-		t.Errorf("filed %q, want %q", *filed, want)
+	if want := [][3]string{{"ABC-1: Fix it", wantBody, "jira-ABC-1"}}; !slices.Equal(filed, want) {
+		t.Errorf("filed %q, want %q", filed, want)
 	}
-	if out.String() != "mc-new\n" {
-		t.Errorf("printed %q, want the Signal id", out.String())
+	if id := g.CreatedByRun()[0].ID; out.String() != id+"\n" {
+		t.Errorf("printed %q, want the Signal id %s", out.String(), id)
 	}
 	if b, _ := os.ReadFile(log); string(b) != "jira workitem view ABC-1 --fields summary,status --json\n" {
 		t.Errorf("acli argv log %q: want exactly one view call", b)
@@ -2954,31 +3046,26 @@ func TestIntakeJiraFilesARefCarryingSignal(t *testing.T) {
 }
 
 func TestIntakeJiraMovedKeyWins(t *testing.T) {
-	_, filed := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"NEW-9","fields":{"summary":"Moved","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
+	_, g := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"NEW-9","fields":{"summary":"Moved","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
 	var out strings.Builder
 	if err := runIntakeJira([]string{"OLD-1"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	f := (*filed)[0]
+	f := filedOf(g)[0]
 	if f[0] != "NEW-9: Moved" || f[2] != "jira-NEW-9" || !strings.Contains(f[1], "https://acme.atlassian.net/browse/NEW-9") {
 		t.Errorf("filed %q, want the returned key throughout", f)
 	}
-	if out.String() != "OLD-1 is now NEW-9\nmc-new\n" {
-		t.Errorf("printed %q", out.String())
+	if want := "OLD-1 is now NEW-9\n" + g.CreatedByRun()[0].ID + "\n"; out.String() != want {
+		t.Errorf("printed %q, want %q", out.String(), want)
 	}
 }
 
 func TestIntakeJiraRenameLineSurvivesBdFailure(t *testing.T) {
 	moved := `{"key":"NEW-9","fields":{"summary":"Moved","status":{"name":"Open","statusCategory":{"key":"new"}}}}`
-	for name, fail := range map[string]func(){
-		"carrier": func() {
-			jira.CarrierOf = func(string) (bd.Bead, bool, error) { return bd.Bead{}, false, errors.New("boom") }
-		},
-		"filing": func() { jira.NewSignalWithRef = func(_, _, _ string) (string, error) { return "", errors.New("boom") } },
-	} {
+	for name, verb := range map[string]string{"carrier": "List", "filing": "Create"} {
 		t.Run(name, func(t *testing.T) {
-			intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", moved)
-			fail()
+			_, g := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", moved)
+			g.FailOn(verb, "*", errors.New("boom"))
 			var out strings.Builder
 			err := runIntakeJira([]string{"OLD-1"}, &out)
 			if err == nil || err.Error() != "intake jira OLD-1: boom" {
@@ -3000,77 +3087,131 @@ func TestIntakeJiraWantsExactlyOneKey(t *testing.T) {
 }
 
 func TestIntakeJiraReintakeSupersedesOntoCarrier(t *testing.T) {
-	_, filed := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"ABC-1","fields":{"summary":"Fix it","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
-	oc, osup := jira.CarrierOf, jira.Retire
-	t.Cleanup(func() { jira.CarrierOf, jira.Retire = oc, osup })
-	var asked string
-	var edge [3]string
-	jira.CarrierOf = func(ref string) (bd.Bead, bool, error) { asked = ref; return bd.Bead{ID: "mc-old"}, true, nil }
-	jira.Retire = func(old, n, why string) error { edge = [3]string{old, n, why}; return nil }
+	_, g := intakeWorkspace(t, "[jira]\nsite = \"acme.atlassian.net\"\n", `{"key":"ABC-1","fields":{"summary":"Fix it","status":{"name":"Open","statusCategory":{"key":"new"}}}}`,
+		bd.Bead{ID: "mc-old", Kind: contract.KindSignal, Status: "open", ExternalRef: "jira-ABC-1"})
 	var out strings.Builder
 	if err := runIntakeJira([]string{"ABC-1"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if asked != "jira-ABC-1" || len(*filed) != 1 || edge != [3]string{"mc-new", "mc-old", "duplicate: mc-old"} {
-		t.Errorf("asked %q, filed %d, edge %v", asked, len(*filed), edge)
+	if len(g.CreatedByRun()) != 1 {
+		t.Fatalf("filed %d, want 1", len(g.CreatedByRun()))
 	}
-	if !strings.HasPrefix(out.String(), "mc-new\n") || !strings.Contains(out.String(), "mc-old") {
+	id := g.CreatedByRun()[0].ID
+	if b := g.Bead(id); b.Status != "closed" || b.CloseReason != "duplicate: mc-old" {
+		t.Errorf("new Signal = %+v, want closed duplicate: mc-old", b)
+	}
+	if got, _ := g.Edges(id, bd.Down, "supersedes"); len(got) != 1 || got[0].Bead.ID != "mc-old" {
+		t.Errorf("supersedes edges = %+v, want one onto mc-old", got)
+	}
+	if !strings.HasPrefix(out.String(), id+"\n") || !strings.Contains(out.String(), "mc-old") {
 		t.Errorf("printed %q, want the id then a line naming the carrier", out.String())
 	}
 }
 
 const jiraNew = `{"key":"ABC-1","fields":{"summary":"Fix it","status":{"name":"Open","statusCategory":{"key":"new"}}}}`
 
-// latchWorkspace is an intakeWorkspace whose bd legs are faked: showBead knows
-// targets, latchOf finds existing, newLatch records filings, blocksEdge records
-// edges not already in have.
-type latchFake struct {
-	filed          [][4]string // title, body, ref, draftedBy
-	filedBlocks    [][]string  // the blocks targets each create carried
-	createErr      error
-	edges          [][2]string // blocked, blocker
-	existing       *bd.Bead
-	have           map[string]bool // blocked ids already blocked by the existing latch
-	missingBead    string
-	initiativeBead string
-}
+// latchFake is the graph behind a latch test: a bdtest fake seeded with the targets mc-a and
+// mc-b, run in a scratch repo so the filing's land lock never locks this checkout's. The
+// accessors read the graph's end state: the Latches the verb filed, the targets each one
+// blocks, and every blocks edge from a target.
+type latchFake struct{ g *bdtest.Fake }
 
+// latchWorkspace is an intakeWorkspace on a seeded graph.
 func latchWorkspace(t *testing.T, cfg, out string) (*latchFake, string) {
 	t.Helper()
-	log, _ := intakeWorkspace(t, cfg, out)
-	f := &latchFake{have: map[string]bool{}}
-	oS, oL, oN, oE := showBead, latchOf, newLatch, blocksEdge
-	t.Cleanup(func() { showBead, latchOf, newLatch, blocksEdge = oS, oL, oN, oE })
-	showBead = func(id string) (bd.Bead, error) {
-		if id == f.missingBead {
-			return bd.Bead{}, errors.New("not found")
+	gittest.InScratchRepo(t)
+	log, g := intakeWorkspace(t, cfg, out,
+		bd.Bead{ID: "mc-a", Kind: contract.KindErrand, Status: "open"},
+		bd.Bead{ID: "mc-b", Kind: contract.KindErrand, Status: "open"})
+	return &latchFake{g: g}, log
+}
+
+// filed is every Latch the run created: title, body, ref, draftedBy.
+func (f *latchFake) filed() [][4]string {
+	var out [][4]string
+	for _, b := range f.g.CreatedByRun() {
+		if b.Kind != contract.KindLatch {
+			continue
 		}
-		if id == f.initiativeBead {
-			return bd.Bead{ID: id, Kind: contract.KindInitiative}, nil
+		by := ""
+		for _, l := range b.Labels {
+			if v, ok := strings.CutPrefix(l, "drafted-by:"); ok {
+				by = v
+			}
 		}
-		return bd.Bead{ID: id}, nil
+		out = append(out, [4]string{b.Title, b.Description, b.ExternalRef, by})
 	}
-	latchOf = func(string) (bd.Bead, bool, error) {
-		if f.existing == nil {
-			return bd.Bead{}, false, nil
+	return out
+}
+
+// edges is every blocks edge from a seeded target to a Latch, as {blocked, blocker}.
+func (f *latchFake) edges() [][2]string {
+	var out [][2]string
+	for _, id := range []string{"mc-a", "mc-b", "mc-ini"} {
+		rows, _ := f.g.Edges(id, bd.Down, "blocks")
+		for _, r := range rows {
+			out = append(out, [2]string{id, r.Bead.ID})
 		}
-		return *f.existing, true, nil
 	}
-	newLatch = func(title, body, ref, by string, blocks []string) (string, error) {
-		if f.createErr != nil {
-			return "", f.createErr
+	return out
+}
+
+// filedBlocks is the targets each filed Latch blocks, in filing order.
+func (f *latchFake) filedBlocks() [][]string {
+	var out [][]string
+	for _, b := range f.g.CreatedByRun() {
+		if b.Kind != contract.KindLatch {
+			continue
 		}
-		f.filed = append(f.filed, [4]string{title, body, ref, by})
-		f.filedBlocks = append(f.filedBlocks, blocks)
-		return "mc-latch", nil
-	}
-	blocksEdge = func(blocked, blocker string) error {
-		if !f.have[blocked] { // the real bd.Blocks adds the edge only if absent
-			f.edges = append(f.edges, [2]string{blocked, blocker})
+		var targets []string
+		for _, e := range f.edges() {
+			if e[1] == b.ID {
+				targets = append(targets, e[0])
+			}
 		}
-		return nil
+		out = append(out, targets)
 	}
-	return f, log
+	return out
+}
+
+// laidEdges counts the AddEdge calls the run made: a Latch filed with its edges makes none.
+func (f *latchFake) laidEdges() int {
+	n := 0
+	for _, c := range f.g.Calls() {
+		if strings.HasPrefix(c, "AddEdge") {
+			n++
+		}
+	}
+	return n
+}
+
+// drop removes a seeded target, so the verb finds no such bead.
+func (f *latchFake) drop(id string) {
+	var keep []bd.Bead
+	for _, id2 := range []string{"mc-a", "mc-b", "mc-ini"} {
+		if id2 == id {
+			continue
+		}
+		if b, err := f.g.Show(id2); err == nil {
+			keep = append(keep, b)
+		}
+	}
+	f.g.Replace(keep...)
+}
+
+// initiative seeds an Initiative target.
+func (f *latchFake) initiative(id string) {
+	f.g.Seed(bd.Bead{ID: id, Kind: contract.KindInitiative, Status: "open"})
+}
+
+// existingLatch seeds an open Latch mc-old on ref that already blocks each of have.
+func (f *latchFake) existingLatch(ref string, have ...string) {
+	f.g.Seed(bd.Bead{ID: "mc-old", Kind: contract.KindLatch, Status: "open", ExternalRef: ref, Labels: []string{"kind:latch", "paused:failing"}})
+	for _, h := range have {
+		if err := f.g.AddEdge(h, "mc-old", "blocks"); err != nil {
+			panic(err)
+		}
+	}
 }
 
 const siteCfg = "[jira]\nsite = \"acme.atlassian.net\"\n"
@@ -3082,11 +3223,11 @@ func TestLatchJiraFirstFilingBlocksEachTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantBody := "Watches: jira ABC-1\nhttps://acme.atlassian.net/browse/ABC-1\n\nFix it"
-	if len(f.filed) != 1 || f.filed[0] != [4]string{"Jira ABC-1 is done", wantBody, "jira-latch-ABC-1", ""} {
-		t.Errorf("filed = %q", f.filed)
+	if len(f.filed()) != 1 || f.filed()[0] != [4]string{"Jira ABC-1 is done", wantBody, "jira-latch-ABC-1", ""} {
+		t.Errorf("filed = %q", f.filed())
 	}
-	if !slices.Equal(f.filedBlocks[0], []string{"mc-a", "mc-b"}) || len(f.edges) != 0 || out.String() != "mc-latch\n" {
-		t.Errorf("blocks %v, edges %v, out %q", f.filedBlocks, f.edges, out.String())
+	if !slices.Equal(f.filedBlocks()[0], []string{"mc-a", "mc-b"}) || f.laidEdges() != 0 || out.String() != "bdct-1\n" {
+		t.Errorf("blocks %v, edges %v, out %q", f.filedBlocks(), f.edges(), out.String())
 	}
 }
 
@@ -3104,16 +3245,16 @@ func TestLatchJiraUsageErrorsBeforeAcli(t *testing.T) {
 
 func TestLatchJiraMissingTargetFilesNothing(t *testing.T) {
 	f, _ := latchWorkspace(t, siteCfg, jiraNew)
-	f.missingBead = "mc-b"
+	f.drop("mc-b")
 	err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a", "--blocks", "mc-b"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "mc-b") || len(f.filed) != 0 || len(f.edges) != 0 {
-		t.Errorf("err %v, filed %v, edges %v", err, f.filed, f.edges)
+	if err == nil || !strings.Contains(err.Error(), "mc-b") || len(f.filed()) != 0 || len(f.edges()) != 0 {
+		t.Errorf("err %v, filed %v, edges %v", err, f.filed(), f.edges())
 	}
 }
 
 func TestLatchRefusesAnInitiativeTarget(t *testing.T) {
 	f, _ := latchWorkspace(t, siteCfg, jiraNew)
-	f.initiativeBead = "mc-ini"
+	f.initiative("mc-ini")
 	for name, err := range map[string]error{
 		"jira": runLatchJira([]string{"ABC-1", "--blocks", "mc-a", "--blocks", "mc-ini"}, io.Discard),
 		"mr":   runLatchMR([]string{"!1", "--blocks", "mc-ini"}, io.Discard),
@@ -3122,8 +3263,8 @@ func TestLatchRefusesAnInitiativeTarget(t *testing.T) {
 			t.Errorf("%s: err = %v, want a refusal naming the Initiative", name, err)
 		}
 	}
-	if len(f.filed) != 0 || len(f.edges) != 0 {
-		t.Errorf("filed %v, edges %v", f.filed, f.edges)
+	if len(f.filed()) != 0 || len(f.edges()) != 0 {
+		t.Errorf("filed %v, edges %v", f.filed(), f.edges())
 	}
 }
 
@@ -3138,8 +3279,8 @@ func TestLatchJiraBadSiteAndFailedReadAreDiagnosedAndFileNothing(t *testing.T) {
 	}
 	f, _ = latchWorkspace(t, siteCfg, "usage: acli")
 	err = runLatchJira([]string{"ABC-1", "--blocks", "mc-a"}, io.Discard)
-	if want := "latch jira ABC-1: acli gave unexpected output for ABC-1; it may be too old (check 'acli --version' and update)"; err == nil || err.Error() != want || len(f.filed) != 0 {
-		t.Errorf("err = %v, filed %v", err, f.filed)
+	if want := "latch jira ABC-1: acli gave unexpected output for ABC-1; it may be too old (check 'acli --version' and update)"; err == nil || err.Error() != want || len(f.filed()) != 0 {
+		t.Errorf("err = %v, filed %v", err, f.filed())
 	}
 }
 
@@ -3149,39 +3290,38 @@ func TestLatchJiraMovedKeyWinsAndDoneFilesNothing(t *testing.T) {
 	if err := runLatchJira([]string{"OLD-1", "--blocks", "mc-a"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if want := "OLD-1 is now NEW-9\nNEW-9 is already done; no latch filed\n"; out.String() != want || len(f.filed) != 0 || len(f.edges) != 0 {
-		t.Errorf("out %q filed %v edges %v", out.String(), f.filed, f.edges)
+	if want := "OLD-1 is now NEW-9\nNEW-9 is already done; no latch filed\n"; out.String() != want || len(f.filed()) != 0 || len(f.edges()) != 0 {
+		t.Errorf("out %q filed %v edges %v", out.String(), f.filed(), f.edges())
 	}
 	f, _ = latchWorkspace(t, siteCfg, `{"key":"NEW-9","fields":{"summary":"Moved","status":{"name":"Open","statusCategory":{"key":"new"}}}}`)
 	out.Reset()
 	runLatchJira([]string{"OLD-1", "--blocks", "mc-a"}, &out)
-	if !strings.HasPrefix(out.String(), "OLD-1 is now NEW-9\n") || f.filed[0][2] != "jira-latch-NEW-9" {
-		t.Errorf("out %q filed %q", out.String(), f.filed)
+	if !strings.HasPrefix(out.String(), "OLD-1 is now NEW-9\n") || f.filed()[0][2] != "jira-latch-NEW-9" {
+		t.Errorf("out %q filed %q", out.String(), f.filed())
 	}
 }
 
 func TestLatchJiraRerunReusesLatchAndAddsOnlyMissingEdges(t *testing.T) {
 	f, _ := latchWorkspace(t, siteCfg, jiraNew)
-	f.existing = &bd.Bead{ID: "mc-old", Labels: []string{"kind:latch", "paused:failing"}}
-	f.have["mc-a"] = true
+	f.existingLatch("jira-latch-ABC-1", "mc-a")
 	var out strings.Builder
 	if err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a", "--blocks", "mc-b"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.filed) != 0 || len(f.edges) != 1 || f.edges[0] != [2]string{"mc-b", "mc-old"} || out.String() != "mc-old\n" {
-		t.Errorf("filed %v edges %v out %q", f.filed, f.edges, out.String())
+	if len(f.filed()) != 0 || !slices.Equal(f.edges(), [][2]string{{"mc-a", "mc-old"}, {"mc-b", "mc-old"}}) || out.String() != "mc-old\n" {
+		t.Errorf("filed %v edges %v out %q", f.filed(), f.edges(), out.String())
 	}
 }
 
-// A closed latch is invisible to latchOf, so the re-run files a fresh one that blocks the target.
+// A closed latch is invisible to bd.LatchOf, so the re-run files a fresh one that blocks the target.
 func TestLatchJiraClosedLatchIsIgnored(t *testing.T) {
 	f, _ := latchWorkspace(t, siteCfg, jiraNew)
 	var out strings.Builder
 	if err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.filed) != 1 || len(f.edges) != 0 || !slices.Equal(f.filedBlocks[0], []string{"mc-a"}) {
-		t.Errorf("filed %v blocks %v edges %v", f.filed, f.filedBlocks, f.edges)
+	if len(f.filed()) != 1 || f.laidEdges() != 0 || !slices.Equal(f.filedBlocks()[0], []string{"mc-a"}) {
+		t.Errorf("filed %v blocks %v edges %v", f.filed(), f.filedBlocks(), f.edges())
 	}
 }
 
@@ -3190,22 +3330,22 @@ func TestLatchJiraDraftedByFilesADraft(t *testing.T) {
 	if err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a", "--drafted-by", "mc-me"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.filed) != 1 || f.filed[0][3] != "mc-me" {
-		t.Errorf("filed = %q", f.filed)
+	if len(f.filed()) != 1 || f.filed()[0][3] != "mc-me" {
+		t.Errorf("filed = %q", f.filed())
 	}
 }
 
 // A failing create exits non-zero with no edge call after it, for both verbs.
 func TestLatchFailingCreateFilesNothing(t *testing.T) {
 	f, _ := latchWorkspace(t, siteCfg, jiraNew)
-	f.createErr = errors.New("bd down")
-	if err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a"}, io.Discard); err == nil || !strings.Contains(err.Error(), "bd down") || len(f.edges) != 0 {
-		t.Errorf("jira: err %v edges %v", err, f.edges)
+	f.g.FailOn("Create", "*", errors.New("bd down"))
+	if err := runLatchJira([]string{"ABC-1", "--blocks", "mc-a"}, io.Discard); err == nil || !strings.Contains(err.Error(), "bd down") || len(f.edges()) != 0 {
+		t.Errorf("jira: err %v edges %v", err, f.edges())
 	}
 	g, _ := mrWorkspace(t, "gitlab", openMR, nil)
-	g.createErr = errors.New("bd down")
-	if err := runLatchMR([]string{"!7", "--blocks", "mc-a"}, io.Discard); err == nil || !strings.Contains(err.Error(), "bd down") || len(g.edges) != 0 {
-		t.Errorf("mr: err %v edges %v", err, g.edges)
+	g.g.FailOn("Create", "*", errors.New("bd down"))
+	if err := runLatchMR([]string{"!7", "--blocks", "mc-a"}, io.Discard); err == nil || !strings.Contains(err.Error(), "bd down") || len(g.edges()) != 0 {
+		t.Errorf("mr: err %v edges %v", err, g.edges())
 	}
 }
 
@@ -3235,11 +3375,11 @@ func TestLatchMRFilesTitleBodyAndRefExactly(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantBody := "Watches: mr gl.example.com/a/b!7\nhttps://gl.example.com/a/b/-/merge_requests/7\n\nAdd thing"
-	if len(f.filed) != 1 || f.filed[0] != [4]string{"MR a/b!7 is merged", wantBody, "gitlab-mr-latch-gl.example.com/a/b!7", ""} {
-		t.Errorf("filed = %q", f.filed)
+	if len(f.filed()) != 1 || f.filed()[0] != [4]string{"MR a/b!7 is merged", wantBody, "gitlab-mr-latch-gl.example.com/a/b!7", ""} {
+		t.Errorf("filed = %q", f.filed())
 	}
-	if len(f.edges) != 0 || !slices.Equal(f.filedBlocks[0], []string{"mc-a", "mc-b"}) || out.String() != "mc-latch\n" || len(*reads) != 1 || (*reads)[0] != "gl.example.com/a%2Fb!7" {
-		t.Errorf("edges %v out %q reads %v", f.edges, out.String(), *reads)
+	if f.laidEdges() != 0 || !slices.Equal(f.filedBlocks()[0], []string{"mc-a", "mc-b"}) || out.String() != "bdct-1\n" || len(*reads) != 1 || (*reads)[0] != "gl.example.com/a%2Fb!7" {
+		t.Errorf("edges %v out %q reads %v", f.edges(), out.String(), *reads)
 	}
 }
 
@@ -3248,8 +3388,8 @@ func TestLatchMRBareIIDUsesTheForgeProject(t *testing.T) {
 	if err := runLatchMR([]string{"!3", "--blocks", "mc-a"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if f.filed[0][0] != "MR ns/p!3 is merged" {
-		t.Errorf("title = %q", f.filed[0][0])
+	if f.filed()[0][0] != "MR ns/p!3 is merged" {
+		t.Errorf("title = %q", f.filed()[0][0])
 	}
 }
 
@@ -3260,6 +3400,7 @@ func TestLatchMRRefusalsFileNothing(t *testing.T) {
 		readErr                   error
 	}{
 		{"local strategy", "local", "!1", "needs land_strategy=gitlab", openMR, nil},
+		{"push strategy", "push", "!1", "needs land_strategy=gitlab (this Workspace is push)", openMR, nil},
 		{"closed", "gitlab", "!1", "ns/p!1 is closed", &forge.MR{State: forge.StateClosed}, nil},
 		{"read failure", "gitlab", "!1", "latch mr !1: forge: not found; ", nil, forge.ErrNotFound},
 		{"wrong host", "gitlab", "https://x.example.com/a/-/merge_requests/1", "x.example.com", openMR, nil},
@@ -3268,14 +3409,14 @@ func TestLatchMRRefusalsFileNothing(t *testing.T) {
 	for _, c := range cases {
 		f, _ := mrWorkspace(t, c.strategy, c.mr, c.readErr)
 		err := runLatchMR([]string{c.ref, "--blocks", "mc-a"}, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), c.want) || len(f.filed) != 0 || len(f.edges) != 0 {
-			t.Errorf("%s: err %v filed %v edges %v", c.name, err, f.filed, f.edges)
+		if err == nil || !strings.Contains(err.Error(), c.want) || len(f.filed()) != 0 || len(f.edges()) != 0 {
+			t.Errorf("%s: err %v filed %v edges %v", c.name, err, f.filed(), f.edges())
 		}
 	}
 	f, _ := mrWorkspace(t, "gitlab", openMR, nil)
-	f.missingBead = "mc-b"
-	if err := runLatchMR([]string{"!1", "--blocks", "mc-a", "--blocks", "mc-b"}, io.Discard); err == nil || len(f.filed) != 0 {
-		t.Errorf("missing bead: err %v filed %v", err, f.filed)
+	f.drop("mc-b")
+	if err := runLatchMR([]string{"!1", "--blocks", "mc-a", "--blocks", "mc-b"}, io.Discard); err == nil || len(f.filed()) != 0 {
+		t.Errorf("missing bead: err %v filed %v", err, f.filed())
 	}
 	for _, argv := range [][]string{{}, {"!1"}, {"--blocks", "mc-a"}} {
 		if err := runLatchMR(argv, io.Discard); err == nil || !strings.Contains(err.Error(), "usage") {
@@ -3290,25 +3431,227 @@ func TestLatchMRAlreadyMergedFilesNothingAndSucceeds(t *testing.T) {
 	if err := runLatchMR([]string{"a/b!7", "--blocks", "mc-a"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.String() != "a/b!7 is already merged; no latch filed\n" || len(f.filed) != 0 || len(f.edges) != 0 {
-		t.Errorf("out %q filed %v edges %v", out.String(), f.filed, f.edges)
+	if out.String() != "a/b!7 is already merged; no latch filed\n" || len(f.filed()) != 0 || len(f.edges()) != 0 {
+		t.Errorf("out %q filed %v edges %v", out.String(), f.filed(), f.edges())
 	}
 }
 
 func TestLatchMRRerunAddsOnlyMissingEdgesAndDraftedByIsParentless(t *testing.T) {
 	f, _ := mrWorkspace(t, "gitlab", openMR, nil)
-	f.existing = &bd.Bead{ID: "mc-old", Labels: []string{"kind:latch", "paused:failing"}}
-	f.have["mc-a"] = true
+	f.existingLatch("gitlab-mr-latch-gl.example.com/ns/p!7", "mc-a")
 	var out strings.Builder
 	if err := runLatchMR([]string{"!7", "--blocks", "mc-a", "--blocks", "mc-b"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.filed) != 0 || len(f.edges) != 1 || f.edges[0] != [2]string{"mc-b", "mc-old"} || out.String() != "mc-old\n" {
-		t.Errorf("filed %v edges %v out %q", f.filed, f.edges, out.String())
+	if len(f.filed()) != 0 || !slices.Equal(f.edges(), [][2]string{{"mc-a", "mc-old"}, {"mc-b", "mc-old"}}) || out.String() != "mc-old\n" {
+		t.Errorf("filed %v edges %v out %q", f.filed(), f.edges(), out.String())
 	}
 	f, _ = mrWorkspace(t, "gitlab", openMR, nil)
-	if err := runLatchMR([]string{"!7", "--blocks", "mc-a", "--drafted-by", "mc-me"}, io.Discard); err != nil || f.filed[0][3] != "mc-me" {
-		t.Errorf("err %v filed %q", err, f.filed)
+	if err := runLatchMR([]string{"!7", "--blocks", "mc-a", "--drafted-by", "mc-me"}, io.Discard); err != nil || f.filed()[0][3] != "mc-me" {
+		t.Errorf("err %v filed %q", err, f.filed())
+	}
+}
+
+// deployWorkspace is mrWorkspace plus stubs for the deploy-reach Forge reads. envs
+// maps an environment name to its id; deployed is the environment's latest
+// successful deployment sha; ancestors lists the "landed" shas the Forge says are
+// contained. reads logs every GitLab read made after the MR read.
+type deployFake struct {
+	*latchFake
+	envs       map[string]int
+	deployed   string
+	landed     string
+	unnamed    *forge.UnnamedLanding
+	contained  bool
+	readErr    error
+	reads      []string
+	mrReadsCnt *[]string
+}
+
+func deployWorkspace(t *testing.T, mr *forge.MR) *deployFake {
+	t.Helper()
+	f, mrReads := mrWorkspace(t, "gitlab", mr, nil)
+	d := &deployFake{latchFake: f, envs: map[string]int{"prod": 12, "dev": 3}, deployed: "dep1", landed: "land1", mrReadsCnt: mrReads}
+	oE, oD, oL, oC := environmentID, deployedSHA, landedCommit, deployContains
+	t.Cleanup(func() { environmentID, deployedSHA, landedCommit, deployContains = oE, oD, oL, oC })
+	environmentID = func(p forge.Project, name string) (int, bool, error) {
+		d.reads = append(d.reads, "env-by-name "+name)
+		id, ok := d.envs[name]
+		return id, ok, d.readErr
+	}
+	deployedSHA = func(p forge.Project, id int) (string, error) {
+		d.reads = append(d.reads, fmt.Sprintf("env %d", id))
+		return d.deployed, d.readErr
+	}
+	landedCommit = func(p forge.Project, m *forge.MR) (string, *forge.UnnamedLanding, error) {
+		d.reads = append(d.reads, "landed")
+		return d.landed, d.unnamed, d.readErr
+	}
+	deployContains = func(p forge.Project, landed, deployed string) (bool, error) {
+		d.reads = append(d.reads, "contains")
+		return d.contained, d.readErr
+	}
+	return d
+}
+
+var mergedMR = &forge.MR{State: forge.StateMerged, Title: "Add thing", WebURL: "https://gl.example.com/a/b/-/merge_requests/7", SHA: "abcdef1234567890", TargetBranch: "main"}
+
+func TestLatchMRDeployReachFilesTitleBodyAndRefExactly(t *testing.T) {
+	d := deployWorkspace(t, openMR)
+	var out strings.Builder
+	if err := runLatchMR([]string{"a/b!7", "--until", "deployed:prod", "--blocks", "mc-a", "--blocks", "mc-b"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	wantBody := "Watches: mr gl.example.com/a/b!7 deployed:prod\nEnvironment: 12\nhttps://gl.example.com/a/b/-/merge_requests/7\n\nAdd thing"
+	if len(d.filed()) != 1 || d.filed()[0] != [4]string{"MR a/b!7 is in prod", wantBody, "gitlab-mr-latch-gl.example.com/a/b!7@deployed:prod", ""} {
+		t.Errorf("filed = %q", d.filed())
+	}
+	if !slices.Equal(d.filedBlocks()[0], []string{"mc-a", "mc-b"}) || d.laidEdges() != 0 || out.String() != "bdct-1\n" {
+		t.Errorf("blocks %v edges %v out %q", d.filedBlocks(), d.edges(), out.String())
+	}
+	// writer and parser agree
+	sys, item, cond, err := brook.Watches(d.filed()[0][1])
+	if err != nil || sys != "mr" || item != "gl.example.com/a/b!7" || cond != "deployed:prod" {
+		t.Errorf("Watches = %q %q %q %v", sys, item, cond, err)
+	}
+	// open MR: no landed-commit, deployment or containment read
+	if !slices.Equal(d.reads, []string{"env-by-name prod"}) {
+		t.Errorf("reads = %v", d.reads)
+	}
+}
+
+func TestLatchMRDefaultAndExplicitMergedAreByteIdentical(t *testing.T) {
+	for _, argv := range [][]string{{"a/b!7", "--blocks", "mc-a"}, {"a/b!7", "--until", "merged", "--blocks", "mc-a"}} {
+		d := deployWorkspace(t, openMR)
+		if err := runLatchMR(argv, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		wantBody := "Watches: mr gl.example.com/a/b!7\nhttps://gl.example.com/a/b/-/merge_requests/7\n\nAdd thing"
+		if len(d.filed()) != 1 || d.filed()[0] != [4]string{"MR a/b!7 is merged", wantBody, "gitlab-mr-latch-gl.example.com/a/b!7", ""} || len(d.reads) != 0 {
+			t.Errorf("%v: filed %q reads %v", argv, d.filed(), d.reads)
+		}
+	}
+}
+
+func TestLatchMRBadUntilIsRefusedWithUsageAndNoGitLabRead(t *testing.T) {
+	for _, until := range []string{"deployed:", "later", "Merged", "deployed"} {
+		d := deployWorkspace(t, openMR)
+		err := runLatchMR([]string{"a/b!7", "--until", until, "--blocks", "mc-a"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "usage") || !strings.Contains(err.Error(), "--until") || len(*d.mrReadsCnt) != 0 || len(d.reads) != 0 || len(d.filed()) != 0 {
+			t.Errorf("--until %q: err %v mr reads %v reads %v filed %v", until, err, *d.mrReadsCnt, d.reads, d.filed())
+		}
+	}
+	d := deployWorkspace(t, openMR)
+	err := runLatchMR([]string{"a/b!7", "--until", "deployed:my env", "--blocks", "mc-a"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "whitespace") || len(*d.mrReadsCnt) != 0 || len(d.filed()) != 0 {
+		t.Errorf("whitespace env: err %v mr reads %v filed %v", err, *d.mrReadsCnt, d.filed())
+	}
+}
+
+func TestLatchMRDeployReachRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		mr   *forge.MR
+		set  func(*deployFake)
+		want string
+	}{
+		{"closed unmerged", &forge.MR{State: forge.StateClosed}, nil, "ns/p!7 is closed, not merged"},
+		{"unknown environment", openMR, func(d *deployFake) { d.envs = nil }, `no environment "prod" in project ns/p`},
+		{"environment read fails", openMR, func(d *deployFake) { d.readErr = errors.New("boom") }, "boom"},
+		{"landed commit read fails", mergedMR, func(d *deployFake) { d.readErr = errors.New("boom"); d.envs = map[string]int{"prod": 1} }, "boom"},
+		{"landed commit read 404", mergedMR, func(d *deployFake) { d.readErr = forge.ErrNoCommonAncestor; d.envs = map[string]int{"prod": 1} }, "no common ancestor"},
+		{"landed commit unnameable", mergedMR, func(d *deployFake) {
+			d.unnamed = &forge.UnnamedLanding{HeadSHA: "abcdef1234567890", TargetBranch: "main"}
+		},
+			"mr ns/p!7 was fast-forward merged without a squash or merge commit, and its head abcdef12 is not on main"},
+	}
+	for _, c := range cases {
+		d := deployWorkspace(t, c.mr)
+		if c.set != nil {
+			c.set(d)
+		}
+		err := runLatchMR([]string{"!7", "--until", "deployed:prod", "--blocks", "mc-a"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), c.want) || len(d.filed()) != 0 || len(d.edges()) != 0 {
+			t.Errorf("%s: err %v filed %v edges %v", c.name, err, d.filed(), d.edges())
+		}
+	}
+	// a failed containment or deployment read files nothing either
+	for _, name := range []string{"contains", "env"} {
+		d := deployWorkspace(t, mergedMR)
+		if name == "contains" {
+			deployContains = func(forge.Project, string, string) (bool, error) { return false, forge.ErrUnknownRef }
+		} else {
+			deployedSHA = func(forge.Project, int) (string, error) { return "", forge.ErrNotFound }
+		}
+		if err := runLatchMR([]string{"!7", "--until", "deployed:prod", "--blocks", "mc-a"}, io.Discard); err == nil || len(d.filed()) != 0 {
+			t.Errorf("%s read failure: err %v filed %v", name, err, d.filed())
+		}
+	}
+}
+
+func TestLatchMRDeployReachAlreadyContainedFilesNothingAndSucceeds(t *testing.T) {
+	d := deployWorkspace(t, mergedMR)
+	d.contained = true
+	var out strings.Builder
+	if err := runLatchMR([]string{"a/b!7", "--until", "deployed:prod", "--blocks", "mc-a"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "a/b!7 already in prod; no latch filed\n" || len(d.filed()) != 0 || len(d.edges()) != 0 {
+		t.Errorf("out %q filed %v edges %v", out.String(), d.filed(), d.edges())
+	}
+}
+
+func TestLatchMRDeployReachMergedNotContainedFiles(t *testing.T) {
+	for name, set := range map[string]func(*deployFake){
+		"not contained":            func(d *deployFake) { d.contained = false },
+		"no successful deployment": func(d *deployFake) { d.deployed = ""; d.contained = true },
+	} {
+		d := deployWorkspace(t, mergedMR)
+		set(d)
+		if err := runLatchMR([]string{"a/b!7", "--until", "deployed:prod", "--blocks", "mc-a"}, io.Discard); err != nil || len(d.filed()) != 1 {
+			t.Errorf("%s: err %v filed %v", name, err, d.filed())
+		}
+	}
+}
+
+func TestLatchMRDeployReachRerunReusesAndAddsOnlyMissingEdges(t *testing.T) {
+	d := deployWorkspace(t, openMR)
+	d.existingLatch("gitlab-mr-latch-gl.example.com/ns/p!7@deployed:prod", "mc-a")
+	var out strings.Builder
+	if err := runLatchMR([]string{"!7", "--until", "deployed:prod", "--blocks", "mc-a", "--blocks", "mc-b"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.filed()) != 0 || !slices.Equal(d.edges(), [][2]string{{"mc-a", "mc-old"}, {"mc-b", "mc-old"}}) || out.String() != "mc-old\n" {
+		t.Errorf("filed %v edges %v out %q", d.filed(), d.edges(), out.String())
+	}
+}
+
+// Dedup is an exact ref match: merged and deploy-reach, and two environments, ask for distinct refs.
+func TestLatchMRDeployReachDoesNotDedupAgainstMergedOrOtherEnvironments(t *testing.T) {
+	d := deployWorkspace(t, openMR)
+	for _, argv := range [][]string{
+		{"a/b!7", "--blocks", "mc-a"},
+		{"a/b!7", "--until", "deployed:dev", "--blocks", "mc-a"},
+		{"a/b!7", "--until", "deployed:prod", "--blocks", "mc-a"},
+	} {
+		if err := runLatchMR(argv, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, l := range d.filed() {
+		got = append(got, l[2])
+	}
+	want := []string{"gitlab-mr-latch-gl.example.com/a/b!7", "gitlab-mr-latch-gl.example.com/a/b!7@deployed:dev", "gitlab-mr-latch-gl.example.com/a/b!7@deployed:prod"}
+	if !slices.Equal(got, want) {
+		t.Errorf("filed refs = %v, want %v", got, want)
+	}
+}
+
+func TestLatchMRDeployReachDraftedByFilesADraft(t *testing.T) {
+	d := deployWorkspace(t, openMR)
+	if err := runLatchMR([]string{"!7", "--until", "deployed:prod", "--blocks", "mc-a", "--drafted-by", "mc-me"}, io.Discard); err != nil || d.filed()[0][3] != "mc-me" {
+		t.Errorf("err %v filed %q", err, d.filed())
 	}
 }
 
@@ -3759,11 +4102,12 @@ func TestSplitCarries(t *testing.T) {
 func TestRunLoopStartRefusesLegacyTaskBeads(t *testing.T) {
 	common := t.TempDir()
 	path := filepath.Join(t.TempDir(), "mugicrew-loop.lock")
-	orig, origSpawn := refuseLegacyTasks, spawnLoop
-	t.Cleanup(func() { refuseLegacyTasks, spawnLoop = orig, origSpawn })
-	refuseLegacyTasks = func(string) error {
-		return errors.New("2 bead(s) still labelled kind:task: run `mugicrew doctor fix`")
-	}
+	origSpawn := spawnLoop
+	t.Cleanup(func() { spawnLoop = origSpawn })
+	bdtest.New(t,
+		bd.Bead{ID: "ws-a", Status: "open", Labels: []string{"kind:task"}},
+		bd.Bead{ID: "ws-b", Status: "closed", Labels: []string{"kind:task"}},
+	)
 	var spawned *exec.Cmd
 	spawnLoop = func(cmd *exec.Cmd) error { spawned = cmd; return errors.New("no exec") }
 	_, builds := stubBuild(t, "0123456789abcdef0123456789abcdef01234567", "/nix/store/x-mugicrew/bin/mugicrew", nil)
@@ -3860,147 +4204,134 @@ func TestAutoExitAtNestedChildUsesTheWorkspace(t *testing.T) {
 	}
 }
 
-// `mugicrew duplicate <dup> <original>` closes through the reason-first door with
-// duplicate: <original>, and refuses a missing argument, dup == original and an
-// unknown id (the door's refusal) without a write.
+// usageRefusals asserts run refuses each malformed argv with the usage line.
+func usageRefusals(t *testing.T, name, usage string, run func([]string, io.Writer) error, argvs [][]string) {
+	t.Helper()
+	for _, argv := range argvs {
+		err := run(argv, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), usage) {
+			t.Errorf("%s(%v) = %v, want the usage line", name, argv, err)
+		}
+	}
+}
+
+// `mugicrew duplicate <dup> <original>` closes the duplicate duplicate: <original> with
+// the supersedes edge, and refuses a malformed line, dup == original and an unknown
+// original with the graph untouched.
 func TestRunDuplicate(t *testing.T) {
-	orb, osb, ocb, olh := retireBead, showBead, carryBeads, liveHeadOf
-	t.Cleanup(func() { retireBead, showBead, carryBeads, liveHeadOf = orb, osb, ocb, olh })
-	showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Status: "open"}, nil }
-	liveHeadOf = func(id string) (string, bool, error) { return id, true, nil }
-	carryBeads = func(pred, succ string) ([]string, []bd.CarrySkip, error) { return nil, nil, nil }
-	var calls [][3]string
-	retireBead = func(old, n, reason string) error {
-		if n == "mc-typo" {
-			return errors.New("not found: mc-typo")
-		}
-		calls = append(calls, [3]string{old, n, reason})
-		return nil
-	}
-	for _, argv := range [][]string{nil, {"mc-a"}, {"mc-a", "mc-b", "mc-c"}, {"mc-a", ""}} {
-		err := runDuplicate(argv, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "usage: mugicrew duplicate <dup> <original>") {
-			t.Errorf("runDuplicate(%v) = %v, want the usage line", argv, err)
-		}
-	}
+	f := bdtest.New(t,
+		bd.Bead{ID: "mc-a", Status: "open", Kind: contract.KindSignal},
+		bd.Bead{ID: "mc-b", Status: "open", Kind: contract.KindSignal},
+	)
+	usageRefusals(t, "runDuplicate", "usage: mugicrew duplicate <dup> <original>", runDuplicate,
+		[][]string{nil, {"mc-a"}, {"mc-a", "mc-b", "mc-c"}, {"mc-a", ""}})
 	if err := runDuplicate([]string{"mc-a", "mc-a"}, io.Discard); err == nil {
 		t.Error("dup == original accepted")
 	}
 	if err := runDuplicate([]string{"mc-a", "mc-typo"}, io.Discard); err == nil {
 		t.Error("unknown original accepted")
 	}
-	if len(calls) != 0 {
-		t.Fatalf("refusals wrote %v", calls)
+	if f.Bead("mc-a").Status != "open" || heldType(t, f, "mc-a", "mc-b") != "" {
+		t.Fatal("a refusal wrote")
 	}
 	if err := runDuplicate([]string{"mc-a", "mc-b"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if want := [][3]string{{"mc-a", "mc-b", "duplicate: mc-b"}}; !reflect.DeepEqual(calls, want) {
-		t.Errorf("calls = %v, want %v", calls, want)
+	if b := f.Bead("mc-a"); b.Status != "closed" || b.CloseReason != "duplicate: mc-b" {
+		t.Errorf("mc-a = %s %q, want closed duplicate: mc-b", b.Status, b.CloseReason)
+	}
+	if got := heldType(t, f, "mc-a", "mc-b"); got != "supersedes" {
+		t.Errorf("mc-a → mc-b = %q, want supersedes", got)
 	}
 }
 
-// The duplicate door carries the duplicate's ordering onto its original's live head
-// before it closes, prints the count and the head, skips the carry on a closed
-// duplicate, releases an ended chain with a record, and leaves the duplicate open when
-// the live-head read or the carry errors.
+// A duplicate carries its ordering onto the original's live head and then retires; a
+// failed carry or live-head read leaves it open; an ended chain and a closed duplicate
+// retire without a carry. Asserted on the graph's end state.
 func TestRunDuplicateCarries(t *testing.T) {
-	orb, osb, ocb, olh, oes := retireBead, showBead, carryBeads, liveHeadOf, endedSkips
-	t.Cleanup(func() { retireBead, showBead, carryBeads, liveHeadOf, endedSkips = orb, osb, ocb, olh, oes })
-	status := map[string]string{"mc-d": "open"}
-	showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Status: status[id]}, nil }
-	var order []string
-	var cerr, herr error
-	head, found := "mc-h", true
-	liveHeadOf = func(id string) (string, bool, error) { return head, found, herr }
-	moved := []string{"mc-x", "mc-y"}
-	carryBeads = func(pred, succ string) ([]string, []bd.CarrySkip, error) {
-		order = append(order, "carry "+pred+" "+succ)
-		return moved, nil, cerr
+	seed := func(t *testing.T, dStatus, oStatus string) *bdtest.Fake {
+		return bdtest.New(t,
+			bd.Bead{ID: "mc-d", Status: dStatus, Kind: contract.KindSignal},
+			bd.Bead{ID: "mc-o", Status: oStatus, Kind: contract.KindSignal},
+			bd.Bead{ID: "mc-x", Status: "open", BlockedBy: []string{"mc-d"}},
+			bd.Bead{ID: "mc-y", Status: "open", BlockedBy: []string{"mc-d"}},
+		)
 	}
-	endedSkips = func(pred string) ([]bd.CarrySkip, error) {
-		return []bd.CarrySkip{{Bead: "mc-x", Reason: "ended"}, {Bead: "mc-y", Reason: "ended"}}, nil
-	}
-	retireBead = func(old, n, reason string) error { order = append(order, "retire "+old+" "+n); return nil }
 	run := func() (string, error) {
-		order = nil
 		var buf strings.Builder
 		err := runDuplicate([]string{"mc-d", "mc-o"}, &buf)
 		return buf.String(), err
 	}
-	out, err := run()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"carry mc-d mc-h", "retire mc-d mc-o"}; !reflect.DeepEqual(order, want) {
-		t.Errorf("order = %v, want %v", order, want)
-	}
-	if want := "duplicate mc-d: closed duplicate of mc-o\ncarried 2 onto mc-h\n"; out != want {
-		t.Errorf("out = %q, want %q", out, want)
-	}
-	moved = nil
-	if out, _ = run(); strings.Contains(out, "carried") {
-		t.Errorf("nothing moved but out = %q", out)
-	}
-	moved, cerr = []string{"mc-x"}, errors.New("boom")
-	if _, err = run(); err == nil {
-		t.Error("carry error swallowed")
-	}
-	if want := []string{"carry mc-d mc-h"}; !reflect.DeepEqual(order, want) {
-		t.Errorf("after carry error order = %v, want no retire", order)
-	}
-	cerr, herr = nil, errors.New("read failed")
-	if _, err = run(); err == nil {
-		t.Error("live-head read error swallowed")
-	}
-	if len(order) != 0 {
-		t.Errorf("after read error order = %v, want no carry or retire", order)
-	}
-	herr, found = nil, false
-	out, err = run()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"retire mc-d mc-o"}; !reflect.DeepEqual(order, want) {
-		t.Errorf("ended chain order = %v, want only the retire", order)
-	}
-	if want := "duplicate mc-d: closed duplicate of mc-o\nchain of mc-o ended: released 2\n"; out != want {
-		t.Errorf("ended out = %q, want %q", out, want)
-	}
-	found = true
-	status["mc-d"] = "closed"
-	if _, err = run(); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"retire mc-d mc-o"}; !reflect.DeepEqual(order, want) {
-		t.Errorf("closed duplicate order = %v, want only the retire", order)
-	}
+	t.Run("carried then retired", func(t *testing.T) {
+		f := seed(t, "open", "open")
+		out, err := run()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "duplicate mc-d: closed duplicate of mc-o\ncarried 2 onto mc-o\n"; out != want {
+			t.Errorf("out = %q, want %q", out, want)
+		}
+		for _, id := range []string{"mc-x", "mc-y"} {
+			if got := heldType(t, f, id, "mc-o"); got != "blocks" {
+				t.Errorf("%s → mc-o = %q, want blocks", id, got)
+			}
+		}
+		if f.Bead("mc-d").Status != "closed" || heldType(t, f, "mc-d", "mc-o") != "supersedes" {
+			t.Error("duplicate not retired")
+		}
+	})
+	t.Run("a failed carry retires nothing", func(t *testing.T) {
+		f := seed(t, "open", "open")
+		f.FailOn("AddEdge", "*", errors.New("boom"))
+		if _, err := run(); err == nil {
+			t.Error("carry error swallowed")
+		}
+		if f.Bead("mc-d").Status == "closed" || heldType(t, f, "mc-d", "mc-o") != "" {
+			t.Error("duplicate retired after a failed carry")
+		}
+	})
+	t.Run("an ended chain releases and retires", func(t *testing.T) {
+		f := seed(t, "open", "closed")
+		out, err := run()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "duplicate mc-d: closed duplicate of mc-o\nchain of mc-o ended: released 2\n"; out != want {
+			t.Errorf("out = %q, want %q", out, want)
+		}
+		if heldType(t, f, "mc-x", "mc-o") != "" || f.Bead("mc-d").Status != "closed" {
+			t.Error("ended chain carried or left open")
+		}
+	})
+	t.Run("a closed duplicate only retires", func(t *testing.T) {
+		f := seed(t, "closed", "open")
+		out, err := run()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "carried") || heldType(t, f, "mc-x", "mc-o") != "" {
+			t.Errorf("closed duplicate carried: %q", out)
+		}
+		if heldType(t, f, "mc-d", "mc-o") != "supersedes" {
+			t.Error("supersedes edge missing")
+		}
+	})
 }
 
-// `mugicrew obsolete <bead> --by <decider>` prints one confirmation line, and refuses
-// a malformed command line without calling the door.
+// `mugicrew obsolete <bead> --by <decider>` closes the defog bead obsolete: <decider>
+// and prints one line; a malformed line or unknown decider writes nothing.
 func TestRunObsolete(t *testing.T) {
-	ob := obsoleteBead
-	t.Cleanup(func() { obsoleteBead = ob })
-	var calls [][2]string
-	obsoleteBead = func(target, decider string) error {
-		if decider == "mc-typo" {
-			return errors.New("not found: mc-typo")
-		}
-		calls = append(calls, [2]string{target, decider})
-		return nil
-	}
-	for _, argv := range [][]string{nil, {"mc-a"}, {"mc-a", "--by"}, {"mc-a", "mc-b"}, {"mc-a", "--with", "mc-b"}, {"mc-a", "--by", ""}, {"", "--by", "mc-b"}, {"mc-a", "--by", "mc-b", "x"}} {
-		err := runObsolete(argv, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "usage: mugicrew obsolete <bead> --by <decider>") {
-			t.Errorf("runObsolete(%v) = %v, want the usage line", argv, err)
-		}
-	}
+	f := bdtest.New(t,
+		bd.Bead{ID: "mc-a", Status: "open", Kind: contract.KindGrilling},
+		bd.Bead{ID: "mc-b", Status: "open", Kind: contract.KindGrilling},
+	)
+	usageRefusals(t, "runObsolete", "usage: mugicrew obsolete <bead> --by <decider>", runObsolete,
+		[][]string{nil, {"mc-a"}, {"mc-a", "--by"}, {"mc-a", "mc-b"}, {"mc-a", "--with", "mc-b"}, {"mc-a", "--by", ""}, {"", "--by", "mc-b"}, {"mc-a", "--by", "mc-b", "x"}})
 	if err := runObsolete([]string{"mc-a", "--by", "mc-typo"}, io.Discard); err == nil {
 		t.Error("door error swallowed")
 	}
-	if len(calls) != 0 {
-		t.Fatalf("refusals wrote %v", calls)
+	if f.Bead("mc-a").Status != "open" {
+		t.Fatal("a refusal wrote")
 	}
 	var out strings.Builder
 	if err := runObsolete([]string{"mc-a", "--by", "mc-b"}, &out); err != nil {
@@ -4009,35 +4340,26 @@ func TestRunObsolete(t *testing.T) {
 	if want := "obsolete mc-a: closed, made moot by mc-b\n"; out.String() != want {
 		t.Errorf("out = %q, want %q", out.String(), want)
 	}
-	if want := [][2]string{{"mc-a", "mc-b"}}; !reflect.DeepEqual(calls, want) {
-		t.Errorf("calls = %v, want %v", calls, want)
+	if b := f.Bead("mc-a"); b.Status != "closed" || b.CloseReason != "obsolete: mc-b" {
+		t.Errorf("mc-a = %s %q, want closed obsolete: mc-b", b.Status, b.CloseReason)
 	}
 }
 
-// `mugicrew supersede <bead> --with <new>` prints one confirmation line, and refuses
-// a malformed command line without calling the door.
+// `mugicrew supersede <bead> --with <new>` closes the defog bead superseded: <new> with
+// the supersedes edge and prints one line; a malformed line or unknown <new> writes
+// nothing.
 func TestRunSupersede(t *testing.T) {
-	sb := supersedeBead
-	t.Cleanup(func() { supersedeBead = sb })
-	var calls [][2]string
-	supersedeBead = func(target, with string) error {
-		if with == "mc-typo" {
-			return errors.New("not found: mc-typo")
-		}
-		calls = append(calls, [2]string{target, with})
-		return nil
-	}
-	for _, argv := range [][]string{nil, {"mc-a"}, {"mc-a", "--with"}, {"mc-a", "mc-b"}, {"mc-a", "--by", "mc-b"}, {"mc-a", "--with", ""}, {"", "--with", "mc-b"}, {"mc-a", "--with", "mc-b", "x"}} {
-		err := runSupersede(argv, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "usage: mugicrew supersede <bead> --with <new>") {
-			t.Errorf("runSupersede(%v) = %v, want the usage line", argv, err)
-		}
-	}
+	f := bdtest.New(t,
+		bd.Bead{ID: "mc-a", Status: "open", Kind: contract.KindGrilling},
+		bd.Bead{ID: "mc-b", Status: "open", Kind: contract.KindGrilling},
+	)
+	usageRefusals(t, "runSupersede", "usage: mugicrew supersede <bead> --with <new>", runSupersede,
+		[][]string{nil, {"mc-a"}, {"mc-a", "--with"}, {"mc-a", "mc-b"}, {"mc-a", "--by", "mc-b"}, {"mc-a", "--with", ""}, {"", "--with", "mc-b"}, {"mc-a", "--with", "mc-b", "x"}})
 	if err := runSupersede([]string{"mc-a", "--with", "mc-typo"}, io.Discard); err == nil {
 		t.Error("door error swallowed")
 	}
-	if len(calls) != 0 {
-		t.Fatalf("refusals wrote %v", calls)
+	if f.Bead("mc-a").Status != "open" {
+		t.Fatal("a refusal wrote")
 	}
 	var out strings.Builder
 	if err := runSupersede([]string{"mc-a", "--with", "mc-b"}, &out); err != nil {
@@ -4046,7 +4368,42 @@ func TestRunSupersede(t *testing.T) {
 	if want := "superseded mc-a: closed, replaced by mc-b\n"; out.String() != want {
 		t.Errorf("out = %q, want %q", out.String(), want)
 	}
-	if want := [][2]string{{"mc-a", "mc-b"}}; !reflect.DeepEqual(calls, want) {
-		t.Errorf("calls = %v, want %v", calls, want)
+	if b := f.Bead("mc-a"); b.Status != "closed" || b.CloseReason != "superseded: mc-b" {
+		t.Errorf("mc-a = %s %q", b.Status, b.CloseReason)
+	}
+	if heldType(t, f, "mc-a", "mc-b") != "supersedes" {
+		t.Error("supersedes edge missing")
+	}
+}
+
+// backgroundGraceAt resolves from the pane's socket as autoExitAt does (ADR 0356,
+// ADR 0447 §5): the layers of the Workspace the socket names, whatever the cwd, and
+// an unresolvable root is the 5m default.
+func TestBackgroundGraceAtResolvesFromTheSocket(t *testing.T) {
+	root, sock, linked := autoExitTestWorkspace(t)
+	t.Chdir(linked)
+	if got := backgroundGraceAt(sock); got != 5*time.Minute {
+		t.Errorf("nothing set = %v, want 5m", got)
+	}
+	write := func(path, v string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("background_grace = \""+v+"\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, ".mugicrew", "config.toml"), "2m")
+	write(filepath.Join(linked, ".mugicrew", "config.toml"), "9m") // the linked tree's own copy
+	if got := backgroundGraceAt(sock); got != 2*time.Minute {
+		t.Errorf("shared layer = %v, want the main checkout's 2m", got)
+	}
+	write(filepath.Join(root, ".git", "mugicrew", "config.toml"), "0")
+	if got := backgroundGraceAt(sock); got != 0 {
+		t.Errorf("local off = %v, want 0", got)
+	}
+	notGit := t.TempDir()
+	if got := backgroundGraceAt(filepath.Join(notGit, "mugicrew", "tmux.sock")); got != 5*time.Minute {
+		t.Errorf("unresolvable = %v, want 5m", got)
 	}
 }

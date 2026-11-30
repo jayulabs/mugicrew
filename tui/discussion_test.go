@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/session"
@@ -40,7 +42,7 @@ func TestDiscussionGraphLeafLaunch(t *testing.T) {
 		m, calls := discussionModel(t)
 		m, cmd := at(t, m, c.id, enterKey())
 		settle(t, m, cmd)
-		if !has(*calls, "startSession "+c.id) || has(*calls, "hitlClaim") != c.claim {
+		if !has(*calls, "startSession "+c.id) || claimedByMe(t, c.id) != c.claim {
 			t.Errorf("%s: calls = %v, want claim=%v", c.id, *calls, c.claim)
 		}
 	}
@@ -68,15 +70,19 @@ func TestDiscussionDropClosesAsDropped(t *testing.T) {
 	for _, c := range []struct {
 		kind contract.Kind
 		want string
-	}{{contract.KindDiscussion, "dropSession d;closeBead d dropped"}, {contract.KindSignal, "dropSession d;hitlUnclaim d"}} {
+	}{{contract.KindDiscussion, "dropSession d"}, {contract.KindSignal, "dropSession d"}} {
 		calls := stubActions(t)
-		seam(t, &closeBead, func(id, reason string) error { *calls = append(*calls, "closeBead "+id+" "+reason); return nil })
+		graph(t).Replace(bd.Bead{ID: "d", Kind: c.kind, Status: "in_progress"})
 		seam(t, &readSessions, func() (map[string]session.Info, error) {
 			return map[string]session.Info{"d": {Session: "s1", State: session.Alive}}, nil
 		})
+		graph(t).Seed(bd.Bead{ID: "d", Kind: c.kind, Status: "in_progress", Assignee: bdtest.Actor})
 		dropRun("d", "s1", &bd.Bead{ID: "d", Kind: c.kind, Status: "in_progress"})
 		if got := strings.Join(*calls, ";"); got != c.want {
 			t.Errorf("%s: calls = %q, want %q", c.kind, got, c.want)
+		}
+		if d, closed := graph(t).Bead("d"), c.kind == contract.KindDiscussion; (d.Status == "closed") != closed || closed && d.CloseReason != "dropped" {
+			t.Errorf("%s: d = %s %q, want closed: dropped only for a discussion", c.kind, d.Status, d.CloseReason)
 		}
 	}
 }
@@ -146,27 +152,72 @@ func TestDiscussionModalRows(t *testing.T) {
 	}
 }
 
-// enter on + creates the timestamped bead then launches it; a create error is the status.
-func TestDiscussionNewCreatesThenLaunches(t *testing.T) {
-	m, calls := robinModal(t)
-	var title string
-	seam(t, &newDiscussion, func(ti, _ string) (string, error) { title = ti; return "nd", nil })
+// openForm presses D then enter on + New discussion and returns the model with the form open.
+func openForm(t *testing.T, m Model) Model {
+	t.Helper()
 	m, _ = send(t, m, runeKey("D"))
 	m, cmd := send(t, m, enterKey())
-	drain(t, m, cmd, 4)
-	if _, err := time.ParseInLocation("Discussion 2006-01-02 15:04", title, time.Local); err != nil {
-		t.Errorf("title = %q: %v", title, err)
+	if cmd != nil {
+		t.Fatalf("+ New discussion started a create before the form")
 	}
-	if !has(*calls, "hitlClaim nd") || !has(*calls, "startSession nd") {
+	return m
+}
+
+// + opens the form and files nothing; enter files the trimmed title and launches it.
+func TestDiscussionNewFormFilesTrimmedTitle(t *testing.T) {
+	m, calls := robinModal(t)
+	m = openForm(t, m)
+	if got := filedOf(t, contract.KindDiscussion); len(got) != 0 {
+		t.Fatalf("filed before enter: %v", got)
+	}
+	m = typeText(t, m, "  Release plan ")
+	m, cmd := send(t, m, enterKey())
+	drain(t, m, cmd, 4)
+	got := filedOf(t, contract.KindDiscussion)
+	if len(got) != 1 || got[0].Title != "Release plan" || got[0].Parent != "" {
+		t.Fatalf("filed = %+v, want one unparented discussion titled Release plan", got)
+	}
+	if id := got[0].ID; !claimedByMe(t, id) || !has(*calls, "startSession "+id) {
 		t.Errorf("calls = %v", *calls)
 	}
+}
 
-	m, calls = robinModal(t)
-	seam(t, &newDiscussion, func(string, string) (string, error) { return "", errTest })
-	m, _ = send(t, m, runeKey("D"))
-	m, cmd = send(t, m, enterKey())
+// a blank or whitespace-only title falls back to the timestamp title.
+func TestDiscussionNewFormBlankTitle(t *testing.T) {
+	for _, typed := range []string{"", "   "} {
+		m, calls := robinModal(t)
+		m = typeText(t, openForm(t, m), typed)
+		m, cmd := send(t, m, enterKey())
+		drain(t, m, cmd, 4)
+		got := filedOf(t, contract.KindDiscussion)
+		if len(got) != 1 || !regexp.MustCompile(`^Discussion \d{4}-\d{2}-\d{2} \d{2}:\d{2}$`).MatchString(got[0].Title) {
+			t.Fatalf("%q: filed = %+v", typed, got)
+		}
+		if !has(*calls, "startSession "+got[0].ID) {
+			t.Errorf("%q: calls = %v", typed, *calls)
+		}
+	}
+}
+
+// esc closes the form and files nothing.
+func TestDiscussionNewFormEscFilesNothing(t *testing.T) {
+	m, calls := robinModal(t)
+	m = typeText(t, openForm(t, m), "abc")
+	m, cmd := send(t, m, escKey())
+	drain(t, m, cmd, 4)
+	if filed := graph(t).CreatedByRun(); len(filed) != 0 || len(*calls) != 0 || len(m.modals) != 0 {
+		t.Errorf("filed %v, calls %v, modals %d", filed, *calls, len(m.modals))
+	}
+}
+
+// a create error is the status and launches nothing.
+func TestDiscussionNewFormCreateError(t *testing.T) {
+	m, calls := robinModal(t)
+	graph(t).FailOn("Create", "*", errTest)
+	m = openForm(t, m)
+	m, cmd := send(t, m, enterKey())
 	m = drain(t, m, cmd, 4)
-	if len(*calls) != 0 || !strings.Contains(m.status, errTest.Error()) {
+	if len(*calls) != 0 || !strings.Contains(m.status, "new discussion: "+errTest.Error()) {
 		t.Errorf("calls = %v, status = %q", *calls, m.status)
 	}
 }
@@ -189,7 +240,7 @@ func TestDiscussionRowEnter(t *testing.T) {
 		m = pickAt(t, m, "Idle talk")
 		m, cmd := send(t, m, enterKey())
 		settle(t, m, cmd)
-		if !has(*calls, c.want) || has(*calls, "hitlClaim") {
+		if !has(*calls, c.want) || claimedByMe(t, "dip") {
 			t.Errorf("%+v: calls = %v, want %s without claim", c.state, *calls, c.want)
 		}
 	}
@@ -209,7 +260,6 @@ func TestDiscussionRowEnter(t *testing.T) {
 // x asks y/n and yes drops: kills the session, closes the bead dropped.
 func TestDiscussionRowDrop(t *testing.T) {
 	m, calls := robinModal(t)
-	seam(t, &closeBead, func(id, reason string) error { *calls = append(*calls, "closeBead "+id+" "+reason); return nil })
 	seam(t, &readSessions, func() (map[string]session.Info, error) { return m.sessions, nil })
 	m = pickAt(t, m, "Idle talk")
 	m, _ = send(t, m, runeKey("x"))
@@ -218,22 +268,24 @@ func TestDiscussionRowDrop(t *testing.T) {
 	}
 	m, cmd := send(t, m, runeKey("y"))
 	settle(t, m, cmd)
-	if !has(*calls, "dropSession dip") || !has(*calls, "closeBead dip dropped") {
-		t.Errorf("calls = %v", *calls)
+	if d := graph(t).Bead("dip"); !has(*calls, "dropSession dip") || d.Status != "closed" || d.CloseReason != "dropped" {
+		t.Errorf("calls = %v, dip = %s %q", *calls, d.Status, d.CloseReason)
 	}
 }
 
 // A session-less discussion's drop deletes its Drafts, then closes the bead as dropped.
 func TestDiscussionRowDropSessionlessDeletesDrafts(t *testing.T) {
 	m, calls := robinModal(t)
-	seam(t, &dropDrafts, func(b bd.Bead) error { *calls = append(*calls, "dropDrafts "+b.ID); return nil })
-	seam(t, &closeBead, func(id, reason string) error { *calls = append(*calls, "closeBead "+id+" "+reason); return nil })
+	seam(t, &dropDrafts, func(b bd.Bead, _ bd.Serializer) error { *calls = append(*calls, "dropDrafts "+b.ID); return nil })
 	m = pickAt(t, m, "Open talk")
 	m, _ = send(t, m, runeKey("x"))
 	m, cmd := send(t, m, runeKey("y"))
 	settle(t, m, cmd)
-	if got := strings.Join(*calls, ";"); got != "dropDrafts dop;closeBead dop dropped" {
+	if got := strings.Join(*calls, ";"); got != "dropDrafts dop" {
 		t.Errorf("calls = %q", got)
+	}
+	if d := graph(t).Bead("dop"); d.Status != "closed" || d.CloseReason != "dropped" {
+		t.Errorf("dop = %s %q, want closed: dropped", d.Status, d.CloseReason)
 	}
 }
 
@@ -285,21 +337,24 @@ func TestCheckupLiveDropLiftsFenceUnlessAnotherHolds(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		other bool
-		want  string
-	}{
-		{"free", false, "dropSession ck;closeBead ck dropped;unpauseBead tk checkup"},
-		{"held", true, "dropSession ck;closeBead ck dropped"},
-	} {
-		calls := stubActions(t)
-		seam(t, &closeBead, func(id, reason string) error { *calls = append(*calls, "closeBead "+id+" "+reason); return nil })
-		seam(t, &unpauseBead, func(id, profile string) error { *calls = append(*calls, "unpauseBead "+id+" "+profile); return nil })
-		seam(t, &openCheckupOn, func(string) (bd.Bead, bool, error) { return bd.Bead{ID: "other"}, c.other, nil })
-		seam(t, &readSessions, func() (map[string]session.Info, error) {
-			return map[string]session.Info{"ck": {Session: "s1", State: session.Alive}}, nil
+	}{{"free", false}, {"held", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			stubActions(t)
+			g := graph(t)
+			g.Seed(
+				bd.Bead{ID: "tk", Kind: contract.KindErrand, Status: "open", Title: "An errand", Created: epoch, Labels: []string{"paused:" + bd.PausedCheckup}},
+				bd.Bead{ID: "ck", Kind: contract.KindCheckup, Status: "in_progress", Title: "Repair An errand", Created: epoch, Related: []string{"tk"}},
+			)
+			if c.other {
+				g.Seed(bd.Bead{ID: "other", Kind: contract.KindCheckup, Status: "open", Title: "Repair An errand", Created: epoch, Related: []string{"tk"}})
+			}
+			seam(t, &readSessions, func() (map[string]session.Info, error) {
+				return map[string]session.Info{"ck": {Session: "s1", State: session.Alive}}, nil
+			})
+			dropRun("ck", "s1", &bd.Bead{ID: "ck", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"tk"}})
+			if g.Bead("ck").Status != "closed" || bd.PausedBy(g.Bead("tk"), bd.PausedCheckup) != c.other {
+				t.Errorf("ck %+v, tk labels %v", g.Bead("ck"), g.Bead("tk").Labels)
+			}
 		})
-		dropRun("ck", "s1", &bd.Bead{ID: "ck", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"tk"}})
-		if got := strings.Join(*calls, ";"); got != c.want {
-			t.Errorf("%s: calls = %q, want %q", c.name, got, c.want)
-		}
 	}
 }

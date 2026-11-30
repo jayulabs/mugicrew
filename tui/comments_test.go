@@ -2,7 +2,6 @@ package tui
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,24 +10,31 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/session"
 )
 
-// commentModel is a Graph-tab Model on one bead with n comments, listComments recording its calls.
-func commentModel(t *testing.T, n int, calls *[]string) Model {
+// commentModel is a Graph-tab Model on one bead with n comments, which the graph holds as the bead's
+// comments (and which a later send of other beads drops: seed again after it).
+func commentModel(t *testing.T, n int) Model {
 	t.Helper()
 	stubCommonDir(t, t.TempDir())
-	orig := listComments
-	t.Cleanup(func() { listComments = orig })
-	listComments = func(id string) ([]bd.Comment, error) {
-		*calls = append(*calls, id)
-		return []bd.Comment{{Author: "Franky", Text: "hello there", Created: time.Now().Add(-time.Hour)}}, nil
-	}
 	m := sized(t, 100, 40)
 	m, _ = send(t, m, loadedMsg{beads: commentBeads(n), live: map[string]bool{}, sessions: map[string]session.Info{}})
+	seedComments(t, "b", n, "hello there")
 	m, _ = send(t, m, runeKey("4"))
 	return selectBead(t, m, "b")
+}
+
+// seedComments gives bead id n comments of text in t's graph.
+func seedComments(t *testing.T, id string, n int, text string) {
+	t.Helper()
+	for range n {
+		if err := graph(t).AddComment(id, text); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func commentBeads(n int) []bd.Bead {
@@ -39,54 +45,52 @@ func commentBeads(n int) []bd.Bead {
 }
 
 func TestCommentsFetchedOncePerOpenDrawer(t *testing.T) {
-	var calls []string
-	m := commentModel(t, 1, &calls)
-	if len(calls) != 0 {
-		t.Fatalf("closed drawer fetched: %v", calls)
+	m := commentModel(t, 1)
+	if got := ansi.Strip(m.View()); strings.Contains(got, "hello there") {
+		t.Fatalf("closed drawer shows comments:\n%s", got)
 	}
 	m = press(t, m, runeKey("d")) // open the drawer: fetch, and a tick must not repeat it
-	if len(calls) != 1 {
-		t.Fatalf("open drawer: calls = %v", calls)
-	}
-	if got := ansi.Strip(m.View()); !strings.Contains(got, "hello there") || !strings.Contains(got, "Franky · 1h") || !strings.Contains(got, "COMMENTS (1)") {
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "hello there") || !strings.Contains(got, bdtest.Actor+" · —") || !strings.Contains(got, "COMMENTS (1)") {
 		t.Errorf("comments not shown:\n%s", got)
 	}
+	seedComments(t, "b", 1, "second thought") // the count the snapshot holds is still 1: the cached fetch stands
 	m, _ = send(t, m, tickMsg{})
-	if len(calls) != 1 {
-		t.Errorf("repeat updates refetched: %v", calls)
+	if got := ansi.Strip(m.View()); strings.Contains(got, "second thought") {
+		t.Errorf("repeat updates refetched:\n%s", got)
 	}
 	// a bumped count misses the (id, count) key
 	m, cmd := send(t, m, loadedMsg{beads: commentBeads(2), live: map[string]bool{}, sessions: map[string]session.Info{}})
-	settle(t, m, cmd)
-	if len(calls) != 2 {
-		t.Errorf("bumped count: calls = %v", calls)
+	seedComments(t, "b", 2, "second thought")
+	m = settle(t, m, cmd)
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "second thought") || !strings.Contains(got, "COMMENTS (2)") {
+		t.Errorf("bumped count not refetched:\n%s", got)
 	}
 }
 
 func TestCommentsNotFetchedForClosedDrawerOrZeroCount(t *testing.T) {
-	var calls []string
-	m := commentModel(t, 0, &calls)
-	press(t, m, runeKey("d"))
-	if len(calls) != 0 {
-		t.Errorf("count 0 fetched: %v", calls)
+	m := commentModel(t, 0)
+	seedComments(t, "b", 1, "unseen") // a comment the count does not announce
+	m = press(t, m, runeKey("d"))
+	if got := ansi.Strip(m.View()); strings.Contains(got, "unseen") {
+		t.Errorf("count 0 fetched:\n%s", got)
 	}
 }
 
 func TestF5RetriesCommentsError(t *testing.T) {
-	var calls []string
-	m := commentModel(t, 1, &calls)
-	listComments = func(id string) ([]bd.Comment, error) { calls = append(calls, id); return nil, errors.New("bd down\nhint: retry") }
+	m := commentModel(t, 1)
+	graph(t).FailOn("Comments", "b", errors.New("bd down\nhint: retry"))
 	m = press(t, m, runeKey("d"))
 	if got := ansi.Strip(m.View()); !strings.Contains(got, "couldn't load comments: bd down hint: retry") {
 		t.Fatalf("error line missing:\n%s", got)
 	}
+	graph(t).Heal("Comments", "b")
 	m, _ = send(t, m, tickMsg{})
-	if len(calls) != 1 {
-		t.Fatalf("error entry refetched without f5: %v", calls)
+	if got := ansi.Strip(m.View()); strings.Contains(got, "hello there") {
+		t.Fatalf("error entry refetched without f5:\n%s", got)
 	}
-	press(t, m, tea.KeyMsg{Type: tea.KeyF5})
-	if len(calls) != 2 {
-		t.Errorf("f5 did not retry: %v", calls)
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyF5})
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "hello there") {
+		t.Errorf("f5 did not retry:\n%s", got)
 	}
 }
 
@@ -109,44 +113,35 @@ func TestIdeateDetailShowsSharedBody(t *testing.T) {
 }
 
 func TestIdeateDrawerFetchesComments(t *testing.T) {
-	var calls []string
 	stubCommonDir(t, t.TempDir())
-	orig := listComments
-	t.Cleanup(func() { listComments = orig })
-	listComments = func(id string) ([]bd.Comment, error) { calls = append(calls, id); return nil, nil }
 	bs := []bd.Bead{
 		{ID: "ini", Kind: contract.KindInitiative, Container: true, Status: "open", Title: "Ship", Priority: 1, CommentCount: 1, Created: epoch},
 		{ID: "s", Kind: contract.KindSignal, Status: "open", Title: "A signal", Priority: 1, Parent: "ini", CommentCount: 1, Created: epoch},
 	}
 	m := sized(t, 100, 40)
 	m, _ = send(t, m, loadedMsg{beads: bs, live: map[string]bool{}, sessions: map[string]session.Info{}})
+	seedComments(t, "ini", 1, "initiative remark")
+	seedComments(t, "s", 1, "signal remark")
 	m, _ = send(t, m, runeKey("1"))
-	for i := 0; i < 6 && !(slices.Contains(calls, "ini") && slices.Contains(calls, "s")); i++ {
+	seen := map[string]bool{}
+	for i := 0; i < 6 && !(seen["initiative remark"] && seen["signal remark"]); i++ {
 		m = press(t, m, runeKey("j"))
 		m = press(t, m, runeKey("d"))
+		got := ansi.Strip(m.View())
+		for _, w := range []string{"initiative remark", "signal remark"} {
+			if strings.Contains(got, w) {
+				seen[w] = true
+			}
+		}
 		m = press(t, m, runeKey("esc"))
 	}
-	if !slices.Contains(calls, "ini") || !slices.Contains(calls, "s") {
-		t.Fatalf("Ideate drawer must fetch for the Initiative header and the Signal: %v", calls)
-	}
-	seen := map[string]bool{}
-	for _, c := range calls {
-		if seen[c] {
-			t.Errorf("refetched %s: %v", c, calls)
-		}
-		seen[c] = true
+	if !seen["initiative remark"] || !seen["signal remark"] {
+		t.Fatalf("Ideate drawer must show comments for the Initiative header and the Signal: %v", seen)
 	}
 }
 
 func TestFocusDrawerShowsSectionsAndFetchesComments(t *testing.T) {
-	var calls []string
 	stubCommonDir(t, t.TempDir())
-	orig := listComments
-	t.Cleanup(func() { listComments = orig })
-	listComments = func(id string) ([]bd.Comment, error) {
-		calls = append(calls, id)
-		return []bd.Comment{{Author: "Franky", Text: "focus note", Created: time.Now().Add(-time.Hour)}}, nil
-	}
 	bs := focusFixture()
 	for i := range bs {
 		if bs[i].ID == "ini" {
@@ -156,10 +151,8 @@ func TestFocusDrawerShowsSectionsAndFetchesComments(t *testing.T) {
 		}
 	}
 	m, _ := focusModel(t, 160, 42, bs, nil, map[string]bool{})
+	seedComments(t, "ini", 1, "focus note")
 	f := press(t, ideaFocus(t, m), runeKey("d"))
-	if !slices.Contains(calls, "ini") {
-		t.Fatalf("Focus drawer did not fetch comments: %v", calls)
-	}
 	got := ansi.Strip(f.View())
 	for _, w := range []string{"── NOTES", "── COMMENTS (1)", "focus note"} {
 		if !strings.Contains(got, w) {

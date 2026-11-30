@@ -185,6 +185,7 @@ type ideaRow struct {
 	place   bool   // an empty section's placeholder, key actKey/none or liveKey/none
 	act     bool   // an Actionable or Live row, key "act:<id>" or "live:<id>": a Signal's twin, or a combined Initiative row
 	live    bool   // a Live row (act too), key "live:<id>"
+	dead    bool   // an Actionable row for a Dead session (exited or gone): its keys are the bead's resume, drop and recover
 	title   string // the section header's text, or a placeholder's
 	depth   int    // nesting: a top-level section header is 0; line() indents 2·depth columns
 }
@@ -251,7 +252,7 @@ func (t ideaTab) shaded(f ideaFrame, sel int) map[int]bool {
 func (r ideaRow) foldable() bool { return r.header() || r.cue || r.sec }
 
 // launchable is a row enter launches or attaches the Initiative's cut session from.
-func (r ideaRow) launchable() bool { return r.drained || r.cut }
+func (r ideaRow) launchable() bool { return r.drained || r.cut || r.dead }
 
 // cueText is the drained hint row's wording; bodylessCueText is its bodyless-Initiative
 // form (ADR 0182 §5).
@@ -363,9 +364,10 @@ func groupKey(g graphData, b bd.Bead) string {
 // ideaListed is whether ideaList lists b (before any fold): a non-event Signal that is
 // open, or in_progress with a session (alive or exited). Status is tested explicitly
 // because Bead.Open() counts a deferred Draft as open.
-// A claimed Signal whose launch is held or in flight (held) is listed before its session shows.
+// A claimed Signal whose launch is held or in flight (held) is listed before its session shows,
+// and one whose triage session is gone (goneBy) stays listed so the human finds it (ADR 0439 §5).
 func ideaListed(b bd.Bead, sessions map[string]session.Info, held func(string) bool) bool {
-	return b.Kind == contract.KindSignal && !b.Event && (b.Status == "open" || b.Status == "in_progress" && (sessions[b.ID].Has() || held != nil && held(b.ID)))
+	return b.Kind == contract.KindSignal && !b.Event && (b.Status == "open" || b.Status == "in_progress" && (sessions[b.ID].Has() || held != nil && held(b.ID) || goneBy(&b, sessions, held)))
 }
 
 // ideaList is the Ideate list: the create row, then each Initiative with members
@@ -607,7 +609,7 @@ func section(body []ideaRow, flip map[string]bool, h ideaRow, place string, full
 // Backlog (backlogInit) is placed nowhere (ADR 0314 §2).
 // Never a function of folds. It doesn't use band(): Initiative rows take their state from
 // the cut session, not leafState.
-func (g graphData) ideaBands() (wait, front, paused []ideaRow) {
+func (g graphData) ideaBands() (wait, dead, front, paused []ideaRow) {
 	triage := triageInits(g.beads, g.sessions, g.isHeld)
 	for i := range g.beads {
 		b := &g.beads[i]
@@ -622,6 +624,9 @@ func (g graphData) ideaBands() (wait, front, paused []ideaRow) {
 				if b.Status == "in_progress" { // an open Signal is not in triage
 					wait = append(wait, r)
 				}
+			case sExited, sGone: // a dead triage session: after the alive waiting rows (ADR 0439 §3)
+				r.dead = true
+				dead = append(dead, r)
 			case sReady:
 				front = append(front, r)
 			case sPaused:
@@ -636,8 +641,11 @@ func (g graphData) ideaBands() (wait, front, paused []ideaRow) {
 			switch {
 			case humanWait(s, false) != "":
 				wait = append(wait, r)
+			case s.State == session.Exited || g.gone(b): // dead cut session, at any priority, drained or not
+				r.dead = true
+				dead = append(dead, r)
 			case b.Priority >= 3: // parked: neither frontier nor paused (ADR 0314 §2)
-			case s.State != session.Alive && drained:
+			case !s.Has() && drained:
 				front = append(front, r)
 			case g.ownPausedReady(b):
 				paused = append(paused, r)
@@ -645,7 +653,7 @@ func (g graphData) ideaBands() (wait, front, paused []ideaRow) {
 		}
 	}
 	seen := map[string]bool{}
-	for _, r := range slices.Concat(wait, front, paused) {
+	for _, r := range slices.Concat(wait, dead, front, paused) {
 		if r.b != nil {
 			seen[r.b.ID] = true
 		}
@@ -667,15 +675,16 @@ func (g graphData) ideaBands() (wait, front, paused []ideaRow) {
 	}
 	cmp := func(a, b ideaRow) int { return g.rowCmp(bead(a), bead(b)) }
 	slices.SortStableFunc(wait, cmp)
+	slices.SortStableFunc(dead, cmp)
 	slices.SortStableFunc(front, cmp)
 	slices.SortStableFunc(paused, cmp)
 	return
 }
 
-// ideaAct is the three bands, concatenated.
+// ideaAct is the bands, concatenated: waiting, dead, frontier, paused.
 func (g graphData) ideaAct() []ideaRow {
-	wait, front, paused := g.ideaBands()
-	return slices.Concat(wait, front, paused)
+	wait, dead, front, paused := g.ideaBands()
+	return slices.Concat(wait, dead, front, paused)
 }
 
 // ideaActionable is the Actionable header, then its rows or the placeholder while unfolded.
@@ -828,6 +837,16 @@ func (t ideaTab) bindingsAt(c ideaRow) []key.Binding {
 	case c.sec:
 		bs = append(bs, keyFold)
 	case c.place:
+	case c.dead: // a dead row hints what acts on it: resume on an exited session (and bg), nothing to enter on a gone one; x follows
+		if v := t.gate.enterVerb(cmp.Or(b, c.init)); v != "" {
+			bs = append(bs, verbKey("enter", v))
+			if t.gate.sessions[cmp.Or(b, c.init).ID].State == session.Exited {
+				bs = append(bs, keyBg)
+			}
+		}
+		if !t.open {
+			bs = append(bs, keyDetail)
+		}
 	case c.act && c.init != nil: // the combined Initiative row: the drained hint row's hints
 		bs = append(bs, enter)
 		if !t.open {
@@ -1064,7 +1083,11 @@ func (t ideaTab) beadText(b *bd.Bead) string {
 	if len(b.Labels) > 0 {
 		labels = strings.Join(b.Labels, ", ")
 	}
-	return t.gate.sbrn(b, b.Title, true, 0) + "\n\n" + labelField("parent", parent) + "\n" + labelField("labels", labels) + "\n\n" +
+	fields := labelField("parent", parent) + "\n" + labelField("labels", labels)
+	if st := t.gate.leafState(b); st == sExited || st == sGone { // a Dead session: the drawer agrees with its row (ADR 0439 §4)
+		fields += "\n" + labelField("state", leafWords[st])
+	}
+	return t.gate.sbrn(b, b.Title, true, 0) + "\n\n" + fields + "\n\n" +
 		t.gate.beadBody(b, true)
 }
 
@@ -1118,6 +1141,7 @@ func (t ideaTab) trailer(r ideaRow) string {
 
 func (t ideaTab) line(r ideaRow, blockers map[string]bool) (string, string) {
 	g := t.gate
+	g.actRow = r.act && !r.live
 	gut := t.gutter(r, blockers)
 	ind := strings.Repeat("  ", r.depth)
 	const slot = "  " // the blank caret slot a row that cannot fold keeps, so siblings share a column

@@ -8,33 +8,30 @@ import (
 	"jayulabs.org/mugicrew/contract"
 )
 
+// seedStore puts the two closed members, outside the default set, into the graph.
+func seedStore(t *testing.T) {
+	t.Helper()
+	graph(t).Seed(
+		bd.Bead{ID: "k1", Status: "closed", Title: "Done one", Kind: contract.KindBuild, Parent: "head"},
+		bd.Bead{ID: "k2", Status: "closed", Title: "Done two", Kind: contract.KindBuild, Parent: "head"},
+	)
+}
+
 // subtreeModel is a Graph-tab Model scoped to the open Chart "head", whose closed
 // members "k1" and "k2" are not open or default, with the subtree claim seeded on them.
-// bd list --all is a failure: a scope must never read it.
+// A scope never reads every closed bead: a decoy closed bead stays unloaded.
 func subtreeModel(t *testing.T) Model {
 	t.Helper()
-	open := []bd.Bead{{ID: "head", Status: "open", Title: "Head", Kind: contract.KindChart, Container: true}}
-	store := map[string]bd.Bead{
-		"k1": {ID: "k1", Status: "closed", Title: "Done one", Kind: contract.KindBuild, Parent: "head"},
-		"k2": {ID: "k2", Status: "closed", Title: "Done two", Kind: contract.KindBuild, Parent: "head"},
-	}
+	open := []bd.Bead{{ID: "head", Status: "open", Title: "Head", Kind: contract.KindErrand, Container: true}}
 	def := []bd.Bead{}
 	claimStubs(t, &open, &def, nil, nil)
-	seam(t, &listAll, func() ([]bd.Bead, error) {
-		t.Error("bd list --all read under a scope")
-		return nil, nil
-	})
-	seam(t, &listByID, func(ids []string) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, id := range ids {
-			if b, ok := store[id]; ok {
-				out = append(out, b)
-			}
-		}
-		return out, nil
-	})
+	graph(t).Seed(bd.Bead{ID: "decoy", Status: "closed", Title: "Elsewhere", Kind: contract.KindBuild}) // only a read of every closed bead loads it
 	m := sized(t, 120, 30)
 	m = runLoad(t, m, m.loadSlow())
+	if loaded(m, "decoy") {
+		t.Fatal("a scoped load read every closed bead")
+	}
+	seedStore(t) // after the load: a send of new beads replaces the graph
 	m.tab = tabGraph
 	m.tabs = slices.Clone(m.tabs)
 	m.tabs[tabGraph] = gr(m).scopeTo("head", "head")
@@ -79,6 +76,7 @@ func TestSubtreeClaimReleasedOffGraphAndReReadOnEntry(t *testing.T) {
 	if !m.subtree["k1"] {
 		t.Fatalf("set forgotten: %v", m.subtree)
 	}
+	seedStore(t) // the loads off Graph evicted them and replaced the graph
 	nm, cmd := m.enter(tabGraph)
 	m = nm.(Model)
 	if g := gr(m); !g.searching || !g.entry {
@@ -127,7 +125,7 @@ func TestBareScopeNeverClaimsAllClosed(t *testing.T) {
 	if m.claimsAllClosed() {
 		t.Error("a bare scope claims every closed bead")
 	}
-	m = runLoad(t, m, m.loadSlow()) // listAll fails the test if read
+	m = runLoad(t, m, m.loadSlow())
 	nm, cmd := m.enter(tabGraph)
 	runLoad(t, nm.(Model), cmd)
 }

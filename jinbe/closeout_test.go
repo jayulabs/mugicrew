@@ -2,11 +2,13 @@ package jinbe
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
@@ -16,18 +18,17 @@ const disc2 = "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
 
 // coRec records the close-out pass's side effects beyond jinbeSeamRec's sends.
 type coRec struct {
-	ledger   []string // "<bead> <line>" appended to notes
 	bodies   []string // container body writes
 	fetched  []string
 	have     bool            // the clone holds the target head
 	reached  map[string]bool // integrate sha → reachable from the head
-	signals  []bd.Bead       // the stranded-commits Signals found
-	carriers []bd.Bead       // the Specs and Charts a carrier read finds beside the Signals
+	signals  []bd.Bead       // Signals seeded discovered-from the filed beads and the Landing
+	carriers []bd.Bead       // Specs and Charts seeded discovered-from the filed beads, beside the Signals
 	shas     map[string]string
 	subjects map[string]string  // integrate sha8 → commit subject
-	pivots   map[string]bd.Bead // pivot id → the bead a by-id read finds
-	readErr  error              // the carrier reads' failure
-	reads    int                // carrier reads made
+	pivots   map[string]bd.Bead // pivot id → the bead seeded under it; an id absent is a missing pivot
+	writeErr error              // fails the ledger append
+	readErr  error              // fails the carrier reads (Edges on each origin) and the pivot read of mc-a
 }
 
 func filed(id, status, reason string, sources ...string) bd.Bead {
@@ -42,43 +43,76 @@ func closeOutRun(t *testing.T, r *jinbeSeamRec, c *coRec, target closeOutTarget,
 	t.Helper()
 	r.threadKids = kids
 	stubJinbeSeams(t, r)
-	oPivot := pivotByID
-	oCar, oHas, oFetch, oReach, oSig, oAppend, oUpdate, oShow, oNew, oSubj := carriersFrom, hasCommit, fetchCommit, isReachable, signalsFrom, appendNotes, updateBody, showBead, newestByTrailer, commitSubj
+	oHas, oFetch, oReach, oNew, oSubj := hasCommit, fetchCommit, isReachable, newestByTrailer, commitSubj
 	t.Cleanup(func() {
-		pivotByID = oPivot
-		carriersFrom = oCar
-		hasCommit, fetchCommit, isReachable, signalsFrom, appendNotes, updateBody, showBead, newestByTrailer, commitSubj = oHas, oFetch, oReach, oSig, oAppend, oUpdate, oShow, oNew, oSubj
+		hasCommit, fetchCommit, isReachable, newestByTrailer, commitSubj = oHas, oFetch, oReach, oNew, oSubj
 	})
 	commitSubj = func(_ git.Repo, sha string) (string, error) { return c.subjects[sha], nil }
 	hasCommit = func(git.Repo, string) bool { return c.have }
 	fetchCommit = func(_ git.Repo, sha string) error { c.fetched = append(c.fetched, sha); return nil }
 	isReachable = func(_ git.Repo, sha, _ string) bool { return c.reached[sha] }
-	signalsFrom = func(string) ([]bd.Bead, error) { return c.signals, nil }
-	carriersFrom = func(string) ([]bd.Bead, error) { return c.carriers, nil }
-	if c.readErr != nil || c.pivots != nil || c.signals != nil {
-		signalsFrom = func(string) ([]bd.Bead, error) { c.reads++; return c.signals, c.readErr }
-		carriersFrom = func(string) ([]bd.Bead, error) {
-			c.reads++
-			return append(slices.Clone(c.signals), c.carriers...), c.readErr
-		}
-	}
-	pivotByID = func(id string) (bd.Bead, error) {
-		c.reads++
-		if c.readErr != nil {
-			return bd.Bead{}, c.readErr
-		}
-		if b, ok := c.pivots[id]; ok {
-			return b, nil
-		}
-		return bd.Bead{}, errors.New("bd show: bead " + id + " not found")
-	}
-	appendNotes = func(id, line string) error { c.ledger = append(c.ledger, id+" "+line); return nil }
-	updateBody = func(_ string, args []string) error { c.bodies = append(c.bodies, args[1]); return nil }
-	showBead = func(string) (bd.Bead, error) { return bd.Bead{ID: "ws-cp", Description: "Spec: x\n"}, nil }
 	newestByTrailer = func(_ git.Repo, _, trailer string) (string, error) { return c.shas[trailer], nil }
+	g := r.rg // the rig's graph, its kids already the container's children
+	seedCarriers(g, c, target, kids)
 	cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Title: "Ship", Status: "open", Description: "Spec: x\n"}
-	return closeOutArm(cp, legs{}, &forge.MR{IID: 7, SHA: "pushed"}, "checkpoint/ws-cp", target)
+	// the close-out lines write through the shared-body helper onto a seeded graph; c.bodies is
+	// the body each written bead ends with, when the pass changed it
+	seeded := []bd.Bead{cp}
+	if target.watch.ID != "" {
+		seeded = append(seeded, target.watch)
+	}
+	g.Seed(seeded...)
+	err := closeOutArm(cp, legs{}, &forge.MR{IID: 7, SHA: "pushed"}, "checkpoint/ws-cp", target)
+	for _, b := range seeded {
+		if got := g.Bead(b.ID).Description; got != b.Description {
+			c.bodies = append(c.bodies, got)
+		}
+	}
+	return err
 }
+
+// seedCarriers puts c's Signals, carriers and pivots on g: the Signals and carriers discovered-from
+// every filed bead and the target's Landing, the pivots as plain beads, and the read failure on
+// the Edges reads of those origins and the Show of the pivot mc-a.
+func seedCarriers(g *bdtest.Fake, c *coRec, target closeOutTarget, kids []bd.Bead) {
+	origins := []string{}
+	for _, k := range kids {
+		origins = append(origins, k.ID)
+	}
+	if target.landing.ID != "" {
+		origins = append(origins, target.landing.ID)
+	}
+	for i, b := range c.signals {
+		if b.ID == "" {
+			b.ID = fmt.Sprintf("ws-sig%d", i)
+		}
+		b.Kind, b.DiscoveredFrom = contract.KindSignal, origins
+		g.Seed(b)
+	}
+	for i, b := range c.carriers {
+		if b.ID == "" {
+			b.ID = fmt.Sprintf("ws-car%d", i)
+		}
+		b.DiscoveredFrom = origins
+		g.Seed(b)
+	}
+	for id, b := range c.pivots {
+		b.ID = id
+		g.Seed(b)
+	}
+	if c.writeErr != nil {
+		g.FailOn("AppendNotes", "*", c.writeErr)
+	}
+	if c.readErr != nil {
+		for _, o := range origins {
+			g.FailOn("Edges", o, c.readErr)
+		}
+		g.FailOn("Show", "mc-a", c.readErr)
+	}
+}
+
+// notesOf is the notes the filed bead id ends the run with.
+func notesOf(r *jinbeSeamRec, id string) string { return r.rg.Bead(id).Notes }
 
 func replies(r *jinbeSeamRec) []string {
 	return slices.DeleteFunc(slices.Clone(r.sends), func(s string) bool { return !strings.HasPrefix(s, "reply ") })
@@ -94,8 +128,8 @@ func TestCloseOutNoFixBeadClosesOutAtClose(t *testing.T) {
 	if !slices.Equal(r.sends, want) {
 		t.Errorf("sends %q, want %q", r.sends, want)
 	}
-	if !slices.Equal(c.ledger, []string{"ws-a Closed out: " + disc1}) {
-		t.Errorf("ledger %q", c.ledger)
+	if got := notesOf(r, "ws-a"); got != "Closed out: "+disc1 {
+		t.Errorf("ws-a notes %q, want its ledger line", got)
 	}
 }
 
@@ -202,8 +236,8 @@ func TestCloseOutOneReplyPerBeadAndResolveOnlyWhenAllAreOut(t *testing.T) {
 	if got := replies(r); len(got) != 1 {
 		t.Fatalf("replies %q, want one for the one closed bead, though it has two notes here", got)
 	}
-	if slices.Contains(r.sends, "resolve "+disc1) || len(c.ledger) != 0 {
-		t.Errorf("an open sibling bead must keep the thread unresolved and unrecorded: sends %q ledger %q", r.sends, c.ledger)
+	if slices.Contains(r.sends, "resolve "+disc1) || notesOf(r, "ws-a") != "" || notesOf(r, "ws-b") != "" {
+		t.Errorf("an open sibling bead must keep the thread unresolved and unrecorded: sends %q notes %q %q", r.sends, notesOf(r, "ws-a"), notesOf(r, "ws-b"))
 	}
 	// the sibling closes: the first reply is already on the thread, so only the second posts
 	r2 := &jinbeSeamRec{discussions: []forge.Discussion{thread(disc1, note(1, 5, "a"), note(2, 5, "b"), note(3, 5, renderReply(a, "g00d", "jinbe", verdictClosed, "", "", nil)))}}
@@ -275,8 +309,8 @@ func TestCloseOutFailuresAreRecordedAndRetried(t *testing.T) {
 	if err := closeOutRun(t, r, c, closeOutTarget{head: "pushed"}, a); err != nil {
 		t.Fatalf("a Forge failure is recorded, not returned: %v", err)
 	}
-	if len(c.bodies) != 1 || !strings.Contains(c.bodies[0], "Close-outs failing: 1: boom") || len(c.ledger) != 0 || slices.Contains(r.sends, "resolve "+disc1) {
-		t.Errorf("bodies %q ledger %q sends %q: want the failing line, no ledger, no resolve", c.bodies, c.ledger, r.sends)
+	if len(c.bodies) != 1 || !strings.Contains(c.bodies[0], "Close-outs failing: 1: boom") || notesOf(r, "ws-a") != "" || slices.Contains(r.sends, "resolve "+disc1) {
+		t.Errorf("bodies %q notes %q sends %q: want the failing line, no ledger, no resolve", c.bodies, notesOf(r, "ws-a"), r.sends)
 	}
 	r.replyErr = forge.ErrRateLimited
 	if err := closeOutRun(t, r, &coRec{}, closeOutTarget{head: "pushed"}, a); !errors.Is(err, forge.ErrRateLimited) {
@@ -284,15 +318,27 @@ func TestCloseOutFailuresAreRecordedAndRetried(t *testing.T) {
 	}
 }
 
+// A ledger write that fails is warned about, not returned: the reply and resolve stand and the
+// bead's notes stay unwritten, so a later pass finds the thread by its Forge reply marker.
+func TestCloseOutLedgerWriteFailureDoesNotFailThePass(t *testing.T) {
+	r := &jinbeSeamRec{discussions: []forge.Discussion{thread(disc1, note(1, 5, "x"))}}
+	c := &coRec{writeErr: errors.New("bd down")}
+	if err := closeOutRun(t, r, c, closeOutTarget{head: "pushed"}, filed("ws-a", "closed", "done", disc1+" 1")); err != nil {
+		t.Fatalf("a ledger write failure is warned, not returned: %v", err)
+	}
+	if len(replies(r)) != 1 || !slices.Contains(r.sends, "resolve "+disc1) || notesOf(r, "ws-a") != "" {
+		t.Errorf("sends %q notes %q, want the reply and resolve and no ledger line", r.sends, notesOf(r, "ws-a"))
+	}
+}
+
 func TestCloseOutOnAChartUsesGrillings(t *testing.T) {
 	g := filed("ws-g", "closed", "no edit needed", disc1+" 1")
-	g.Kind = contract.KindGrilling
+	g.Kind, g.Parent = contract.KindGrilling, "ws-ch"
 	r := &jinbeSeamRec{discussions: []forge.Discussion{thread(disc1, note(1, 5, "x"))}}
 	r.threadKids = []bd.Bead{g}
 	stubJinbeSeams(t, r)
-	oAppend, oNew := appendNotes, newestByTrailer
-	t.Cleanup(func() { appendNotes, newestByTrailer = oAppend, oNew })
-	appendNotes = func(string, string) error { return nil }
+	oNew := newestByTrailer
+	t.Cleanup(func() { newestByTrailer = oNew })
 	newestByTrailer = func(git.Repo, string, string) (string, error) { return "", nil }
 	chart := bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open"}
 	if err := closeOutArm(chart, legs{}, &forge.MR{IID: 7}, "chart/ws-ch", closeOutTarget{head: "pushed"}); err != nil {
@@ -300,6 +346,9 @@ func TestCloseOutOnAChartUsesGrillings(t *testing.T) {
 	}
 	if got := replies(r); len(got) != 1 {
 		t.Errorf("replies %q, want one for the grilling", got)
+	}
+	if got := notesOf(r, "ws-g"); got != "Closed out: "+disc1 {
+		t.Errorf("ws-g notes %q, want its ledger line", got)
 	}
 }
 
@@ -345,8 +394,8 @@ func TestCloseOutDiscussionGoneFromTheForgeIsLedgeredOnce(t *testing.T) {
 	if err := closeOutRun(t, r, c, closeOutTarget{head: "pushed"}, filed("ws-a", "closed", "done", disc1+" 1")); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.sends) != 0 || !slices.Equal(c.ledger, []string{"ws-a Closed out: " + disc1}) {
-		t.Errorf("sends %q ledger %q, want no Forge write and the thread settled", r.sends, c.ledger)
+	if len(r.sends) != 0 || notesOf(r, "ws-a") != "Closed out: "+disc1 {
+		t.Errorf("sends %q notes %q, want no Forge write and the thread settled", r.sends, notesOf(r, "ws-a"))
 	}
 }
 
@@ -425,8 +474,8 @@ func TestCloseOutCarrierReadFailureIsRecordedAndPostsNothing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(r.sends) != 0 || len(c.ledger) != 0 || len(c.bodies) != 1 || !strings.Contains(c.bodies[0], "Close-outs failing: 1: graph down") {
-			t.Errorf("%q: sends %q ledger %q bodies %q, want a recorded failure and no reply", reason, r.sends, c.ledger, c.bodies)
+		if len(r.sends) != 0 || notesOf(r, "ws-a") != "" || len(c.bodies) != 1 || !strings.Contains(c.bodies[0], "Close-outs failing: 1: graph down") {
+			t.Errorf("%q: sends %q notes %q bodies %q, want a recorded failure and no reply", reason, r.sends, notesOf(r, "ws-a"), c.bodies)
 		}
 	}
 }
@@ -434,11 +483,14 @@ func TestCloseOutCarrierReadFailureIsRecordedAndPostsNothing(t *testing.T) {
 func TestCloseOutOtherVerdictsReadNoCarrier(t *testing.T) {
 	for _, reason := range []string{"accepted: ok", "rejected: no", "answered: yes", "plain"} {
 		c := &coRec{signals: []bd.Bead{{ID: "ws-s1", Title: "First"}}, pivots: map[string]bd.Bead{}}
-		if _, err := deferredReply(t, c, reason); err != nil {
+		r, err := deferredReply(t, c, reason)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if c.reads != 0 {
-			t.Errorf("%q: %d carrier reads, want none", reason, c.reads)
+		for _, call := range r.rg.Calls() {
+			if strings.HasPrefix(call, "Edges ws-a") || strings.HasPrefix(call, "Show mc-") {
+				t.Errorf("%q: made carrier read %q, want none", reason, call)
+			}
 		}
 	}
 }

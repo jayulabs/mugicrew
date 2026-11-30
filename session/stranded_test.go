@@ -2,10 +2,12 @@ package session
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/route"
@@ -84,8 +86,6 @@ func TestStrandedSignal(t *testing.T) {
 // settle releases an in_progress Initiative; closed and open ones, and in_progress
 // Errand, Surgery and Discussion, are left alone (Spec mc-so2z FR8, FR9).
 func TestSettleInitiativeClaim(t *testing.T) {
-	origShow, origRelease := showBead, releaseClaim
-	defer func() { showBead, releaseClaim = origShow, origRelease }()
 	for _, tc := range []struct {
 		kind    contract.Kind
 		status  string
@@ -100,11 +100,16 @@ func TestSettleInitiativeClaim(t *testing.T) {
 		{contract.KindCheckup, "in_progress", false},
 	} {
 		t.Run(string(tc.kind)+"/"+tc.status, func(t *testing.T) {
-			showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Kind: tc.kind, Status: tc.status}, nil }
-			released := false
-			releaseClaim = func(string) error { released = true; return nil }
-			if _, err := settle("b"); err != nil || released != tc.release {
-				t.Errorf("released = %v, err = %v, want released %v", released, err, tc.release)
+			b := bd.Bead{ID: "b", Kind: tc.kind, Status: tc.status}
+			if tc.status == "in_progress" {
+				b = bdtest.Claimed(b)
+			}
+			g := bdtest.New(t, b)
+			if _, err := settle("b"); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			if released := slices.Contains(g.Calls(), "Unclaim b"); released != tc.release {
+				t.Errorf("released = %v, want released %v", released, tc.release)
 			}
 		})
 	}

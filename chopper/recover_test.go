@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
@@ -30,10 +31,13 @@ func hitl() bd.Bead {
 	return bd.Bead{ID: "mc-a", Kind: contract.KindSurgery, Parent: "mc-cp", Status: "in_progress", Labels: []string{"paused:abandoned"}}
 }
 
-// world is the bead and host Recover's seams read and write: stub wires every
-// seam to it, recording each write (and each liveness probe) in order.
+// world is the host Recover's non-bd seams read and write, with the bead and its Drafts seeded
+// into a bdtest fake by stub. calls logs the non-bd seams (lock, probe, abort rebase, drop); a
+// lock and a probe taken once the bead is fenced paused:recovering say so, which keeps ADR 0127's
+// check → fence → re-check order proven (ADR 0463 item 1). The bd writes are read off the fake.
 type world struct {
-	bead   bd.Bead
+	bead   bd.Bead // seeded; a claimed (in_progress) bead is held by the test actor
+	g      *bdtest.Fake
 	tree   string
 	files  int
 	rebase bool // the tree is stopped mid-rebase, its HEAD detached
@@ -43,7 +47,7 @@ type world struct {
 	cwd    []int
 	cwdErr error            // the cwd scan fails
 	sess   session.Info     // the bead's session; zero is gone
-	fail   map[string]error // a write's name → its error
+	fail   map[string]error // a seam's name → its error: an abort rebase or drop, by the logged call
 	bare   bool             // a shell with no graph dir: stub leaves BEADS_DIR unset
 	calls  []string
 	probes int
@@ -58,6 +62,49 @@ func set[T any](t *testing.T, p *T, v T) {
 	t.Cleanup(func() { *p = orig })
 }
 
+// seed is bead as the fake holds it: a claimed bead is held by the test actor.
+func seed(b bd.Bead) bd.Bead {
+	if b.Status == "in_progress" && b.Assignee == "" {
+		b = bdtest.Claimed(b)
+	}
+	return b
+}
+
+// now is the bead as the graph holds it.
+func (w *world) now() bd.Bead { return w.g.Bead(w.bead.ID) }
+
+// drafted seeds ids as the bead's Drafts.
+func (w *world) drafted(ids ...string) {
+	for _, id := range ids {
+		w.g.Seed(bdtest.Draft(w.bead.ID, bd.Bead{ID: id, Kind: contract.KindBuild}))
+	}
+}
+
+// reset seeds b as the bead, leaving its Drafts.
+func (w *world) reset(b bd.Bead) {
+	w.bead = b
+	w.g.Seed(seed(b))
+}
+
+// writes is the fake's calls that changed the graph, reads dropped.
+func (w *world) writes() []string {
+	return slices.DeleteFunc(w.g.Calls(), func(c string) bool {
+		verb, _, _ := strings.Cut(c, " ")
+		return slices.Contains([]string{"Show", "List", "Ready", "Edges", "Comments", "Skeleton", "SearchClosed", "GraphDir"}, verb)
+	})
+}
+
+// fenced reports whether the bead stands paused:recovering now.
+func (w *world) fenced() bool { return bd.PausedBy(w.now(), bd.PausedRecovering) }
+
+// seen is name, marked once the bead is fenced.
+func (w *world) seen(name string) string {
+	if w.fenced() {
+		return name + " fenced"
+	}
+	return name
+}
+
 func stub(t *testing.T, w *world) {
 	t.Helper()
 	if w.bare {
@@ -65,6 +112,8 @@ func stub(t *testing.T, w *world) {
 	} else {
 		t.Setenv("BEADS_DIR", t.TempDir()) // the sandbox has no repo to resolve a graph dir from
 	}
+	w.g = bdtest.New(t, seed(w.bead))
+	w.drafted(w.drafts...)
 	write := func(name string, apply func()) error {
 		w.calls = append(w.calls, name)
 		if err := w.fail[name]; err != nil {
@@ -73,7 +122,6 @@ func stub(t *testing.T, w *world) {
 		apply()
 		return nil
 	}
-	set(t, &show, func(string) (bd.Bead, error) { b := w.bead; b.Labels = slices.Clone(b.Labels); return b, nil })
 	set(t, &holderAcross, func(branch string, _ map[string]string) (git.Holder, git.Repo, error) {
 		if branch != "effort/"+w.bead.ID {
 			t.Errorf("tree looked up on %s, want effort/%s", branch, w.bead.ID)
@@ -87,7 +135,6 @@ func stub(t *testing.T, w *world) {
 		return write("abort rebase "+p, func() { w.rebase, w.files = false, w.after })
 	})
 	set(t, &dirtyFiles, func(string) (int, error) { return w.files, nil })
-	set(t, &drafts, func(string) ([]string, error) { return w.drafts, nil })
 	set(t, &sessions, func() (map[string]session.Info, error) {
 		if !w.sess.Has() {
 			return nil, nil
@@ -96,7 +143,7 @@ func stub(t *testing.T, w *world) {
 	})
 	set(t, &probe, func(string) []int {
 		w.probes++
-		w.calls = append(w.calls, "probe")
+		w.calls = append(w.calls, w.seen("probe"))
 		if w.probe == nil {
 			return nil
 		}
@@ -107,27 +154,14 @@ func stub(t *testing.T, w *world) {
 		return slices.DeleteFunc(slices.Clone(w.cwd), func(p int) bool { return slices.Contains(exclude, p) }), w.cwdErr
 	})
 	set(t, &loopState, func() (string, error) {
-		w.calls = append(w.calls, "lock")
+		w.calls = append(w.calls, w.seen("lock"))
 		if w.loop == "" {
 			return looplock.Off, nil
 		}
 		return w.loop, nil
 	})
 	set(t, &lineage, func(pid int) []int { return []int{pid, 1} })
-	set(t, &pause, func(_, c string) error {
-		return write("pause "+c, func() { w.bead.Labels = append(w.bead.Labels, "paused:"+c) })
-	})
-	set(t, &unpause, func(_, c string) error {
-		return write("unpause "+c, func() {
-			w.bead.Labels = slices.DeleteFunc(w.bead.Labels, func(l string) bool { return l == "paused:"+c })
-		})
-	})
 	set(t, &dropTree, func(p string) error { return write("drop "+p, func() { w.tree, w.files = "", 0 }) })
-	set(t, &deleteDrafts, func(string) (ids []string, err error) {
-		err = write("delete drafts", func() { ids, w.drafts = w.drafts, nil })
-		return ids, err
-	})
-	set(t, &unclaim, func(string) error { return write("unclaim", func() { w.bead.Status = "open" }) })
 }
 
 // Judge encodes the AFK rows of ADR 0127 §2 as amended by ADR 0391: a live
@@ -216,10 +250,15 @@ func TestRecoverRepairsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"lock", "probe", "pause recovering", "lock", "probe", "drop /tmp/mugicrew-wt-1/wt", "delete drafts", "unclaim",
-		"unpause abandoned", "unpause foreign-hold", "unpause recovering"}
+	want := []string{"lock", "probe", "lock fenced", "probe fenced", "drop /tmp/mugicrew-wt-1/wt"}
 	if !slices.Equal(w.calls, want) {
 		t.Errorf("calls = %q\nwant    %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || b.Assignee != "" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("bead = %+v, want unclaimed with every pause lifted", b)
+	}
+	if ds, _ := bd.Drafts("mc-a"); len(ds) != 0 {
+		t.Errorf("Drafts left: %v", bd.IDs(ds))
 	}
 	lines := []string{"fenced with paused:recovering", "dropped tree /tmp/mugicrew-wt-1/wt", "deleted Drafts mc-d1, mc-d2", "unclaimed", "lifted abandoned, foreign-hold, recovering"}
 	if !slices.Equal(r.Lines, lines) || len(r.Remaining) != 0 {
@@ -242,8 +281,8 @@ func TestRecoverNothingToRecover(t *testing.T) {
 	w := &world{bead: bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "open", Labels: []string{"paused:foreign-hold"}}}
 	stub(t, w)
 	r, err := Recover("mc-a", Opts{})
-	if err != nil || r.Verdict != "" || len(w.calls) != 0 || len(*evs) != 0 {
-		t.Errorf("Recover = %+v, %v; calls %q events %v, want nothing", r, err, w.calls, *evs)
+	if err != nil || r.Verdict != "" || len(w.calls) != 0 || len(w.writes()) != 0 || len(*evs) != 0 {
+		t.Errorf("Recover = %+v, %v; calls %q writes %q events %v, want nothing", r, err, w.calls, w.writes(), *evs)
 	}
 }
 
@@ -258,8 +297,11 @@ func TestRecoverSkipsAbsentLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"lock", "probe", "pause recovering", "lock", "probe", "unpause abandoned", "unpause recovering"}; !slices.Equal(w.calls, want) {
+	if want := []string{"lock", "probe", "lock fenced", "probe fenced"}; !slices.Equal(w.calls, want) {
 		t.Errorf("calls = %q, want %q", w.calls, want)
+	}
+	if b := w.now(); len(bd.PausedCauses(b)) != 0 || slices.Contains(w.g.Calls(), "Unclaim mc-a") || slices.ContainsFunc(w.g.Calls(), func(c string) bool { return strings.HasPrefix(c, "Delete") }) {
+		t.Errorf("bead %+v, calls %q, want only the fence and its lifts", b, w.g.Calls())
 	}
 	if want := []string{"fenced with paused:recovering", "lifted abandoned, recovering"}; !slices.Equal(r.Lines, want) {
 		t.Errorf("lines = %q, want %q", r.Lines, want)
@@ -271,15 +313,16 @@ func TestRecoverSkipsAbsentLeftovers(t *testing.T) {
 func TestRecoverFailedStepRollsForward(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	boom := errors.New("bd down")
-	w := &world{bead: stranded(), tree: "/tmp/mugicrew-wt-1/wt", drafts: []string{"mc-d1"}, fail: map[string]error{"unclaim": boom}}
+	w := &world{bead: stranded(), tree: "/tmp/mugicrew-wt-1/wt", drafts: []string{"mc-d1"}}
 	stub(t, w)
+	w.g.FailOn("Unclaim", "mc-a", boom)
 	_, err := Recover("mc-a", Opts{})
 	var f *Failed
 	if !errors.As(err, &f) || f.Step != "unclaim" || !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the unclaim step failed", err)
 	}
-	if !strings.Contains(err.Error(), "re-run mugicrew recover mc-a") || !bd.PausedBy(w.bead, bd.PausedRecovering) {
-		t.Errorf("a failed step must leave the fence and say re-run: %v, labels %q", err, w.bead.Labels)
+	if !strings.Contains(err.Error(), "re-run mugicrew recover mc-a") || !w.fenced() {
+		t.Errorf("a failed step must leave the fence and say re-run: %v, labels %q", err, w.now().Labels)
 	}
 	if names := eventlogtest.Names(*evs); !slices.Equal(names, []string{"recover.failed"}) {
 		t.Fatalf("events = %v, want one recover.failed", names)
@@ -288,13 +331,17 @@ func TestRecoverFailedStepRollsForward(t *testing.T) {
 		t.Errorf("recover.failed = %v", a)
 	}
 
-	*evs, w.calls, w.fail = nil, nil, nil
+	w.g.Heal("Unclaim", "mc-a")
+	*evs, w.calls = nil, nil
 	r, err := Recover("mc-a", Opts{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"lock", "probe", "lock", "probe", "unclaim", "unpause abandoned", "unpause recovering"}; !slices.Equal(w.calls, want) {
+	if want := []string{"lock fenced", "probe fenced", "lock fenced", "probe fenced"}; !slices.Equal(w.calls, want) {
 		t.Errorf("re-run calls = %q, want %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("re-run left %+v, want unclaimed and unpaused", b)
 	}
 	if want := []string{"unclaimed", "lifted abandoned, recovering"}; !slices.Equal(r.Lines, want) {
 		t.Errorf("re-run lines = %q, want %q", r.Lines, want)
@@ -320,8 +367,8 @@ func TestRecoverRecheckRefusalLeavesFence(t *testing.T) {
 	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "mugicrew abort mc-a") || !strings.Contains(err.Error(), "paused:recovering stays") {
 		t.Fatalf("err = %v, want refused naming abort and the fence left", err)
 	}
-	if want := []string{"lock", "probe", "pause recovering", "lock", "probe"}; !slices.Equal(w.calls, want) || !bd.PausedBy(w.bead, bd.PausedRecovering) {
-		t.Errorf("calls = %q labels %q, want the fence left and nothing repaired", w.calls, w.bead.Labels)
+	if want := []string{"lock", "probe", "lock fenced", "probe fenced"}; !slices.Equal(w.calls, want) || !w.fenced() || w.now().Status != "in_progress" {
+		t.Errorf("calls = %q bead %+v, want the fence left and nothing repaired", w.calls, w.now())
 	}
 	if names := eventlogtest.Names(*evs); !slices.Equal(names, []string{"recover.refused"}) || (*evs)[0].Attrs["reason"] != err.Error() {
 		t.Errorf("events = %v, want one recover.refused with the reason", *evs)
@@ -339,8 +386,8 @@ func TestRecoverKeepsManualAndIntegrateConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{bd.PausedManual, bd.PausedIntegrateConflict, bd.PausedFailing}; !slices.Equal(r.Remaining, want) || !slices.Equal(bd.PausedCauses(w.bead), want) {
-		t.Errorf("remaining = %q, labels %q, want %q kept", r.Remaining, w.bead.Labels, want)
+	if want := []string{bd.PausedManual, bd.PausedIntegrateConflict, bd.PausedFailing}; !slices.Equal(r.Remaining, want) || !slices.Equal(bd.PausedCauses(w.now()), want) {
+		t.Errorf("remaining = %q, labels %q, want %q kept", r.Remaining, w.now().Labels, want)
 	}
 	if got := (*evs)[0].Attrs["remaining"].([]string); !slices.Equal(got, []string{"manual", "integrate-conflict", "failing"}) {
 		t.Errorf("recover.done remaining = %q", got)
@@ -358,8 +405,8 @@ func TestRecoverDirtyTree(t *testing.T) {
 	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "/tmp/mugicrew-wt-1/wt") || !strings.Contains(err.Error(), "--discard") {
 		t.Fatalf("err = %v, want refused naming the path and --discard", err)
 	}
-	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) {
-		t.Errorf("calls = %q, want no write", w.calls)
+	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) || len(w.writes()) != 0 {
+		t.Errorf("calls = %q writes %q, want no write", w.calls, w.writes())
 	}
 	*evs, w.calls = nil, nil
 	r, err := Recover("mc-a", Opts{Discard: true})
@@ -402,19 +449,19 @@ func TestRecoverOrphanWithLoopOn(t *testing.T) {
 	if err != nil || r.Verdict != Dead || (*evs)[len(*evs)-1].Attrs["verdict"] != Dead {
 		t.Fatalf("Recover = %+v, %v; want dead with the loop on", r, err)
 	}
-	if w.bead.Status == "in_progress" {
-		t.Errorf("bead %+v still claimed", w.bead)
+	if b := w.now(); b.Status == "in_progress" {
+		t.Errorf("bead %+v still claimed", b)
 	}
 
 	// A dispatcher that takes the flock between check and fence refuses at the re-check; the fence stays.
 	*evs, w.calls = nil, nil
-	w.bead = claimed
+	w.reset(claimed)
 	holds := 0
 	set(t, &held, func(string) (bool, error) { holds++; return holds > 1, nil })
 	_, err = Recover("mc-a", Opts{})
 	var rf *Refused
-	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "held by its dispatcher") || !bd.PausedBy(w.bead, bd.PausedRecovering) || w.bead.Status != "in_progress" {
-		t.Fatalf("err = %v, bead %+v; want alive at the re-check with the fence left", err, w.bead)
+	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "held by its dispatcher") || !w.fenced() || w.now().Status != "in_progress" {
+		t.Fatalf("err = %v, bead %+v; want alive at the re-check with the fence left", err, w.now())
 	}
 }
 
@@ -455,8 +502,8 @@ func TestRecoverHITLBySession(t *testing.T) {
 	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "drop it from the TUI") {
 		t.Fatalf("err = %v, want refused naming the TUI drop", err)
 	}
-	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) {
-		t.Errorf("exited calls = %q, want no write", w.calls)
+	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) || len(w.writes()) != 0 {
+		t.Errorf("exited calls = %q writes %q, want no write", w.calls, w.writes())
 	}
 	if names := eventlogtest.Names(*evs); !slices.Equal(names, []string{"recover.refused"}) {
 		t.Errorf("exited events = %v, want one recover.refused", names)
@@ -466,10 +513,15 @@ func TestRecoverHITLBySession(t *testing.T) {
 	if _, err := Recover("mc-a", Opts{}); err != nil {
 		t.Fatalf("gone session: Recover = %v, want repaired", err)
 	}
-	want := []string{"lock", "probe", "pause recovering", "lock", "probe", "drop /tmp/mugicrew-wt-1/wt", "delete drafts", "unclaim",
-		"unpause abandoned", "unpause recovering"}
+	want := []string{"lock", "probe", "lock fenced", "probe fenced", "drop /tmp/mugicrew-wt-1/wt"}
 	if !slices.Equal(w.calls, want) {
 		t.Errorf("gone calls = %q\nwant      %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("gone: bead %+v, want unclaimed and unpaused", b)
+	}
+	if ds, _ := bd.Drafts("mc-a"); len(ds) != 0 {
+		t.Errorf("gone: Drafts left %v", bd.IDs(ds))
 	}
 }
 
@@ -486,10 +538,12 @@ func TestRecoverAbortsAStoppedRebase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"lock", "probe", "pause recovering", "lock", "probe", "abort rebase /tmp/mugicrew-wt-1/wt", "drop /tmp/mugicrew-wt-1/wt", "unclaim",
-		"unpause abandoned", "unpause recovering", "unpause failing"}
+	want := []string{"lock", "probe", "lock fenced", "probe fenced", "abort rebase /tmp/mugicrew-wt-1/wt", "drop /tmp/mugicrew-wt-1/wt"}
 	if !slices.Equal(w.calls, want) {
 		t.Errorf("calls = %q\nwant    %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("bead %+v, want unclaimed with failing lifted too", b)
 	}
 	if !slices.Contains(r.Lines, "aborted the rebase in /tmp/mugicrew-wt-1/wt") || len(r.Remaining) != 0 {
 		t.Errorf("report = %q remaining %q, want the abort named and nothing left", r.Lines, r.Remaining)
@@ -509,15 +563,18 @@ func TestRecoverDirtyAfterRebaseAbort(t *testing.T) {
 	stub(t, w)
 	_, err := Recover("mc-a", Opts{})
 	var rf *Refused
-	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "--discard") || !bd.PausedBy(w.bead, bd.PausedRecovering) {
-		t.Fatalf("err = %v labels %q, want refused naming --discard with the fence left", err, w.bead.Labels)
+	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "--discard") || !w.fenced() {
+		t.Fatalf("err = %v labels %q, want refused naming --discard with the fence left", err, w.now().Labels)
 	}
 	w.calls = nil
 	if _, err := Recover("mc-a", Opts{Discard: true}); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"lock", "probe", "lock", "probe", "drop /tmp/mugicrew-wt-1/wt", "unclaim", "unpause abandoned", "unpause recovering"}; !slices.Equal(w.calls, want) {
+	if want := []string{"lock fenced", "probe fenced", "lock fenced", "probe fenced", "drop /tmp/mugicrew-wt-1/wt"}; !slices.Equal(w.calls, want) {
 		t.Errorf("re-run calls = %q, want %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("re-run left %+v, want unclaimed and unpaused", b)
 	}
 }
 
@@ -533,24 +590,24 @@ func TestAssess(t *testing.T) {
 	if err != nil || v != Dead || inv.Tree != w.tree || inv.Files != 2 || !slices.Equal(inv.Drafts, []string{"mc-d1"}) {
 		t.Fatalf("Assess = %+v, %q, %v; want dead with its tree, 2 files and its Draft", inv, v, err)
 	}
-	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) || len(*evs) != 0 {
-		t.Errorf("calls = %q events %v; want reads only, no event", w.calls, *evs)
+	if want := []string{"lock", "probe"}; !slices.Equal(w.calls, want) || len(w.writes()) != 0 || len(*evs) != 0 {
+		t.Errorf("calls = %q writes %q events %v; want reads only, no event", w.calls, w.writes(), *evs)
 	}
 
-	w.bead, w.tree, w.files = bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "in_progress"}, "", 0
+	w.reset(bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "in_progress"})
+	w.tree, w.files = "", 0
 	w.loop = looplock.On // the loop being on decides no AFK verdict
 	if _, v, err = Assess("mc-a", Opts{}); err != nil || v != Dead {
 		t.Errorf("loop on: %q, %v; want dead", v, err)
 	}
 	w.loop = ""
-	spec := bd.Bead{ID: "mc-a", Kind: contract.KindSpec, Status: "in_progress"}
-	w.bead = spec
+	w.reset(bd.Bead{ID: "mc-a", Kind: contract.KindSpec, Status: "in_progress"})
 	_, _, err = Assess("mc-a", Opts{})
 	var rf *Refused
 	if !errors.As(err, &rf) || rf.Verdict != Ambiguous {
 		t.Errorf("repo-root orphan: err = %v; want an ambiguous refusal", err)
 	}
-	w.bead = bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "in_progress"}
+	w.reset(bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "in_progress"})
 	w.probe = func(int) []int { return []int{7} }
 	if _, _, err = Assess("mc-a", Opts{}); !errors.As(err, &rf) || rf.Verdict == Ambiguous {
 		t.Errorf("probe alive: err = %v; want a refusal that is not ambiguous", err)
@@ -562,7 +619,8 @@ func TestAssess(t *testing.T) {
 	}
 	w.cwdErr, w.tree = nil, ""
 
-	w.bead, w.probe, w.drafts = bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Status: "open"}, nil, nil
+	w.bead, w.probe = bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Status: "open"}, nil
+	w.g.Replace(w.bead) // and no Drafts
 	if _, v, err = Assess("mc-a", Opts{}); err != nil || v != "" {
 		t.Errorf("nothing stranded: %q, %v; want no verdict", v, err)
 	}
@@ -576,8 +634,7 @@ func TestAssess(t *testing.T) {
 func TestRecoverForceResolvesGraphWithoutBeadsDir(t *testing.T) {
 	graph := t.TempDir()
 	t.Setenv("BEADS_DIR", "")
-	set(t, &graphDir, func(string) (string, error) { return graph, nil })
-	set(t, &git.RepoRoot, func() (string, error) { return t.TempDir(), nil })
+	set(t, &git.RepoRoot, func() (string, error) { return filepath.Dir(graph), nil })
 	set(t, &git.CommonDir, func() (string, error) { return t.TempDir(), nil })
 	lock, err := looplock.Acquire(filepath.Join(graph, "mugicrew-loop.lock"), "rev", "", "")
 	if err != nil {
@@ -585,12 +642,44 @@ func TestRecoverForceResolvesGraphWithoutBeadsDir(t *testing.T) {
 	}
 	t.Cleanup(func() { lock.Close() })
 	realState := loopState
-	stub(t, &world{bead: bd.Bead{ID: "mc-x", Kind: contract.KindSurgery, Status: "in_progress"}, bare: true}) // HITL: --force still needs the loop off
-	set(t, &loopState, realState)                                                                             // the real lock read is what this test is for; stub scripted its own
+	w := &world{bead: bd.Bead{ID: "mc-x", Kind: contract.KindSurgery, Status: "in_progress"}, bare: true} // HITL: --force still needs the loop off
+	stub(t, w)
+	w.g.SetGraphDir(graph)
+	set(t, &loopState, realState) // the real lock read is what this test is for; stub scripted its own
 	_, err = Recover("mc-x", Opts{Force: true})
 	var r *Refused
 	if !errors.As(err, &r) {
 		t.Fatalf("Recover(--force, loop held, no BEADS_DIR) = %v, want a *Refused", err)
+	}
+}
+
+// With BEADS_DIR unset, recover resolves the repo root's graph dir through the Core's GraphDir;
+// with it set, the env wins and the Core is not asked (the fake answers no graph).
+func TestRecoverBeadsDirSetAndUnset(t *testing.T) {
+	graph := filepath.Join(t.TempDir(), ".beads")
+	root := filepath.Dir(graph)
+	set(t, &git.RepoRoot, func() (string, error) { return root, nil })
+	bdtest.New(t).SetGraphDir(graph)
+
+	t.Setenv("BEADS_DIR", "")
+	if got, err := beadsDir(); err != nil || got != graph {
+		t.Errorf("unset: beadsDir = %q, %v; want the Core's %q", got, err, graph)
+	}
+	other := t.TempDir()
+	t.Setenv("BEADS_DIR", other)
+	if got, err := beadsDir(); err != nil || got != other {
+		t.Errorf("set: beadsDir = %q, %v; want $BEADS_DIR %q", got, err, other)
+	}
+}
+
+// A bare shell in a repo with no Bead Graph fails the graph-dir read with the Core's *NoGraphError.
+func TestRecoverBareShellWithNoGraph(t *testing.T) {
+	t.Setenv("BEADS_DIR", "")
+	set(t, &git.RepoRoot, func() (string, error) { return t.TempDir(), nil })
+	bdtest.New(t)
+	var ng *bd.NoGraphError
+	if _, err := beadsDir(); !errors.As(err, &ng) {
+		t.Errorf("beadsDir = %v, want a *bd.NoGraphError", err)
 	}
 }
 
@@ -617,11 +706,11 @@ func TestRecoverBareShellReadsDispatcherHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("BEADS_DIR", "")
-	set(t, &graphDir, func(string) (string, error) { return graph, nil })
-	set(t, &git.RepoRoot, func() (string, error) { return t.TempDir(), nil })
+	set(t, &git.RepoRoot, func() (string, error) { return filepath.Dir(graph), nil })
 	set(t, &git.CommonDir, func() (string, error) { return t.TempDir(), nil })
 	w := &world{bead: stranded(), tree: "/tmp/mugicrew-wt-1/wt", bare: true}
 	stub(t, w)
+	w.g.SetGraphDir(graph)
 	set(t, &loopState, func() (string, error) { return looplock.Off, nil })
 	_, err = Recover("mc-a", Opts{Force: true})
 	var r *Refused
@@ -692,8 +781,8 @@ func TestRecoverDriftRefuses(t *testing.T) {
 	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "clear paused:context first") {
 		t.Fatalf("err = %v, want the drift refusal", err)
 	}
-	if slices.Contains(w.calls, "pause recovering") {
-		t.Errorf("calls = %q, drift must refuse before the fence", w.calls)
+	if len(w.writes()) != 0 {
+		t.Errorf("writes = %q, drift must refuse before the fence", w.writes())
 	}
 }
 
@@ -704,12 +793,7 @@ func TestRecoverDriftRefusesUnstampedLeaf(t *testing.T) {
 	w.bead.Parent = "mc-c"
 	stub(t, w)
 	nested(t, w, false)
-	set(t, &show, func(id string) (bd.Bead, error) {
-		if id == "mc-c" {
-			return bd.Bead{ID: id, Labels: []string{"context:s", "repo:old"}}, nil
-		}
-		return w.bead, nil
-	})
+	w.g.Seed(bd.Bead{ID: "mc-c", Labels: []string{"context:s", "repo:old"}})
 	_, err := Recover("mc-a", Opts{})
 	var rf *Refused
 	if !errors.As(err, &rf) || !strings.Contains(err.Error(), "clear paused:context first") {
@@ -742,14 +826,11 @@ func TestRecoverNoContextLeafSkipsParentShow(t *testing.T) {
 	w.bead.Parent = "mc-c"
 	stub(t, w)
 	set(t, &repoDirs, func() map[string]string { return nil })
-	set(t, &show, func(id string) (bd.Bead, error) {
-		if id == "mc-c" {
-			t.Error("parent shown")
-		}
-		return w.bead, nil
-	})
 	if _, err := Recover("mc-a", Opts{}); err != nil {
 		t.Fatal(err)
+	}
+	if slices.Contains(w.g.Calls(), "Show mc-c") {
+		t.Error("parent shown")
 	}
 }
 
@@ -761,9 +842,15 @@ func TestRecoverStrandedInitiative(t *testing.T) {
 	if _, err := Recover("mc-a", Opts{}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"lock", "probe", "pause recovering", "lock", "probe", "delete drafts", "unclaim", "unpause recovering"}
+	want := []string{"lock", "probe", "lock fenced", "probe fenced"}
 	if !slices.Equal(w.calls, want) {
 		t.Errorf("calls = %q\nwant    %q", w.calls, want)
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("bead %+v, want unclaimed and unpaused", b)
+	}
+	if ds, _ := bd.Drafts("mc-a"); len(ds) != 0 {
+		t.Errorf("Drafts left: %v", bd.IDs(ds))
 	}
 }
 
@@ -799,8 +886,8 @@ func TestRecoverLeavesARemnantsDrafts(t *testing.T) {
 		t.Errorf("Assess = %+v, %q, %v, want nothing to recover", inv, v, err)
 	}
 	r, err := Recover("mc-r", Opts{})
-	if err != nil || r.Verdict != "" || len(w.calls) != 0 || !slices.Equal(w.drafts, []string{"mc-cp2"}) {
-		t.Errorf("Recover = %+v, %v; calls %q drafts %q, want the Draft kept and no write", r, err, w.calls, w.drafts)
+	if err != nil || r.Verdict != "" || len(w.writes()) != 0 {
+		t.Errorf("Recover = %+v, %v; writes %q, want the Draft kept and no write", r, err, w.writes())
 	}
 }
 
@@ -811,5 +898,25 @@ func TestRecoverDeletesAClosedRemnantsDrafts(t *testing.T) {
 	inv, _, err := Assess("mc-r", Opts{})
 	if err != nil || !slices.Equal(inv.Drafts, []string{"mc-cp2"}) {
 		t.Errorf("Assess = %+v, %v, want the Draft inventoried", inv, err)
+	}
+}
+
+// recover's Draft delete is an accepted race (ADR 0464 row 24), not a claim's: an open bead fenced
+// paused:abandoned that holds no claim still has its Drafts deleted.
+func TestRecoverDeletesDraftsOfAnUnclaimedAbandonedBead(t *testing.T) {
+	w := &world{bead: bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "open", Labels: []string{"paused:abandoned"}}, drafts: []string{"mc-d1"}}
+	stub(t, w)
+	r, err := Recover("mc-a", Opts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(r.Lines, "deleted Drafts mc-d1") {
+		t.Errorf("lines = %q, want the Draft deleted", r.Lines)
+	}
+	if ds, _ := bd.Drafts("mc-a"); len(ds) != 0 {
+		t.Errorf("Drafts left: %v", bd.IDs(ds))
+	}
+	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
+		t.Errorf("bead %+v, want open and unpaused", b)
 	}
 }

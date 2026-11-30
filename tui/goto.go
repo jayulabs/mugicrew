@@ -193,12 +193,21 @@ func (m Model) beadOpts(b *bd.Bead, jump func(string) func(Model) (Model, tea.Cm
 }
 
 // gotoBindings is g when it would open the menu, for the hints bar and binding coverage.
+//
+// It asks whether any option applies without building the rows, so it holds exactly when
+// gotoOpts is non-empty: its four conditions are the ones gotoOpts appends on, cheapest
+// first. A new, or newly conditioned, option in gotoOpts has to be added here
+// (TestGotoBindingsMatchOpts keeps the two in step).
 func (m Model) gotoBindings() []key.Binding {
-	if len(m.gotoOpts()) == 0 {
-		return nil
+	if m.selection() != nil ||
+		(m.focus.id == "" && m.resolveInitiative() != nil) ||
+		m.hasTabEdge(false) || m.hasTabEdge(true) {
+		return []key.Binding{keyGoto}
 	}
-	return []key.Binding{keyGoto}
+	return nil
 }
+
+func (m Model) hasTabEdge(last bool) bool { _, ok := m.tabEdge(last); return ok }
 
 // gotoOpen is g: the menu over the frame, or nothing when no option applies.
 func (m Model) gotoOpen() (tea.Model, tea.Cmd) {

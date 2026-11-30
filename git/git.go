@@ -14,7 +14,9 @@
 package git
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -180,6 +182,14 @@ func dirtyPaths(dir string) ([]string, error) {
 // landLockTimeout bounds the wait for land.lock (ADR 0069): a hung hook can't wedge
 // dispatch forever, and the next tick retries. A var so tests inject a short one.
 var landLockTimeout = 60 * time.Second
+
+// SetLandLockTimeout shortens (or restores) the wait for land.lock, for a test of another
+// package that holds the lock; it returns the restore.
+func SetLandLockTimeout(d time.Duration) (restore func()) {
+	old := landLockTimeout
+	landLockTimeout = d
+	return func() { landLockTimeout = old }
+}
 
 // withLandLock runs fn under the blocking flock on <git-common-dir>/mugicrew/land.lock
 // (beside events.jsonl), so two mugicrew moves of main never interleave, whichever
@@ -1271,6 +1281,7 @@ var ErrLandPending = errors.New("git: land pending")
 const (
 	LandStrategyLocal  = "local"
 	LandStrategyGitlab = "gitlab"
+	LandStrategyPush   = "push"
 )
 
 // LandStrategyByName maps a land_strategy value to its strategy; any other name
@@ -1281,8 +1292,14 @@ func LandStrategyByName(name string) (LandStrategy, error) {
 		return LandLocal, nil
 	case LandStrategyGitlab:
 		return landGitlab, nil
+	case LandStrategyPush:
+		// Only the value-set check reads this leg: it has no Packet body to compose,
+		// and a land through it would carry none, so it refuses. Callers use LandStrategyFor.
+		return func(string, string) (string, error) {
+			return "", errors.New("git: the push strategy lands through LandStrategyFor, which carries the Packet subject and body")
+		}, nil
 	}
-	return nil, fmt.Errorf("git: unknown land strategy %q (want local or gitlab)", name)
+	return nil, fmt.Errorf("git: unknown land strategy %q (want %s, %s or %s)", name, LandStrategyLocal, LandStrategyPush, LandStrategyGitlab)
 }
 
 // LandStrategyFor is the land_strategy seam taking the repo: the empty Repo is
@@ -1294,6 +1311,8 @@ func LandStrategyFor(name string, r Repo, subject, body string) (LandStrategy, e
 		return r.landLocal(subject, body), nil
 	case LandStrategyGitlab:
 		return r.landGitlab(subject), nil
+	case LandStrategyPush:
+		return r.landPush(subject, body), nil
 	}
 	return LandStrategyByName(name)
 }
@@ -1374,6 +1393,39 @@ func (e *MainAhead) Error() string {
 		e.Main, len(e.Commits), e.Remote, e.Main, strings.Join(e.Commits, "\n  "), e.Remote, e.Main)
 }
 
+// The legs a RemoteNoAnswer names in its Stage.
+const (
+	StageFetch = "fetch"
+	StagePush  = "push"
+)
+
+// RemoteNoAnswer is the fetch's typed result for a remote that gives no answer
+// (git exit 128: unreachable, refused credential, missing path). It is distinct
+// from MainAhead and MainDiverged; callers tell them apart by type. Nothing was moved.
+type RemoteNoAnswer struct {
+	Remote string
+	Stage  string // StageFetch or StagePush: the leg that got no answer
+	Stderr string // git's stderr, verbatim
+	Err    error
+}
+
+func (e *RemoteNoAnswer) Error() string {
+	return fmt.Sprintf("git: remote %s gave no answer: %s", e.Remote, e.Stderr)
+}
+
+func (e *RemoteNoAnswer) Unwrap() error { return e.Err }
+
+// noAnswer maps a git exit 128 to *RemoteNoAnswer; any other error passes through.
+func noAnswer(remote string, err error) error {
+	if errors.Is(err, errFetchDeadline) {
+		return &RemoteNoAnswer{Remote: remote, Stage: StageFetch, Stderr: err.Error(), Err: err}
+	}
+	if ee := (*exec.ExitError)(nil); errors.As(err, &ee) && ee.ExitCode() == 128 {
+		return &RemoteNoAnswer{Remote: remote, Stage: StageFetch, Stderr: string(ee.Stderr), Err: err}
+	}
+	return err
+}
+
 // FetchMainline fetches the Forge's mainline from remote and fast-forwards local
 // main to it under the land lock, through ffMainline (main's worktree when checked
 // out, else the update-ref CAS). Equal is a no-op, so every reader of local main
@@ -1389,12 +1441,32 @@ func (r Repo) FetchMainline() (string, error) {
 	return withLandLock(func() (string, error) { return r.fetchFF(r.ForgeRemote()) })
 }
 
+// FetchMainlineFor is FetchMainline under a land strategy: gitlab injects glab's
+// credential helper; any other runs with prompts disabled and no helper. The remote
+// is branch.<main>.remote, else origin, of r.
+func FetchMainlineFor(strategy string) (string, error) { return Repo("").FetchMainlineFor(strategy) }
+
+// FetchMainlineFor is the package FetchMainlineFor on the child's own remote.
+func (r Repo) FetchMainlineFor(strategy string) (string, error) {
+	return withLandLock(func() (string, error) { return r.fetchFFFor(r.ForgeRemote(), strategy) })
+}
+
 // fetchFF is FetchMainline's leg without the land lock, for a caller already holding it.
 func fetchFF(remote string) (string, error) { return Repo("").fetchFF(remote) }
 
+func fetchFFFor(remote, strategy string) (string, error) {
+	return Repo("").fetchFFFor(remote, strategy)
+}
+
+// fetchFF is gitlab's fetch-and-fast-forward: every lock-free caller of it is a gitlab
+// path, so it forwards with glab's credential helper. Push callers use fetchFFFor.
 func (r Repo) fetchFF(remote string) (string, error) {
+	return r.fetchFFFor(remote, LandStrategyGitlab)
+}
+
+func (r Repo) fetchFFFor(remote, strategy string) (string, error) {
 	main := r.mainline()
-	tracking, err := r.FetchTracking(remote)
+	tracking, err := r.fetchTracking(remote, strategy)
 	if err != nil {
 		return "", err
 	}
@@ -1694,8 +1766,15 @@ var DeclaredRepos = func() map[string]string { return nil }
 // failure, or a child on another host, is wrapped to name its context. No-op under
 // local: no glab call, no fetch.
 func PreflightGitlab() error {
-	if name, err := LandStrategyName(); err != nil || name != LandStrategyGitlab {
+	name, err := LandStrategyName()
+	if err != nil {
 		return err
+	}
+	if name == LandStrategyPush {
+		return PreflightPush()
+	}
+	if name != LandStrategyGitlab {
+		return nil
 	}
 	entries, err := GitlabProjects()
 	if err != nil {
@@ -2007,6 +2086,8 @@ func LandLineage(branch string) (sha string, err error) {
 		return "", err
 	} else if name == LandStrategyGitlab {
 		return landLineageGitlab(branch)
+	} else if name == LandStrategyPush {
+		return landLineagePush(branch)
 	}
 	return withLandLock(func() (string, error) {
 		if err := mainClean(); err != nil {
@@ -2054,6 +2135,40 @@ func checkLineage(branch, base string) (string, error) {
 		return "", cmp.Or(err, error(&NoLineageTrailer{Branch: branch}))
 	}
 	return tip, nil
+}
+
+// landLineagePush is LandLineage under push (ADR 0456 §1.2, §2.5): under the land
+// lock fetch and fast-forward local main to the remote's (ahead or diverged is
+// refused), run the lineage refusals against it, push the one commit to the remote's
+// main, then fast-forward local main and delete the branch. Any push outcome but
+// landed returns its typed error (*BaseMoved, *PushRefused, *RemoteNoAnswer,
+// *PushUnknown) with local main unmoved and the branch kept; it never waits or retries.
+func landLineagePush(branch string) (string, error) {
+	return withLandLock(func() (string, error) {
+		if err := mainClean(); err != nil {
+			return "", err
+		}
+		remote := ForgeRemote()
+		base, err := fetchFFFor(remote, LandStrategyPush)
+		if err != nil {
+			return "", err
+		}
+		tip, err := checkLineage(branch, base)
+		if err != nil {
+			return "", err
+		}
+		r := Repo("")
+		if err := r.pushMain(remote, tip, base); err != nil {
+			return "", err
+		}
+		if err := ffMainline(tip, base); err != nil {
+			return "", err
+		}
+		if err := DeleteBranch(branch); err != nil {
+			return tip, fmt.Errorf("git: landed %s but kept %s: %w", tip, branch, err)
+		}
+		return tip, nil
+	})
 }
 
 // landLineageGitlab is LandLineage under gitlab (ADR 0210): check the Forge project,
@@ -2136,19 +2251,43 @@ type MainlineCommit struct {
 }
 
 // mainlineLogArgs is the pure argv for MainlineLog: the newest n first-parent
-// commits, each as sha␟unix-time␟body␞.
+// commits, each as sha␟unix-time␟parents␟body␞.
 func mainlineLogArgs(mainline string, n int) []string {
-	return []string{"log", mainline, "--first-parent", "-n", fmt.Sprint(n), "--format=%H%x1f%ct%x1f%B%x1e"}
+	return []string{"log", mainline, "--first-parent", "-n", fmt.Sprint(n), "--format=%H%x1f%ct%x1f%P%x1f%B%x1e"}
 }
 
 // landKinds are the kinds whose land trailer MainlineLog reads.
 var landKinds = []string{"checkpoint", "chart", "spec"}
 
+// parseMessage reads a commit message's subject and its land and revert trailers into
+// c (Kind, Lands, Reverts, Subject). A trailer is a whole message line; the last one wins.
+func parseMessage(c *MainlineCommit, msg string) {
+	rev := RevertsTrailer("checkpoint", "")
+	for i, l := range strings.Split(msg, "\n") {
+		l = strings.TrimSpace(l)
+		if i == 0 {
+			c.Subject = l
+		}
+		if id, ok := strings.CutPrefix(l, rev); ok {
+			c.Reverts = id
+			continue
+		}
+		for _, k := range landKinds {
+			if id, ok := strings.CutPrefix(l, TrailerFor(k, "")); ok {
+				c.Kind, c.Lands = k, id
+			}
+		}
+	}
+}
+
 // MainlineLog reads the newest n first-parent mainline commits, newest first,
 // with every land kind's trailer, the Checkpoint revert trailer and the subject
 // (the History tab's source). Read-only: it takes no land lock. A trailer is a
 // whole message line, as LandedBase greps it; the last one wins, since
-// TrailerBlock writes the trailer at the message's end.
+// TrailerBlock writes the trailer at the message's end. A two-parent merge with
+// no trailer of its own (GitLab's merge_method=merge) reads the trailers and
+// subject of its second parent instead, keeping the merge's sha and time; all such
+// second parents are read in one batched git call.
 func MainlineLog(n int) ([]MainlineCommit, error) { return Repo("").MainlineLog(n) }
 
 // MainlineLog is the package MainlineLog in the child, through the child's trunk.
@@ -2157,11 +2296,12 @@ func (r Repo) MainlineLog(n int) ([]MainlineCommit, error) {
 	if err != nil {
 		return nil, err
 	}
-	rev := RevertsTrailer("checkpoint", "")
 	var cs []MainlineCommit
+	var second []string // second-parent shas of trailerless merges, in order
+	var merges []int    // the cs index each second entry belongs to
 	for _, rec := range strings.Split(out, "\x1e") {
-		f := strings.SplitN(strings.TrimSpace(rec), "\x1f", 3)
-		if len(f) < 3 {
+		f := strings.SplitN(strings.TrimSpace(rec), "\x1f", 4)
+		if len(f) < 4 {
 			continue
 		}
 		secs, err := strconv.ParseInt(f[1], 10, 64)
@@ -2169,22 +2309,34 @@ func (r Repo) MainlineLog(n int) ([]MainlineCommit, error) {
 			return nil, fmt.Errorf("git log: bad commit time %q: %w", f[1], err)
 		}
 		c := MainlineCommit{SHA: f[0], Time: time.Unix(secs, 0)}
-		for i, l := range strings.Split(f[2], "\n") {
-			l = strings.TrimSpace(l)
-			if i == 0 {
-				c.Subject = l
-			}
-			if id, ok := strings.CutPrefix(l, rev); ok {
-				c.Reverts = id
-				continue
-			}
-			for _, k := range landKinds {
-				if id, ok := strings.CutPrefix(l, TrailerFor(k, "")); ok {
-					c.Kind, c.Lands = k, id
-				}
-			}
+		parseMessage(&c, f[3])
+		if ps := strings.Fields(f[2]); len(ps) == 2 && c.Kind == "" && c.Reverts == "" {
+			second = append(second, ps[1])
+			merges = append(merges, len(cs))
 		}
 		cs = append(cs, c)
+	}
+	if len(second) == 0 {
+		return cs, nil
+	}
+	msgs, err := r.run(append([]string{"log", "--no-walk=unsorted", "--format=%H%x1f%B%x1e"}, second...)...)
+	if err != nil {
+		return nil, err
+	}
+	byParent := map[string]MainlineCommit{}
+	for _, rec := range strings.Split(msgs, "\x1e") {
+		f := strings.SplitN(strings.TrimSpace(rec), "\x1f", 2)
+		if len(f) < 2 {
+			continue
+		}
+		var p MainlineCommit
+		parseMessage(&p, f[1])
+		byParent[f[0]] = p
+	}
+	for i, idx := range merges {
+		if p, ok := byParent[second[i]]; ok && (p.Kind != "" || p.Reverts != "") {
+			cs[idx].Kind, cs[idx].Lands, cs[idx].Reverts, cs[idx].Subject = p.Kind, p.Lands, p.Reverts, p.Subject
+		}
 	}
 	return cs, nil
 }
@@ -2951,7 +3103,65 @@ func (r Repo) numberClashes(branch, base string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return seqClashes(rules, strings.Split(added, "\n"), strings.Split(onMain, "\n"))
+	ordered, err := r.introductionOrder(rules, mb, branch, strings.Split(added, "\n"))
+	if err != nil {
+		return nil, err
+	}
+	return seqClashes(rules, ordered, strings.Split(onMain, "\n"))
+}
+
+// introductionOrder sorts added by the first-parent commit of mb..branch that
+// introduces each path, oldest first, paths from one commit (an Integrate merge's
+// files included) by path. Only paths that two share a number-space slot can
+// change the clash result, but ordering every rule-matching path costs one log
+// each, so only those sharing a (rule, dir, number) slot are logged.
+func (r Repo) introductionOrder(rules []Rule, mb, branch string, added []string) ([]string, error) {
+	type slot struct {
+		rule     int
+		dir, key string
+	}
+	bySlot := map[slot][]string{}
+	for _, p := range added {
+		i, err := ruleOf(rules, p)
+		if err != nil {
+			return nil, err
+		}
+		if i >= 0 {
+			dir, key, _ := seqParts(rules[i], p)
+			bySlot[slot{i, dir, key}] = append(bySlot[slot{i, dir, key}], p)
+		}
+	}
+	chain, err := r.run("rev-list", "--first-parent", mb+".."+branch)
+	if err != nil {
+		return nil, err
+	}
+	rank := map[string]int{} // rev-list is newest first: the newest commit gets the largest rank
+	for i, c := range strings.Fields(chain) {
+		rank[c] = len(strings.Fields(chain)) - i
+	}
+	age := map[string]int{} // smaller is earlier; 0 for a path not in a shared slot
+	for _, group := range bySlot {
+		if len(group) < 2 {
+			continue
+		}
+		for _, p := range group {
+			out, err := r.run("log", "--first-parent", "--diff-filter=A", "--no-renames", "--format=%H", mb+".."+branch, "--", p)
+			if err != nil {
+				return nil, err
+			}
+			if cs := strings.Fields(out); len(cs) > 0 {
+				age[p] = rank[cs[len(cs)-1]]
+			}
+		}
+	}
+	ordered := slices.Clone(added)
+	slices.SortStableFunc(ordered, func(a, b string) int {
+		if c := cmp.Compare(age[a], age[b]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return ordered, nil
 }
 
 // ResolveCheckFailed is CheckResolved's typed failure (ADR 0080 §3–4): the
@@ -2985,7 +3195,28 @@ func (e *ResolveCheckFailed) Error() string {
 func CheckResolved(base, tip string) error { return Repo("").CheckResolved(base, tip) }
 
 // CheckResolved is the package check run in the child repo r (Spec FR 30).
-func (r Repo) CheckResolved(base, tip string) error {
+func (r Repo) CheckResolved(base, tip string) error { return r.checkResolved(base, tip, "", false) }
+
+// CheckGateFailedResolved is CheckResolved for a gate-failed chart-conflict (ADR 0443):
+// the session edits docs until the gate passes, including a doc the Chart never changed,
+// so assertion 3 passes a stray path that is a Markdown file. Assertions 1 and 2, and any
+// other stray path, fail as for CheckResolved. The prompt carries the finer "docs only"
+// rule; this is the coarse Go backstop.
+func (r Repo) CheckGateFailedResolved(base, tip string) error {
+	return r.checkResolved(base, tip, "", true)
+}
+
+// CheckReplayResolved is CheckResolved for a respin's replay seed: assertion 3's
+// allowed paths are those the stranded range from..tip changed, not the Chart's whole
+// diff from its fork point, so a seed that returns a landed file to its pre-Chart
+// content (a path in the stranded range) passes.
+func (r Repo) CheckReplayResolved(base, tip, from string) error {
+	return r.checkResolved(base, tip, from, false)
+}
+
+// checkResolved is the check; a non-empty from anchors assertion 3 on from..tip, else
+// on the merge base of base and tip; docs lets a stray Markdown path pass assertion 3.
+func (r Repo) checkResolved(base, tip, from string, docs bool) error {
 	if r.rebaseInProgress() {
 		return &ResolveCheckFailed{Assertion: 1, Reason: "rebase in progress"}
 	}
@@ -3017,9 +3248,12 @@ func (r Repo) CheckResolved(base, tip string) error {
 	if tip == "" {
 		return nil
 	}
-	mb, err := r.run("merge-base", base, tip)
-	if err != nil {
-		return err
+	mb := from
+	if mb == "" {
+		var err error
+		if mb, err = r.run("merge-base", base, tip); err != nil {
+			return err
+		}
 	}
 	chart, err := r.run("diff", "--name-only", "--no-renames", mb, tip)
 	if err != nil {
@@ -3064,7 +3298,7 @@ func (r Repo) CheckResolved(base, tip string) error {
 		status, p, ok := strings.Cut(l, "\t")
 		// An added ADR sharing a Chart ADR's slug is that ADR renumbered (FR7, ADR
 		// 0030 §2): new vs base and absent from Tip's diff, yet no mainline content.
-		if !ok || slices.Contains(chartPaths, p) || (status == "A" && slices.ContainsFunc(slugs(p), func(s string) bool { return chartSlugs[s] })) {
+		if !ok || slices.Contains(chartPaths, p) || (docs && strings.EqualFold(filepath.Ext(p), ".md")) || (status == "A" && slices.ContainsFunc(slugs(p), func(s string) bool { return chartSlugs[s] })) {
 			continue
 		}
 		stray = append(stray, p)
@@ -3079,7 +3313,7 @@ func (r Repo) CheckResolved(base, tip string) error {
 // rebase left in progress, then hard-resets the worktree's branch to start, the
 // session-start tip (not the pinned Tip). Commits that predate the session are
 // start's ancestors, so they stay. Untracked files go with the effort worktree's
-// teardown. Never run on Escalate:.
+// teardown. Runs on Escalate: only for a gate-failed chart-conflict (ADR 0443).
 func RestoreResolved(start string) error { return Repo("").RestoreResolved(start) }
 
 // RestoreResolved is the package undo run in the child repo r.
@@ -3117,7 +3351,7 @@ func AnchorIfAbsent(trailer string, landed, write func(string) (string, error)) 
 // so a binary or test that imports git without loop runs local, silently (ADR 0147
 // forbids that fallback; ceiling: every binary imports loop via main). An
 // unusable value is an error, never local. LandedBase reads Graph: only
-// under gitlab (ADR 0187 §2).
+// under gitlab and push (ADR 0187 §2, ADR 0456).
 var LandStrategyName = func() (string, error) { return LandStrategyLocal, nil }
 
 // ForeignLanding is LandedBase's "the trailer is on mainline, but only under
@@ -3173,6 +3407,90 @@ func (r Repo) runForge(remote string, args ...string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// helperFreeEnv is the env of a remote call outside gitlab: prompts disabled and
+// no injected helper, so the user's own git config is the credential. An empty
+// GIT_ASKPASS also stops git's core.askPass/SSH_ASKPASS fallthrough, and an empty
+// SSH_ASKPASS stops ssh opening one, so no GUI prompt can hang an unattended loop.
+var helperFreeEnv = []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS="}
+
+// PromptFreeEnv is the env entries that disable every credential prompt, for a
+// caller outside this package that runs git against a remote (doctor's probe).
+func PromptFreeEnv() []string { return slices.Clone(helperFreeEnv) }
+
+// runFetchEnv is run with env entries, as `git -C r`, returning trimmed stdout, killed
+// with its process group at fetchDeadline. Only helper-free (push) calls use it: gitlab's
+// Forge calls (runForge) carry no deadline.
+func (r Repo) runFetchEnv(env []string, args ...string) (string, error) {
+	return r.runWithin(fetchDeadline, env, args...)
+}
+
+// runWithin is runFetchEnv under an explicit deadline.
+func (r Repo) runWithin(deadline time.Duration, env []string, args ...string) (string, error) {
+	if r != "" {
+		args = append([]string{"-C", string(r)}, args...)
+	}
+	out, errText, killed, err := execGit(deadline, env, args)
+	if killed {
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), errFetchDeadline)
+	}
+	if err != nil {
+		if _, ok := err.(*exec.ExitError); ok {
+			err = fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, errText)
+		} else {
+			err = fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// execGit is the one runner of a git call that talks to a remote: git args under env, killed
+// with its whole process group at deadline, in its own session so ssh finds no tty to prompt
+// on (it fails fast instead of waiting, which would read as a kill). It returns stdout and
+// git's trimmed stderr verbatim, killed when the deadline fired, and on an *exec.ExitError
+// sets its Stderr so noAnswer can read it.
+func execGit(deadline time.Duration, env, args []string) (stdout, stderr string, killed bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	var outb, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outb, &errb
+	cmd.Env = append(append(os.Environ(), env...), "LC_ALL=C")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// Kill git's whole process group so a hook or transport child dies with it.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	err = cmd.Run()
+	stderr = strings.TrimSpace(errb.String())
+	if ee, ok := err.(*exec.ExitError); ok {
+		ee.Stderr = []byte(stderr)
+	}
+	return outb.String(), stderr, ctx.Err() != nil, err
+}
+
+// RunDeadline runs git args in dir with prompts disabled, killed at deadline, for a caller
+// outside this package (doctor's probe). It returns trimmed stdout; on failure the error's
+// text is git's stderr verbatim, and a kill with no stderr says so.
+func RunDeadline(dir string, deadline time.Duration, args ...string) (string, error) {
+	out, errText, killed, err := execGit(deadline, helperFreeEnv, append([]string{"-C", dir}, args...))
+	switch {
+	case killed && errText == "":
+		return "", fmt.Errorf("no answer within %s", deadline)
+	case err != nil && errText != "":
+		return "", errors.New(errText)
+	case err != nil:
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// fetchDeadline kills a fetch that has not finished, so a silent remote cannot hold the
+// land lock for git's own timeout; a var for tests.
+var fetchDeadline = 30 * time.Second
+
+// errFetchDeadline marks a fetch killed at fetchDeadline; noAnswer reads it as no answer.
+var errFetchDeadline = errors.New("fetch killed at its deadline")
+
 func (r Repo) run(args ...string) (string, error) {
 	if r == "" {
 		return run(args...)
@@ -3204,6 +3522,9 @@ func (r Repo) Head(branch string) (string, error) {
 	return sha, err
 }
 
+// MergeBase is the best common ancestor of a and b in r.
+func (r Repo) MergeBase(a, b string) (string, error) { return r.run("merge-base", a, b) }
+
 // HasBranch reports whether refs/heads/<name> exists in r.
 func (r Repo) HasBranch(name string) bool {
 	_, err := r.run("rev-parse", "--verify", "--quiet", "refs/heads/"+name)
@@ -3221,6 +3542,11 @@ func (r Repo) CutBranch(name, base string) (created bool, err error) {
 	return true, nil
 }
 
+// readsGraph is whether the landed reads apply the Graph: filter: gitlab and push, whose
+// mainline is a remote another Bead Graph may land on; local reads stay unfiltered (ADR 0456).
+// LandedBase and LandedTrailers share it so the two reads cannot disagree.
+func readsGraph(name string) bool { return name == LandStrategyGitlab || name == LandStrategyPush }
+
 // LandedBase is the package LandedBase on the child's trunk: an absent trailer wraps
 // ErrNotLanded, never a fallback to the Workspace's main. Under gitlab a match must
 // also carry our Graph: (or none, a legacy land), else *ForeignLanding (ADR 0187).
@@ -3235,7 +3561,7 @@ func (r Repo) LandedBaseOn(ref, trailer string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if name != LandStrategyGitlab {
+	if !readsGraph(name) {
 		sha, err := r.run(trailerLogArgs(ref, trailer)...)
 		if err != nil {
 			return "", err
@@ -3289,7 +3615,7 @@ func (r Repo) LandedTrailers(trailers []string) (map[string]string, error) {
 		return nil, err
 	}
 	ours := ""
-	if name == LandStrategyGitlab {
+	if readsGraph(name) {
 		if ours, err = GraphID(); err != nil {
 			return nil, err
 		}
@@ -3717,7 +4043,9 @@ func (r Repo) PostLandClashesAt(landed, merge string) ([]PostLandClash, error) {
 	mainline := strings.Split(onMain, "\n")
 	// A path no longer on the tip (a landed renumber moved it) is a settled clash.
 	addedOnTip := slices.DeleteFunc(strings.Split(added, "\n"), func(p string) bool { return !slices.Contains(mainline, p) })
-	slots, err := seqSlotClashes(rules, addedOnTip, mainline)
+	// Mainline before the land: the tip less what the landed commit added, so a
+	// pair the commit adds under one number reads as an intra-branch clash.
+	slots, err := seqSlotClashes(rules, addedOnTip, slices.DeleteFunc(slices.Clone(mainline), func(p string) bool { return slices.Contains(addedOnTip, p) }))
 	if err != nil || len(slots) == 0 {
 		return nil, err
 	}
@@ -3728,6 +4056,18 @@ func (r Repo) PostLandClashesAt(landed, merge string) ([]PostLandClash, error) {
 	var out []PostLandClash
 	for _, s := range slots {
 		pc := PostLandClash{Added: s.Added, Mainline: tip}
+		if s.Branch {
+			// one squash commit adds the pair: the later path moves
+			by, err := r.landedBy(ours)
+			if err != nil {
+				return nil, err
+			}
+			for _, o := range s.Others {
+				pc.Others, pc.Commits, pc.LandedBy = append(pc.Others, o), append(pc.Commits, ours), append(pc.LandedBy, by)
+			}
+			out = append(out, pc)
+			continue
+		}
 		for _, o := range s.Others {
 			c, err := r.introducedAt(tip, o)
 			if err != nil {

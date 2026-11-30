@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/session"
@@ -17,9 +18,14 @@ func fenced() bd.Bead {
 	return bd.Bead{ID: "mc-a", Title: "Broken", Kind: contract.KindBuild, Status: "open", Labels: []string{"paused:checkup"}}
 }
 
-// stubCheckup wires the Checkup lookup and its session: open "" is a closed Checkup.
-func stubCheckup(t *testing.T, w *world, open string, st session.State) {
-	set(t, &openCheckupOn, func(string) (bd.Bead, bool, error) { return bd.Bead{ID: open}, open != "", nil })
+// seedCheckup seeds the Checkup mc-ck on mc-a, open unless open is false, and its session.
+func seedCheckup(t *testing.T, w *world, open bool, st session.State) {
+	t.Helper()
+	status := "closed"
+	if open {
+		status = "open"
+	}
+	w.g.Seed(bd.Bead{ID: "mc-ck", Kind: contract.KindCheckup, Status: status, Related: []string{"mc-a"}})
 	set(t, &sessions, func() (map[string]session.Info, error) {
 		return map[string]session.Info{"mc-ck": {Session: "mc-ck", State: st}}, nil
 	})
@@ -31,24 +37,24 @@ func TestRecoverCheckupFence(t *testing.T) {
 	for _, st := range []session.State{session.Alive, session.Exited} {
 		w := &world{bead: fenced()}
 		stub(t, w)
-		stubCheckup(t, w, "mc-ck", st)
+		seedCheckup(t, w, true, st)
 		_, err := Recover("mc-a", Opts{})
 		var rf *Refused
 		if !errors.As(err, &rf) || !strings.Contains(err.Error(), "a Checkup is open on Broken") {
 			t.Fatalf("state %v: err = %v, want refused", st, err)
 		}
-		if len(w.calls) > 0 && w.calls[len(w.calls)-1] != "probe" {
-			t.Errorf("state %v: wrote %q", st, w.calls)
+		if len(w.writes()) != 0 {
+			t.Errorf("state %v: wrote %q", st, w.writes())
 		}
 	}
-	for name, open := range map[string]string{"session gone": "mc-ck", "closed": ""} {
+	for name, open := range map[string]bool{"session gone": true, "closed": false} {
 		w := &world{bead: fenced()}
 		stub(t, w)
-		stubCheckup(t, w, open, session.None)
+		seedCheckup(t, w, open, session.None)
 		if _, err := Recover("mc-a", Opts{}); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if bd.PausedBy(w.bead, bd.PausedCheckup) {
+		if bd.PausedBy(w.now(), bd.PausedCheckup) {
 			t.Errorf("%s: paused:checkup stays", name)
 		}
 		if r, err := Recover("mc-a", Opts{}); err != nil || len(r.Lines) != 0 {
@@ -61,21 +67,11 @@ func TestListShowsCheckupFence(t *testing.T) {
 	t.Setenv("BEADS_DIR", t.TempDir()) // the sandbox has no repo to resolve a graph dir from
 	live, gone := fenced(), fenced()
 	live.ID, gone.ID = "mc-live", "mc-gone"
-	beads := map[string]bd.Bead{"mc-live": live, "mc-gone": gone}
-	set(t, &inProgress, func() ([]bd.Bead, error) { return nil, nil })
-	set(t, &pausedList, func() ([]bd.Bead, error) { return []bd.Bead{live, gone}, nil })
+	bdtest.New(t, live, gone, bd.Bead{ID: "mc-ck", Kind: contract.KindCheckup, Status: "open", Related: []string{"mc-live"}})
 	set(t, &worktrees, func() ([]git.Worktree, error) { return nil, nil })
 	set(t, &rebasing, func() (map[string]string, error) { return nil, nil })
 	set(t, &nestedHosts, func() (map[string]string, error) { return nil, nil })
-	set(t, &show, func(id string) (bd.Bead, error) { return beads[id], nil })
 	set(t, &holderAcross, func(string, map[string]string) (git.Holder, git.Repo, error) { return git.Holder{}, "", nil })
-	set(t, &drafts, func(string) ([]string, error) { return nil, nil })
-	set(t, &openCheckupOn, func(id string) (bd.Bead, bool, error) {
-		if id == "mc-live" {
-			return bd.Bead{ID: "mc-ck"}, true, nil
-		}
-		return bd.Bead{}, false, nil
-	})
 	set(t, &sessions, func() (map[string]session.Info, error) {
 		return map[string]session.Info{"mc-ck": {State: session.Alive}}, nil
 	})

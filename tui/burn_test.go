@@ -118,9 +118,9 @@ func TestBurnChartGolden(t *testing.T) {
 	s := burnTab(evs...)
 	got := flat(s.view(120, 20)) + "\n=====\n" + flat(s.view(80, 30)) + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/burn.golden", []byte(got), 0o644)
+		os.WriteFile(golden("burn.golden"), []byte(got), 0o644)
 	}
-	want, err := os.ReadFile("testdata/burn.golden")
+	want, err := os.ReadFile(golden("burn.golden"))
 	if err != nil || string(want) != got {
 		t.Errorf("burn render differs from golden:\n%s", got)
 	}

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
@@ -66,7 +67,7 @@ func nestedSeams(t *testing.T, r *jinbeSeamRec, label string) {
 	stubJinbeSeams(t, r)
 	cp := openCheckpoint()
 	cp.Labels = []string{"context:child", label}
-	showBead = func(string) (bd.Bead, error) { return cp, nil }
+	r.rg.Mutate("ws-cp", func(b *bd.Bead) { b.Labels = cp.Labels })
 	oGate := gateBuildAt
 	t.Cleanup(func() { gateBuildAt = oGate })
 }
@@ -87,7 +88,7 @@ func TestNestedLandingLandsInTheChildThroughTheContextGate(t *testing.T) {
 		return "/nix/store/out", nil
 	}
 
-	if err := reconcileLanding(openLanding(tip)); err != nil {
+	if err := reconcileLanding(r.landing(tip)); err != nil {
 		t.Fatal(err)
 	}
 	sha, err := child.LandedBase(checkpointTrailer("ws-cp"))
@@ -103,8 +104,8 @@ func TestNestedLandingLandsInTheChildThroughTheContextGate(t *testing.T) {
 	if want := filepath.Join(string(child), ".git"); gotCommon != want || gotAttr != "childgate" {
 		t.Errorf("gate built (%q, %q), want the child's common dir %q and its own attr", gotCommon, gotAttr, want)
 	}
-	if !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "landed: "+sha {
-		t.Errorf("closed %v %v, want the Landing landed: %s", r.closed, r.reasons, sha)
+	if !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "landed: "+sha {
+		t.Errorf("closed %v %v, want the Landing landed: %s", r.closed(), r.reasons(), sha)
 	}
 	var land eventlogtest.Event
 	for _, e := range *evs {
@@ -131,14 +132,14 @@ func TestNestedLandingRefusesOnStampDrift(t *testing.T) {
 		t.Error("gate ran under drift")
 		return "", nil
 	}
-	if err := reconcileLanding(openLanding(tip)); err != nil {
+	if err := reconcileLanding(r.landing(tip)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := child.LandedBase(checkpointTrailer("ws-cp")); err == nil {
 		t.Error("landed under drift")
 	}
-	if len(r.closed) != 0 || r.composes != 0 {
-		t.Errorf("acted under drift: closed %v composes %d", r.closed, r.composes)
+	if len(r.closed()) != 0 || r.composes != 0 {
+		t.Errorf("acted under drift: closed %v composes %d", r.closed(), r.composes)
 	}
 }
 
@@ -179,7 +180,7 @@ func TestNestedRollbackRevertsAndReappliesInTheChild(t *testing.T) {
 	if got := g(string(child), "rev-parse", "main"); got != rev {
 		t.Errorf("child main = %s, want the revert %s (squash %s)", got, rev, squash)
 	}
-	if tip, err := child.Head("checkpoint/ws-new"); err != nil || tip == rev {
+	if tip, err := child.Head("checkpoint/" + r.succ()); err != nil || tip == rev {
 		t.Errorf("successor branch in the child = (%q, %v), want cut and seeded past the revert", tip, err)
 	}
 	if g(filepath.Dir(string(child)), "rev-parse", "main") != wsMain {
@@ -188,8 +189,8 @@ func TestNestedRollbackRevertsAndReappliesInTheChild(t *testing.T) {
 	if len(r.reverted) != 0 || len(r.branches) != 0 {
 		t.Errorf("the Workspace seams ran: reverts %v branches %v", r.reverted, r.branches)
 	}
-	if len(r.successors) != 1 || r.successors[0].Context != "child" || r.successors[0].Repo != "child" {
-		t.Errorf("successors %+v, want one copying context and repo stamp", r.successors)
+	if succ := r.successors(); len(succ) != 1 || bd.ContextOf(succ[0]) != "child" || bd.RepoStampOf(succ[0]) != "child" {
+		t.Errorf("successors %+v, want one copying context and repo stamp", succ)
 	}
 	var rv eventlogtest.Event
 	for _, e := range *evs {
@@ -216,8 +217,9 @@ func TestNestedRollbackRefusesOnStampDrift(t *testing.T) {
 	if got := g(string(child), "rev-parse", "main"); got != squash {
 		t.Errorf("child main = %s, want unmoved at %s", got, squash)
 	}
-	if len(r.closed) != 0 || len(r.successors) != 0 {
-		t.Errorf("acted under drift: closed %v successors %v", r.closed, r.successors)
+	if closed, _ := r.rbClosed(); closed || len(r.successors()) != 0 {
+		_, why := r.rbClosed()
+		t.Errorf("acted under drift: closed %v (%q) successors %v", closed, why, r.successors())
 	}
 }
 
@@ -257,11 +259,11 @@ func TestNestedRollbackJudgesDriftOnItsOwnStamp(t *testing.T) {
 			if err := reconcileRollback(rb); err != nil {
 				t.Fatal(err)
 			}
-			if acted := len(r.successors) == 1; acted != tc.acts {
+			if acted := len(r.successors()) == 1; acted != tc.acts {
 				t.Errorf("acted = %v, want %v", acted, tc.acts)
 			}
-			if tc.acts && r.successors[0].Repo != "child" {
-				t.Errorf("successor Repo = %q, want child", r.successors[0].Repo)
+			if tc.acts && bd.RepoStampOf(r.successors()[0]) != "child" {
+				t.Errorf("successor Repo = %q, want child", bd.RepoStampOf(r.successors()[0]))
 			}
 		})
 	}
@@ -289,23 +291,24 @@ func TestNestedRollbackUsesOneDecidingBead(t *testing.T) {
 	}
 	t.Run("unstamped rollback, drifted target holds", func(t *testing.T) {
 		r := run(t, "", []string{"context:child"}, []string{"context:child", "repo:old"})
-		if len(r.successors) != 0 || len(r.reverted) != 0 {
-			t.Errorf("acted: successors %d reverts %d, want none", len(r.successors), len(r.reverted))
+		if len(r.successors()) != 0 || len(r.reverted) != 0 {
+			t.Errorf("acted: successors %d reverts %d, want none", len(r.successors()), len(r.reverted))
 		}
 	})
 	t.Run("rollback relabelled to a renamed context reverts in its child", func(t *testing.T) {
 		r := run(t, "[context.lib]\nrepo = \"child\"\n", []string{"context:lib", "repo:child"}, []string{"context:child", "repo:child"})
-		if len(r.successors) != 1 { // the nested path reverts through the child's own seam, not revertCommit
-			t.Fatalf("successors %d, want 1 (reasons %v)", len(r.successors), r.reasons)
+		if len(r.successors()) != 1 { // the nested path reverts through the child's own seam, not revertCommit
+			_, reason := r.rbClosed()
+			t.Fatalf("successors %d, want 1 (close reason %q)", len(r.successors()), reason)
 		}
-		if s := r.successors[0]; s.Context != "lib" || s.Repo != "child" {
-			t.Errorf("successor = %q/%q, want lib/child", s.Context, s.Repo)
+		if s := r.successors()[0]; bd.ContextOf(s) != "lib" || bd.RepoStampOf(s) != "child" {
+			t.Errorf("successor = %q/%q, want lib/child", bd.ContextOf(s), bd.RepoStampOf(s))
 		}
 	})
 	t.Run("successor pair comes from the target when the rollback is unstamped", func(t *testing.T) {
 		r := run(t, "", []string{"context:other"}, []string{"context:child", "repo:child"})
-		if s := r.successors[0]; s.Context != "child" || s.Repo != "child" {
-			t.Errorf("successor = %q/%q, want child/child", s.Context, s.Repo)
+		if s := r.successors()[0]; bd.ContextOf(s) != "child" || bd.RepoStampOf(s) != "child" {
+			t.Errorf("successor = %q/%q, want child/child", bd.ContextOf(s), bd.RepoStampOf(s))
 		}
 	})
 }
@@ -344,8 +347,8 @@ func TestNestedGitlabRollbackRevertsThroughTheChildsMR(t *testing.T) {
 	if len(r.pushRepos) != 1 || r.pushRepos[0] != child {
 		t.Errorf("pushRevertMR repos %v, want the child", r.pushRepos)
 	}
-	if !strings.Contains(r.body, "MR: ns/child!9") {
-		t.Errorf("body %q, want MR: ns/child!9", r.body)
+	if !strings.Contains(r.rbBody(), "MR: ns/child!9") {
+		t.Errorf("body %q, want MR: ns/child!9", r.rbBody())
 	}
 	if len(r.reverted) != 0 {
 		t.Errorf("the Workspace's revertOnto ran: %v", r.reverted)
@@ -357,15 +360,13 @@ func TestNestedGitlabRollbackRevertsThroughTheChildsMR(t *testing.T) {
 	}
 	r.mr = &forge.MR{IID: 9, State: forge.StateMerged, MergeCommitSHA: g(string(child), "rev-parse", "main")}
 	r.projects, r.mrReads = nil, 0
-	rb := r.rollback()
-	rb.Description = r.body
-	if err := reconcileRollback(rb); err != nil {
+	if err := reconcileRollback(r.rollback()); err != nil {
 		t.Fatal(err)
 	}
 	if r.mrReads == 0 || len(r.projects) == 0 || slices.ContainsFunc(r.projects, func(p forge.Project) bool { return p != childProject }) {
 		t.Errorf("MR read %d times in projects %v, want it read on the child's project", r.mrReads, r.projects)
 	}
-	if _, err := child.Head("checkpoint/ws-new"); err != nil {
+	if _, err := child.Head("checkpoint/" + r.succ()); err != nil {
 		t.Errorf("successor branch not cut in the child: %v", err)
 	}
 	if len(r.branches) != 0 {
@@ -430,6 +431,7 @@ func TestNestedGitlabRollbackInvalidCloseLogsNestedAttrs(t *testing.T) {
 			r, _, _, _ := nestedGitlabRollback(t, "broke\nMR: ns/child!5\n")
 			r.mr = &forge.MR{IID: 5, State: forge.StateOpened}
 			setup(r)
+			seedRollbackGraph(t, r) // the graph follows the changed target
 			evs := eventlogtest.Capture(t)
 			if err := reconcileRollback(r.rollback()); err != nil {
 				t.Fatal(err)
@@ -448,12 +450,28 @@ func nestedGitlab(t *testing.T, r *jinbeSeamRec) (tip string, child git.Repo, g 
 	t.Helper()
 	child, g = nestedWS(t)
 	nestedSeams(t, r, "repo:child")
+	return nestedGitlabSeams(t, r, child, g)
+}
+
+// nestedGitlabGraph is nestedGitlab over a seeded bdtest graph: the dispatched open Landing
+// (Claimed) under the labeled nested Checkpoint, both on the fake, only the git half stubbed.
+func nestedGitlabGraph(t *testing.T, r *jinbeSeamRec) (tip string, child git.Repo, g func(dir string, args ...string) string, graph *bdtest.Fake) {
+	t.Helper()
+	child, g = nestedWS(t)
+	r.gated = true
+	tip = g(string(child), "rev-parse", "checkpoint/ws-cp")
+	cp := openCheckpoint()
+	cp.Labels = []string{"context:child", "repo:child"}
+	graph = seedJinbe(t, r, openLanding(tip), cp)
+	tip, child, g = nestedGitlabSeams(t, r, child, g)
+	return tip, child, g, graph
+}
+
+func nestedGitlabSeams(t *testing.T, r *jinbeSeamRec, child git.Repo, g func(dir string, args ...string) string) (tip string, _ git.Repo, _ func(dir string, args ...string) string) {
+	t.Helper()
 	r.gated = false
 	tip = g(string(child), "rev-parse", "checkpoint/ws-cp")
 	landStrategy = func() (string, git.LandStrategy, error) { return "gitlab", git.LandLocal, nil }
-	oStrategy := strategyFor
-	t.Cleanup(func() { strategyFor = oStrategy })
-	strategyFor = func(string, git.Repo, string, string) (git.LandStrategy, error) { return git.LandLocal, nil }
 	oPinned := pinnedGitlab
 	t.Cleanup(func() { pinnedGitlab = oPinned })
 	pinnedGitlab = func(repo git.Repo, _ string, p git.MRPresentation) git.LandStrategy {
@@ -469,16 +487,19 @@ func nestedGitlab(t *testing.T, r *jinbeSeamRec) (tip string, child git.Repo, g 
 func TestGitlabNestedLandingIsPendingOnTheChildsProject(t *testing.T) {
 	r := &jinbeSeamRec{landErr: &git.LandPending{MR: 5, Pushed: true, Opened: true}}
 	evs := eventlogtest.Capture(t)
-	tip, _, _ := nestedGitlab(t, r)
+	tip, _, _, g := nestedGitlabGraph(t, r)
 	r.head = tip
-	if err := reconcileLanding(openLanding(tip)); err != nil {
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatal(err)
 	}
 	if r.fetches != 1 || len(r.fetchRepos) != 2 || r.fetchRepos[0] == "" || r.fetchRepos[1] != r.fetchRepos[0] {
 		t.Errorf("fetches %d repos %v, want a child fetch and the push bound to the same child", r.fetches, r.fetchRepos)
 	}
-	if len(r.bodies) != 1 || !strings.Contains(r.bodies[0], "MR: ns/child!5") {
-		t.Errorf("bodies %q, want MR: ns/child!5", r.bodies)
+	if body := g.Bead("ws-land").Description; !strings.Contains(body, "MR: ns/child!5") {
+		t.Errorf("Landing body %q, want MR: ns/child!5", body)
+	}
+	if kids, err := g.Edges("ws-cp", bd.Up, "parent-child"); err != nil || len(slices.DeleteFunc(kids, func(k bd.EdgeRow) bool { return k.Kind != contract.KindMRWatch })) != 1 {
+		t.Errorf("children %v err %v, want cp's one MR Watch", kids, err)
 	}
 	if r.presentation.Title == "" {
 		t.Errorf("nested Landing got presentation %+v, want the container's title", r.presentation)
@@ -522,7 +543,7 @@ func TestGitlabNestedLandingRefusesAChildOnAnotherHost(t *testing.T) {
 		return workspaceProject, nil
 	}
 	var d *git.DifferentHost
-	if err := reconcileLanding(openLanding(tip)); !errors.As(err, &d) {
+	if err := reconcileLanding(r.landing(tip)); !errors.As(err, &d) {
 		t.Fatalf("err = %v, want *git.DifferentHost", err)
 	}
 	if r.fetches != 0 || r.mrReads != 0 || len(r.landed) != 0 {
@@ -534,18 +555,18 @@ func TestGitlabNestedLandingRefusesAChildOnAnotherHost(t *testing.T) {
 // of landing or closing it (ADR 0187, FR 8, 9).
 func TestGitlabNestedForeignLandHoldsOnAErrand(t *testing.T) {
 	r := &jinbeSeamRec{}
-	tip, child, g := nestedGitlab(t, r)
+	tip, child, g, graph := nestedGitlabGraph(t, r)
 	r.head = tip
 	oName := git.LandStrategyName
 	t.Cleanup(func() { git.LandStrategyName = oName })
 	git.LandStrategyName = func() (string, error) { return git.LandStrategyGitlab, nil }
 	g(string(child), "commit", "-q", "--allow-empty", "-m", "land\n\nCheckpoint: ws-cp\nGraph: g99")
 	var foreign *git.ForeignLanding
-	if err := reconcileLanding(openLanding(tip)); !errors.As(err, &foreign) || foreign.Theirs != "g99" {
+	if err := reconcileLanding(graph.Bead("ws-land")); !errors.As(err, &foreign) || foreign.Theirs != "g99" {
 		t.Fatalf("err = %v, want *git.ForeignLanding g99", err)
 	}
-	if len(r.errands) != 1 || len(r.closed) != 0 || len(r.landed) != 0 {
-		t.Errorf("errands %v closed %v landed %v, want one hold Errand and nothing closed", r.errands, r.closed, r.landed)
+	if holds, _ := bd.OpenBlockers("ws-cp"); len(holds) != 1 || !graph.Bead("ws-land").Open() || len(r.landed) != 0 {
+		t.Errorf("holds %v landed %v, want one hold Errand and the Landing open", holds, r.landed)
 	}
 }
 
@@ -636,12 +657,12 @@ func TestOpenApprovalMRRefusesOnStampDriftWithAnError(t *testing.T) {
 	}
 	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp",
 		Description: git.CommitPin("cafef00d") + "\n\n### Decision Packet\nWhy it ships.\n"}
-	cp, _ := showBead("ws-cp")
+	cp, _ := bd.Show("ws-cp")
 	err := OpenApprovalMR(cp, approval, true)
 	if err == nil || !strings.Contains(err.Error(), "drift") {
 		t.Errorf("err = %v, want one naming the drift", err)
 	}
-	if len(r.bodies) != 0 || len(r.spawned) != 0 {
-		t.Errorf("acted under drift: bodies %q spawned %v", r.bodies, r.spawned)
+	if len(r.closed()) != 0 || len(r.spawned()) != 0 {
+		t.Errorf("acted under drift: closed %v spawned %v", r.closed(), r.spawned())
 	}
 }

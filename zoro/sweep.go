@@ -95,7 +95,7 @@ func Escalate(pivotID, evidence string, carries []string) error {
 	if charted {
 		from = oldChart
 	}
-	sigID, ok, err := bd.CausedBy(from, contract.KindSignal)
+	sigID, ok, err := bd.CausedByAcrossRespin(from, contract.KindSignal)
 	if err != nil {
 		return err
 	}
@@ -114,6 +114,10 @@ func Escalate(pivotID, evidence string, carries []string) error {
 	}
 	parent, err := bd.InitiativeOf(head)
 	if err != nil {
+		return err
+	}
+	// Main is current before any spawn, so a failed fetch leaves no Chart or Survey behind.
+	if err := fetchBeforeCut(repoOf(head)); err != nil {
 		return err
 	}
 	newChart, _, err := bd.SpawnDiscoveredIfAbsent(pivotID, sigID, bd.Successor{

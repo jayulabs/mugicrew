@@ -19,7 +19,7 @@ func TestIntegrateInRunsStartupPath(t *testing.T) {
 	os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\" > "+rec+"\nexit 0\n"), 0o755)
 	defer selfexe.Stub(stub)()
 	var out bytes.Buffer
-	if code := integrateIn(dir, &out); code != ExitIntegrated {
+	if code := realIntegrateIn(dir, &out); code != ExitIntegrated {
 		t.Fatalf("exit %d, out %q", code, out.String())
 	}
 	if b, _ := os.ReadFile(rec); strings.TrimSpace(string(b)) != "integrate" {

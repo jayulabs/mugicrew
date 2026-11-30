@@ -660,17 +660,17 @@ func TestFocusIdeatePause(t *testing.T) {
 	}
 	n, cmd := send(t, s1, runeKey("p"))
 	n = settle(t, n, cmd)
-	if !has(*calls, "unpauseBead s1") || !strings.Contains(statusOf(n), "unpaused s1") {
+	if pausedOn(t, "s1", "manual") || !strings.Contains(statusOf(n), "unpaused s1") {
 		t.Errorf("unpause: calls %v status %q", *calls, statusOf(n))
 	}
 	n, cmd = send(t, focusAt(t, f, "t s2"), runeKey("p"))
 	n = settle(t, n, cmd)
-	if !has(*calls, "pauseBead s2") || !strings.Contains(statusOf(n), "paused s2") {
+	if !pausedOn(t, "s2", "manual") || !strings.Contains(statusOf(n), "paused s2") {
 		t.Errorf("pause: calls %v status %q", *calls, statusOf(n))
 	}
 	n, cmd = send(t, f, runeKey("p"))
 	n = settle(t, n, cmd)
-	if !has(*calls, "pauseBead ini") {
+	if !pausedOn(t, "ini", "manual") {
 		t.Errorf("p on the focus header: calls %v", *calls)
 	}
 }

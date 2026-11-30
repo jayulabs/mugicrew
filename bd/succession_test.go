@@ -322,6 +322,7 @@ func TestClaimIsStatusCAS(t *testing.T) {
 func TestReadActor(t *testing.T) {
 	orun := run
 	t.Cleanup(func() { run = orun })
+	pinGitUserName(t, "", nil)
 	t.Setenv("BEADS_ACTOR", "")
 	t.Setenv("USER", "bare")
 	for _, c := range []struct {
@@ -342,11 +343,47 @@ func TestReadActor(t *testing.T) {
 	}
 }
 
+// pinGitUserName makes the degraded fallback's git user-name read return name, err
+// and restores the real read when the test ends.
+func pinGitUserName(t *testing.T, name string, err error) {
+	t.Helper()
+	old := gitUserName
+	t.Cleanup(func() { gitUserName = old })
+	gitUserName = func() (string, error) { return name, err }
+}
+
+// With bd unreadable the degraded actor is BEADS_ACTOR, else git user.name, else
+// USER, and every case is reported degraded.
+func TestDegradedActorFallbackOrder(t *testing.T) {
+	for _, c := range []struct {
+		name, beadsActor, gitName, user, want string
+		gitErr                                error
+	}{
+		{"BEADS_ACTOR wins over git and USER", "env-actor", "Git Name", "bare", "env-actor", nil},
+		{"git user.name wins over USER", "", "Git Name", "bare", "Git Name", nil},
+		{"USER when git name is empty", "", "", "bare", "bare", nil},
+		{"failing git read falls through to USER", "", "", "bare", "bare", errors.New("no git")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			orun := run
+			t.Cleanup(func() { run = orun })
+			run = func(...string) (string, error) { return "", errors.New("boom") }
+			pinGitUserName(t, c.gitName, c.gitErr)
+			t.Setenv("BEADS_ACTOR", c.beadsActor)
+			t.Setenv("USER", c.user)
+			if got, degraded := readActor(); got != c.want || !degraded {
+				t.Errorf("readActor = %q,%v; want %q,true", got, degraded, c.want)
+			}
+		})
+	}
+}
+
 // A degraded read is cached too: with bd unreadable, two calls run bd once and
 // return the same bare name.
 func TestCachedActorCachesDegradedRead(t *testing.T) {
 	orun := run
 	t.Cleanup(func() { run = orun })
+	pinGitUserName(t, "", nil)
 	t.Setenv("BEADS_ACTOR", "")
 	t.Setenv("USER", "bare")
 	calls := 0
@@ -961,7 +998,7 @@ func TestSpawnBlockingErrandIfAbsentCreatesTheEdgeAtomically(t *testing.T) {
 func TestSpawnBlockingErrandIfAbsentDepsCarryTheRaiser(t *testing.T) {
 	for _, c := range []struct{ raiser, want string }{
 		{"", "blocks:ws-cp"},
-		{"ws-land", "blocks:ws-cp,discovered-from:ws-land"},
+		{"ws-land", "discovered-from:ws-land,blocks:ws-cp"},
 	} {
 		orig := run
 		var creates [][]string
@@ -1079,42 +1116,6 @@ func TestExternalRefEmittedOnlyWhenSet(t *testing.T) {
 	if slices.Contains(unparentedArgs(Successor{Kind: "signal"}, "t", "b"), "--external-ref") ||
 		slices.Contains(successorCreateArgs("ws-1", Successor{Kind: "signal", Title: "t"}), "--external-ref") {
 		t.Error("an unset ref must emit no --external-ref")
-	}
-}
-
-func TestNewSignalWithRefFilesAKindSignalCarryingTheRef(t *testing.T) {
-	var got []string
-	orun := run
-	t.Cleanup(func() { run = orun })
-	run = func(args ...string) (string, error) { got = args; return "mc-9", nil }
-	if id, err := NewSignalWithRef("ABC-1: t", "b", "jira-ABC-1"); err != nil || id != "mc-9" {
-		t.Fatalf("NewSignalWithRef = %q, %v", id, err)
-	}
-	if i := slices.Index(got, "--external-ref"); i < 0 || got[i+1] != "jira-ABC-1" || !slices.Contains(got, "kind:signal") || !slices.Contains(got, "--no-inherit-labels") {
-		t.Errorf("argv = %v", got)
-	}
-}
-
-func TestCarrierOfPicksInitiativeThenSignalThenNothing(t *testing.T) {
-	orun := run
-	t.Cleanup(func() { run = orun })
-	var got []string
-	list := func(out string) { run = func(args ...string) (string, error) { got = args; return out, nil } }
-	both := `[{"id":"s","labels":["kind:signal"],"external_ref":"jira-A-1"},{"id":"i","labels":["kind:initiative"],"external_ref":"jira-A-1"}]`
-	list(both)
-	if b, ok, err := CarrierOf("jira-A-1"); err != nil || !ok || b.ID != "i" {
-		t.Errorf("both: %v %v %v, want the Initiative", b.ID, ok, err)
-	}
-	if i := slices.Index(got, "--external-ref"); i < 0 || got[i+1] != "jira-A-1" {
-		t.Errorf("argv = %v", got)
-	}
-	list(`[{"id":"s","labels":["kind:signal"],"external_ref":"jira-A-1"}]`)
-	if b, ok, _ := CarrierOf("jira-A-1"); !ok || b.ID != "s" {
-		t.Errorf("signal alone: %v %v", b.ID, ok)
-	}
-	list(`[]`)
-	if _, ok, _ := CarrierOf("jira-A-1"); ok {
-		t.Error("no live bead must find no carrier")
 	}
 }
 
@@ -1307,6 +1308,29 @@ func TestPivotCloseReasons(t *testing.T) {
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+func TestIsResearchedReason(t *testing.T) {
+	cases := map[string]bool{
+		"Wrote docs/research/x.md: done":                 true,
+		"Wrote apps/mugicrew/docs/research/x.md: done":   true,
+		"Wrote a/b/c/docs/research/x.md: done\nmore":     true,
+		"Wrote docs/research/a/docs/research/x.md: done": true,
+		"Wrote docs/research/x.md done":                  false,
+		"Wrote docs/research/.md: done":                  false,
+		"Wrote docs/research/x.txt: done":                false,
+		"Wrote docs/research/sub/x.md: done":             false,
+		"Wrote mydocs/research/x.md: done":               false,
+		"Wrote notes.md: done":                           false,
+		"Wrote apps/mugicrew/docs/adr/x.md: done":        false,
+		"prose\nWrote docs/research/x.md: done":          false,
+		"":                                               false,
+	}
+	for in, want := range cases {
+		if got := IsResearchedReason(in); got != want {
+			t.Errorf("IsResearchedReason(%q) = %v, want %v", in, got, want)
 		}
 	}
 }

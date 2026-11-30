@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-10-28
+Amended by ADR 0455 (a-backup-push-reads-backup-env-itself…) (§1: the verb pushes through a backup relay with the credential it reads from backup.env, takes a human-only `--force`, and a server without the credential no longer fails the push; §3: the systemd unit has no EnvironmentFile line and the cron line does not source the file).
 
 Chart mc-wmn0w (A user's Bead Graph backs up off-machine to a Dolt destination
 they name). Settles grilling mc-wmn0w.6. Builds on ADR 0367

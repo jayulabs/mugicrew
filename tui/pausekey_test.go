@@ -12,10 +12,17 @@ import (
 
 // p on a Defog, Execute or focus-view bead row runs Graph's pause toggle: the same
 // writes, and the hints bar offers it just before x on open rows.
+// pauseWritten reads a "pauseBead <id>" or "unpauseBead <id>" want off the graph: paused:manual
+// on the bead, or off it.
+func pauseWritten(t *testing.T, want string) bool {
+	t.Helper()
+	verb, id, _ := strings.Cut(want, " ")
+	return pausedOn(t, id, "manual") == (verb == "pauseBead")
+}
+
 func TestQueueRowPauseKey(t *testing.T) {
-	var calls *[]string
-	defog := func(t *testing.T) Model { var m Model; m, calls = defogActModel(t); return m }
-	exec := func(t *testing.T) Model { var m Model; m, calls = execModel(t, execFixture()); return m }
+	defog := func(t *testing.T) Model { m, _ := defogActModel(t); return m }
+	exec := func(t *testing.T) Model { m, _ := execModel(t, execFixture()); return m }
 	for _, c := range []struct {
 		name string
 		m    func(t *testing.T) Model
@@ -31,7 +38,7 @@ func TestQueueRowPauseKey(t *testing.T) {
 		{"exec checkpoint", exec, func(t *testing.T, m Model) Model { return execAt(t, m, "cs") }, "pauseBead cs"},
 		{"focus defog", func(t *testing.T) Model {
 			var m Model
-			m, calls = defaultFocus(t)
+			m, _ = defaultFocus(t)
 			return ideaFocus(t, m)
 		}, func(t *testing.T, m Model) Model { return focusAt(t, m, "t g") }, "pauseBead g"},
 	} {
@@ -45,8 +52,8 @@ func TestQueueRowPauseKey(t *testing.T) {
 			}
 			n, cmd := send(t, m, runeKey("p"))
 			settle(t, n, cmd)
-			if !slices.Contains(*calls, c.want) {
-				t.Errorf("calls = %v, want %q", *calls, c.want)
+			if !pauseWritten(t, c.want) {
+				t.Errorf("the graph does not show %q", c.want)
 			}
 		})
 	}
@@ -100,26 +107,26 @@ func TestActionableRowPauseKey(t *testing.T) {
 		}, func(t *testing.T, m Model) Model { return ideaAt(t, m, "act:r") }, "pauseBead r"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			m, calls := c.m(t)
+			m, _ := c.m(t)
 			m = c.at(t, m)
 			if h := hintsOf(m); !strings.Contains(h, "p pause") {
 				t.Errorf("hints = %q, want p pause", h)
 			}
 			n, cmd := send(t, m, runeKey("p"))
 			settle(t, n, cmd)
-			if !slices.Contains(*calls, c.want) {
-				t.Errorf("calls = %v, want %q", *calls, c.want)
+			if !pauseWritten(t, c.want) {
+				t.Errorf("the graph does not show %q", c.want)
 			}
 		})
 	}
-	m, calls := drainedModel(t, drainedBeads(), nil)
+	m, _ := drainedModel(t, drainedBeads(), nil)
 	m = ideaAt(t, m, "act:d")
 	if h := hintsOf(m); !strings.Contains(h, "p pause") {
 		t.Errorf("combined Initiative row lacks p: %q", h)
 	}
 	n, cmd := send(t, m, runeKey("p"))
 	settle(t, n, cmd)
-	if !slices.Contains(*calls, "pauseBead d") {
-		t.Errorf("calls = %v, want pauseBead d", *calls)
+	if !pauseWritten(t, "pauseBead d") {
+		t.Errorf("paused:manual is not on d on the graph")
 	}
 }

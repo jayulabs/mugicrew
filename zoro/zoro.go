@@ -99,6 +99,11 @@ func launchRemnant(ctx contract.Ctx, bead contract.Bead) (contract.LaunchCommand
 	if !ok {
 		return nil, fmt.Errorf("zoro.Launch: Remnant %s is related to no landed Checkpoint", bead.ID)
 	}
+	if landed, err := bd.Show(cp); err != nil {
+		return nil, fmt.Errorf("zoro.Launch: %w", err)
+	} else if landed.Kind == contract.KindChart {
+		return nil, fmt.Errorf("zoro.Launch: Remnant %s belongs to a landed Chart, which Nami runs", bead.ID)
+	}
 	inv, err := contract.NewInvocation(bead.ID, contexts.FocusByID(remnantPrompt(bead.ID, cp), cp, bd.Show))
 	if err != nil {
 		return nil, err
@@ -174,6 +179,9 @@ var (
 	repoCut    = func(r git.Repo, name, base string) (bool, error) { return r.CutBranch(name, base) }
 	repoTip    = func(r git.Repo) (string, error) { return r.ResolveProbeBase() }
 	repoFetch  = func(r git.Repo) (string, error) { return r.FetchMainline() }
+	// fetchBeforeCut brings main current before a branch cut, under push and gitlab.
+	fetchBeforeCut = func(r git.Repo) error { return r.FetchMainlineBeforeCut() }
+	repoPush       = func(r git.Repo) (string, error) { return r.FetchMainlineAt(git.LandStrategyPush) }
 )
 
 // baseTrailer is the land trailer whose squash commit checkpoint/<id> is cut
@@ -225,6 +233,10 @@ func checkpointBase(spec bd.Bead) (string, error) {
 	}
 	if r != "" && gitlab { // the pinned sha / Chart base is read from the child's fetched mainline
 		if _, err := repoFetch(r); err != nil {
+			return "", err
+		}
+	} else if r != "" && name == git.LandStrategyPush { // the child's own remote, helper-free
+		if _, err := repoPush(r); err != nil {
 			return "", err
 		}
 	}

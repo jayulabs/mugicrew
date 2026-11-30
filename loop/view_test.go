@@ -12,14 +12,10 @@ import (
 // view's lifetime, however many beads are judged, and calls the supplied effort func at
 // most once.
 func TestLiveViewMemoisesPerContainer(t *testing.T) {
-	stubLoopReads(t)
+	g := stubLoopReads(t, bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open"})
 	oHead := headOf
 	t.Cleanup(func() { headOf = oHead })
-	var kidReads, landedReads, tipReads, effortReads int
-	listChildren = func(id string) ([]bd.Bead, error) {
-		kidReads++
-		return []bd.Bead{{ID: "b1", Kind: contract.KindBuild, Status: "closed", Parent: id}}, nil
-	}
+	var landedReads, tipReads, effortReads int
 	landedBase = func(string) (string, error) { landedReads++; return "", git.ErrNotLanded }
 	headOf = func(string) (string, error) { tipReads++; return "tip", nil }
 	view := newLive(func() *git.EffortSet { effortReads++; return git.NewEffortSet() })
@@ -30,6 +26,7 @@ func TestLiveViewMemoisesPerContainer(t *testing.T) {
 			t.Fatalf("verdict = %+v, %v; want review", v, err)
 		}
 	}
+	kidReads := callsTo(g, "List")
 	if kidReads != 1 || landedReads != 1 || tipReads != 1 || effortReads != 1 {
 		t.Errorf("reads children/landed/tip/efforts = %d/%d/%d/%d, want 1 each", kidReads, landedReads, tipReads, effortReads)
 	}

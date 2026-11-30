@@ -1,4 +1,4 @@
-<!-- hand-kept · adapted from mattpocock/skills skills/engineering/pr (the pr skill's visual-choosing guidance and brevity rules); summarises ADR 0020 (Luffy's approval session), ADR 0407 (a respin's Packet) -->
+<!-- hand-kept · adapted from mattpocock/skills skills/engineering/pr (the pr skill's visual-choosing guidance and brevity rules); summarises ADR 0020 (Luffy's approval session), ADR 0407 (a respin's Packet), ADR 0434 (a respin Chart's Packet) -->
 
 # The Decision Packet and the Chart Packet
 
@@ -113,6 +113,25 @@ As for the Decision Packet: every earlier Approval on this Chart, its pinned
 SHA, how it ended (obsoleted as stale, sent back for rework (defog beads …),
 read from its `rework:` close reason, or approved and then undone), and what
 changed before the next one; one line saying so when this is the first.
+
+## A respin Chart's Packet
+
+A respin Chart is a Chart `caused-by` a Remnant, whose body's Notes line starts
+`Respin of`. It re-charts the work a Forge merge stranded when it landed an earlier
+Chart. It has no Survey, and its branch is cut from mainline, so its diff already
+leaves out what landed. Add to the Chart Packet's six headings:
+
+- **Background**: the Signal and Destination, reached through the Remnant and the
+  landed Chart, and one line: "Respin of <landed Chart title>, which a Forge merge
+  landed at <sha>. Its artifacts up to `Landed-tip` are already on mainline and are
+  not in this diff."
+- **Summary**: tag each row **replayed** (from the seed commit with a `Remnant:`
+  trailer, never approved) or **respin** (integrated by a member). Mark each
+  Decisions-so-far entry **landed**, **replayed** or **respin**.
+- **Execution Notes**: the replay's outcome (clean, or the replay chart-conflict and
+  how it cleared), any sweep chart-conflict, and the re-filed members by title.
+- **Approval History**: after this Chart's own Approvals, one line for the landed
+  Chart's last approved pin (`Landed-tip`), saying that nothing after it was approved.
 
 ## The advisory note
 

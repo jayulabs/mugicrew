@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
-	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
@@ -18,14 +18,11 @@ import (
 // A launch with no repo declared reads the repo table once and shows no bead: the
 // cut is today's (Spec FR 46, ADR 0157).
 func TestCutTreeWithNoReposReadsOneConfigAndNoBead(t *testing.T) {
-	origRepos, origShow, origNE := declaredRepos, showBead, git.NewEffortWorktree
-	t.Cleanup(func() { declaredRepos, showBead, git.NewEffortWorktree = origRepos, origShow, origNE })
+	origRepos, origNE := declaredRepos, git.NewEffortWorktree
+	t.Cleanup(func() { declaredRepos, git.NewEffortWorktree = origRepos, origNE })
+	g := bdtest.New(t)
 	reads, cuts := 0, 0
 	declaredRepos = func(string) map[string]string { reads++; return nil }
-	showBead = func(id string) (bd.Bead, error) {
-		t.Errorf("bd show %s with no repo declared", id)
-		return bd.Bead{}, nil
-	}
 	git.NewEffortWorktree = func(string, string, string) (string, func(), error) { cuts++; return "/wt", func() {}, nil }
 	if _, _, err := CutTree("b1", route.Destination{Placement: route.Worktree, Container: "checkpoint/cp"}); err != nil {
 		t.Fatal(err)
@@ -33,17 +30,16 @@ func TestCutTreeWithNoReposReadsOneConfigAndNoBead(t *testing.T) {
 	if reads != 1 || cuts != 1 {
 		t.Errorf("repo reads = %d, cuts = %d; want 1 and 1", reads, cuts)
 	}
+	if calls := g.Calls(); len(calls) != 0 {
+		t.Errorf("bd calls = %q with no repo declared, want none", calls)
+	}
 }
 
 // A nested container's leaf gets a Workspace host with only the child materialized,
 // torn down child first; a child dir the Workspace doesn't ignore refuses the cut
 // naming the dir (Spec FR 5, 19, 22).
 func TestCutTreeMaterializesTheChildAndRefusesAnUnignoredDir(t *testing.T) {
-	origShow := showBead
-	t.Cleanup(func() { showBead = origShow })
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Labels: []string{"kind:checkpoint", "context:child"}}, nil
-	}
+	bdtest.New(t, bd.Bead{ID: "cp", Labels: []string{"kind:checkpoint", "context:child"}})
 	g := func(dir string, args ...string) string {
 		t.Helper()
 		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=t@e.com", "-c", "user.name=t"}, args...)...).CombinedOutput()
@@ -104,11 +100,7 @@ func TestDropEmptyEffortActsInTheChild(t *testing.T) {
 	contextstest.Git(t, kid, "commit", "-q", "--allow-empty", "-m", "work")
 	contextstest.Git(t, kid, "checkout", "-q", "main")
 	// leaves carry no context: (ADR 0166); the container does
-	old := contexts.ShowBead
-	contexts.ShowBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Labels: []string{contextstest.Label}}, nil
-	}
-	t.Cleanup(func() { contexts.ShowBead = old })
+	bdtest.New(t, bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Labels: []string{contextstest.Label}})
 	for _, id := range []string{"b1", "b2"} {
 		b := bd.Bead{ID: id, Kind: contract.KindBuild, Parent: "cp"}
 		if err := dropEmptyEffort(b); err != nil {

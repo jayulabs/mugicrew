@@ -2,10 +2,12 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -16,66 +18,88 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
 	"jayulabs.org/mugicrew/session"
+	"jayulabs.org/mugicrew/withdraw"
 )
+
+// srcDir is the package directory, where TestMain found it before entering the scratch repo.
+var srcDir string
+
+// golden is the path of a testdata file, whatever directory the test binary sits in.
+func golden(name string) string { return filepath.Join(srcDir, "testdata", name) }
 
 // TestMain keeps every test off the real bd, tmux, git and loop lock.
 func TestMain(m *testing.M) {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(400) // fewer collections; a developer's GOGC still wins
+	}
+	timerCmd = func(_ time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
+		return func() tea.Msg { return fn(time.Now()) }
+	} // no timer is armed: a tick's command yields its message at once
+	upgradePoll = 0 // the upgrade wait never sleeps
 	eventlogtest.Discard()
+	srcDir, _ = os.Getwd()
+	cleanRepo := gittest.EnterScratchRepo("tui-test-*") // a test that reaches a helper taking the land lock locks a scratch repo; removed before os.Exit
 	// Any real mode-snapshot stamp reads fixed config inputs: never the machine's auto_approve or land_strategy.
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{Source: "default"} }
 	git.LandStrategyName = func() (string, error) { return git.LandStrategyLocal, nil }
-	listAll = func() ([]bd.Bead, error) { return mirrorBeads, nil }
-	listOpen = func() ([]bd.Bead, error) { return nil, nil }
 	stampModes = func() {} // never the real Workspace config: snapshots change only when a test sets them
-	defaultIDs = func() ([]string, error) { return ids(mirrorBeads), nil }
-	listByID = func(want []string) ([]bd.Bead, error) { return withIDs(mirrorBeads, want), nil }
-	listComments = func(string) ([]bd.Comment, error) { return nil, nil }
-	rollupLineage = func() (*bd.Lineage, error) { return bd.NewLineage(nil), nil }
 	rollupEvents = func() ([]eventlog.Event, error) { return nil, nil }
-	listChildren = func(string) ([]bd.Bead, error) { return nil, nil }
-	listDependents = func(string) ([]string, error) { return nil, nil }
-	listWithAncestors = func(string) ([]bd.Bead, error) { return nil, nil }
-	listSubtree = mirrorSubtree
-	searchClosed = func(string) ([]bd.Bead, error) { return nil, nil }
-	readKinds = func() (map[string]contract.Kind, error) { return nil, nil }
 	readSessions = func() (map[string]session.Info, error) { return nil, nil }
 	readLoop = func() (looplock.Status, error) { return looplock.Status{State: looplock.Off}, nil }
 	commonDir = func() (string, error) { return "", errors.New("commonDir not stubbed") }
 	dir, _ := os.MkdirTemp("", "recents")
 	recentsPath = func() string { return filepath.Join(dir, "recents.json") } // every test's acts land in one throwaway file
 	readRefs = func() (*git.EffortSet, map[string]string, error) { return nil, nil, nil }
-	readReady = func() ([]bd.Bead, error) { return fixtureReady(mirrorBeads), nil }
 	readLanded = func([]string) (map[string]string, error) { return nil, nil }
 	recordClient = func() error { return nil }
 	setBars = func(map[string]bool, map[string]string, map[string]session.Info) error { return nil }
 	setTUIMouse = func(bool) error { return nil } // never the real tmux server
 	loopVerb = func(...string) (string, error) { return "", errors.New("loopVerb not stubbed") }
-	refuseLegacy = func() error { return nil }
 	startHost = func(*exec.Cmd) error { return errors.New("startHost not stubbed") } // no test forks tui.test
-	pauseBead = func(string, string) error { return errors.New("pauseBead not stubbed") }
-	newSignal = func(string, string) (string, error) { return "", errors.New("newSignal not stubbed") }
-	newInitiative = func(string, string, string) (string, error) { return "", errors.New("newInitiative not stubbed") }
-	newSurgery = func(string, string, string, bool) (string, string, error) {
-		return "", "", errors.New("newSurgery not stubbed")
-	}
-	showBead = func(string) (bd.Bead, error) { return bd.Bead{}, errors.New("showBead not stubbed") }
-	updateBead = func(string, []string) error { return errors.New("updateBead not stubbed") }
-	closeBead = func(string, string) error { return errors.New("closeBead not stubbed") }
-	adoptChain = func(string, string) error { return errors.New("adoptChain not stubbed") }
-	releaseChain = func(string) error { return errors.New("releaseChain not stubbed") }
-	addBlocker = func(string, string) error { return errors.New("addBlocker not stubbed") }
-	removeBlocker = func(string, string) error { return errors.New("removeBlocker not stubbed") }
 	startSession = func(bd.Bead, contract.AgentCommand) error { return errors.New("startSession not stubbed") }
+	planWithdraw = func(string) (withdraw.Plan, error) { return withdraw.Plan{}, errors.New("planWithdraw not stubbed") }
+	runWithdraw = func(string, bool) (withdraw.Result, error) {
+		return withdraw.Result{}, errors.New("runWithdraw not stubbed")
+	}
+	planCancel = func(string, []string) (withdraw.Plan, error) {
+		return withdraw.Plan{}, errors.New("planCancel not stubbed")
+	}
+	runCancel = func(string, string, []string, bool) (withdraw.Result, error) {
+		return withdraw.Result{}, errors.New("runCancel not stubbed")
+	}
+	bd.PinActor(bdtest.Actor) // never bd's actor probe; the process exits, so the restore is dropped
 	fenceTmux()
+	guardDir, guardLog, restorePath := bdtest.FenceBd("tui")
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{} } // presses stamp the snapshot; keep it off the layered config
+	restoreCore := bd.Use(bdtest.Floor())                                        // a test that seeds nothing reads nothing and fails on a write
 	code := m.Run()
+	cleanRepo()
+	restoreCore()
+	restorePath()
+	logged, _ := os.ReadFile(guardLog)
+	if msg := bdtest.LeakVerdict("tui", string(logged)); msg != "" {
+		fmt.Fprintln(os.Stderr, msg)
+		code = 1
+	}
+	cpu, cpuErr := cpuSeconds()
+	line, cause := cpuGuardVerdict(cpu, cpuErr)
+	fmt.Fprintln(os.Stderr, line) // every run logs its reading, gate runs included
+	if err := appendCPULine(os.Getenv(cpuLogEnv), line); err != nil {
+		fmt.Fprintln(os.Stderr, "cpu log:", err)
+	}
+	if cause != "" {
+		code = 1
+	}
+	os.RemoveAll(guardDir)
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
@@ -93,7 +117,7 @@ func fenceTmux() {
 	switchSession = func(string) error { return nil }
 	resumeSession = func(bd.Bead, session.Info, contract.Harness) error { return nil }
 	dropSession = func(bd.Bead, session.Info) error { return nil }
-	dropDrafts = func(bd.Bead) error { return nil }
+	dropDrafts = func(bd.Bead, bd.Serializer) error { return nil }
 	finishSession = func(bd.Bead) (bool, error) { return false, nil }
 	dropOrphan = func(string) error { return nil }
 	readPrefix2 = func() (string, error) { return "None", nil }
@@ -425,8 +449,7 @@ func TestOMenuMidRestart(t *testing.T) {
 
 // f5 refreshes through the load seam.
 func TestF5Refreshes(t *testing.T) {
-	seam(t, &defaultIDs, func() ([]string, error) { return []string{"x"}, nil })
-	seam(t, &listByID, func([]string) ([]bd.Bead, error) { return []bd.Bead{{ID: "x"}}, nil })
+	graph(t).Seed(bd.Bead{ID: "x", Status: "open"})
 	m := sized(t, 80, 24)
 	m, cmd := send(t, m, tea.KeyMsg{Type: tea.KeyF5})
 	if cmd == nil {
@@ -498,10 +521,8 @@ func TestQuitGuard(t *testing.T) {
 // A run-now effort is a detached host once its press has returned: with nothing
 // else in flight q and ctrl+c quit at once and write no pause (ADR 0332, FR 2, 4).
 func TestQuitIgnoresRunNowHosts(t *testing.T) {
-	pauses := 0
-	orig := pauseBead
-	t.Cleanup(func() { pauseBead = orig })
-	pauseBead = func(string, string) error { pauses++; return nil }
+	g := graph(t)
+	g.Seed(bd.Bead{ID: "mc-q", Status: "open"})
 	for _, key := range []tea.KeyMsg{runeKey("q"), {Type: tea.KeyCtrlC}} {
 		m, cmd := send(t, sized(t, 100, 30), key)
 		if cmd == nil || len(m.modals) != 0 {
@@ -511,8 +532,8 @@ func TestQuitIgnoresRunNowHosts(t *testing.T) {
 			t.Errorf("%s did not quit", key)
 		}
 	}
-	if pauses != 0 {
-		t.Errorf("quit wrote %d pauses", pauses)
+	if got := g.Bead("mc-q").Labels; len(got) != 0 {
+		t.Errorf("quit wrote labels %v", got)
 	}
 }
 
@@ -832,17 +853,6 @@ func TestBarStatesLeft(t *testing.T) {
 	}
 }
 
-// withIDs is the beads of from whose id is in want, as bd list --id returns them.
-func withIDs(from []bd.Bead, want []string) []bd.Bead {
-	var out []bd.Bead
-	for _, b := range from {
-		if slices.Contains(want, b.ID) {
-			out = append(out, b)
-		}
-	}
-	return out
-}
-
 // An old log whose newest graph.push* line is graph.push_failed shows no warning and drops out of the digest.
 func TestHeaderIgnoresOldGraphPushFailed(t *testing.T) {
 	ev := eventlog.Event{Msg: "graph.push_failed", Time: time.Unix(1, 0), Raw: map[string]any{}}
@@ -856,58 +866,21 @@ func TestHeaderIgnoresOldGraphPushFailed(t *testing.T) {
 	}
 }
 
-// mirrorSubtree is the default subtree read: the group of id among mirrorBeads, found by
-// the same parent chain the real read follows. A bead the mirror lacks is not found.
-func mirrorSubtree(id string, _ map[string]bd.Bead) (bd.Subtree, bool, error) {
-	if beadIndex(mirrorBeads, id) < 0 {
-		return bd.Subtree{}, false, nil
-	}
-	head := id
-	if p := beadIndex(mirrorBeads, mirrorBeads[beadIndex(mirrorBeads, id)].Parent); p >= 0 {
-		head = mirrorBeads[p].ID
-		if gp := mirrorBeads[p].Parent; gp != "" {
-			head = gp
-		} else if !mirrorBeads[p].Container {
-			head = id
-		}
-	}
-	var in []string
-	for k := range scopeSubtree(mirrorBeads, head) {
-		in = append(in, k)
-	}
-	slices.Sort(in)
-	return bd.Subtree{Head: head, IDs: in}, true, nil
-}
-
-// The refresh reads the exact frontier, the open Containers' landed trailers (by Container id)
-// and the walk ancestors the snapshot lacks, the last with one ListByID.
+// The refresh reads bd ready's frontier, the open Containers' landed trailers (by Container id)
+// and the walk ancestors the snapshot lacks, a closed parent outside the default set.
 func TestLoadReadsFrontierLandedAndAncestors(t *testing.T) {
 	m := sized(t, 100, 30)
-	open := []bd.Bead{
-		{ID: "ch", Status: "open", Kind: contract.KindChart},
-		{ID: "cp", Status: "open", Kind: contract.KindCheckpoint, Parent: "gone"},
-		{ID: "ld", Status: "open", Kind: contract.KindBuild, Parent: "cp", Labels: []string{"paused:manual"}},
-	}
-	ready := []bd.Bead{{ID: "ld"}}
+	graph(t).Seed(
+		bd.Bead{ID: "ch", Status: "in_progress", Kind: contract.KindChart},
+		bd.Bead{ID: "cp", Status: "in_progress", Kind: contract.KindCheckpoint, Parent: "gone"},
+		bd.Bead{ID: "ld", Status: "open", Kind: contract.KindBuild, Parent: "cp", Labels: []string{"paused:manual"}},
+		bd.Bead{ID: "gone", Status: "closed"},
+	)
 	var lines []string
-	var byID [][]string
-	defer func(o1, o2 func() ([]bd.Bead, error), o3 func([]string) (map[string]string, error), o4 func([]string) ([]bd.Bead, error), o5 func() ([]string, error)) {
-		listOpen, readReady, readLanded, listByID, defaultIDs = o1, o2, o3, o4, o5
-	}(listOpen, readReady, readLanded, listByID, defaultIDs)
-	defaultIDs = func() ([]string, error) { return nil, nil } // the closed lineage reads nothing, so only the walk reads by id
-	listOpen = func() ([]bd.Bead, error) { return open, nil }
-	readReady = func() ([]bd.Bead, error) { return ready, nil }
-	readLanded = func(l []string) (map[string]string, error) {
+	seam(t, &readLanded, func(l []string) (map[string]string, error) {
 		lines = l
 		return map[string]string{"Chart: ch": "abc", "Checkpoint: cp": "def"}, nil
-	}
-	listByID = func(ids []string) ([]bd.Bead, error) {
-		if !slices.Contains(ids, "gone") { // a claimed bead earlier tests left in Recents
-			return nil, nil
-		}
-		byID = append(byID, ids)
-		return []bd.Bead{{ID: "gone", Status: "closed"}}, nil
-	}
+	})
 	msg, ok := m.loadSlow()().(loadedMsg)
 	if !ok {
 		t.Fatal("load did not return a loadedMsg")
@@ -920,9 +893,6 @@ func TestLoadReadsFrontierLandedAndAncestors(t *testing.T) {
 	}
 	if !slices.Equal(lines, []string{"Chart: ch", "Checkpoint: cp"}) {
 		t.Errorf("trailer greps = %v, want one per open Chart and Checkpoint", lines)
-	}
-	if len(byID) != 1 || !slices.Equal(byID[0], []string{"gone"}) {
-		t.Errorf("ListByID calls = %v, want one for the missing ancestor", byID)
 	}
 	if _, ok := msg.ancestors["gone"]; !ok {
 		t.Errorf("ancestors = %v, want the missing hop resolved", msg.ancestors)
@@ -941,42 +911,25 @@ func idsOf(bs []bd.Bead) []string {
 	return out
 }
 
-// A deep descendant whose Initiative lies outside the loaded set gets its effective
-// level after the ancestor read, with still one ListByID per reload.
+// A deep descendant gets its effective level from an open Initiative above its Checkpoint:
+// an unclosed ancestor is always in the load, so the walk finds it among the rows.
 func TestLoadReadsOpenContainerAncestorForEffectivePriority(t *testing.T) {
+	recents := filepath.Join(t.TempDir(), "recents.json") // absent: reads as empty, so no stale claim of ini
+	seam(t, &recentsPath, func() string { return recents })
 	m := sized(t, 100, 30)
-	open := []bd.Bead{
-		{ID: "cp", Status: "open", Kind: contract.KindCheckpoint, Priority: 2, Parent: "ini"},
-		{ID: "b", Status: "open", Kind: contract.KindBuild, Priority: 3, Parent: "cp"},
-	}
-	var byID [][]string
-	defer func(o1, o2 func() ([]bd.Bead, error), o3 func([]string) ([]bd.Bead, error), o4 func() ([]string, error)) {
-		listOpen, readReady, listByID, defaultIDs = o1, o2, o3, o4
-	}(listOpen, readReady, listByID, defaultIDs)
-	defaultIDs = func() ([]string, error) { return nil, nil }
-	listOpen = func() ([]bd.Bead, error) { return open, nil }
-	readReady = func() ([]bd.Bead, error) { return nil, nil }
-	listByID = func(ids []string) ([]bd.Bead, error) {
-		if !slices.Contains(ids, "ini") {
-			return nil, nil
-		}
-		byID = append(byID, ids)
-		return []bd.Bead{{ID: "ini", Status: "open", Kind: contract.KindInitiative, Priority: 0}}, nil
-	}
+	graph(t).Seed(
+		bd.Bead{ID: "ini", Status: "open", Kind: contract.KindInitiative, Priority: 0},
+		bd.Bead{ID: "cp", Status: "open", Kind: contract.KindCheckpoint, Priority: 2, Parent: "ini"},
+		bd.Bead{ID: "b", Status: "open", Kind: contract.KindBuild, Priority: 3, Parent: "cp"},
+	)
 	msg, ok := m.loadSlow()().(loadedMsg)
 	if !ok {
 		t.Fatal("load did not return a loadedMsg")
-	}
-	if len(byID) != 1 {
-		t.Errorf("ListByID calls = %v, want one", byID)
 	}
 	m, _ = send(t, m, msg)
 	g := m.gateData()
 	if lvl, src := g.effectivePriority(g.beadByID("b")); lvl != 0 || src != "ini" {
 		t.Errorf("effective = P%d from %q, want P0 from ini", lvl, src)
-	}
-	if g.beadIndex("ini") >= 0 {
-		t.Error("fetched ancestor was folded into the rows")
 	}
 }
 
@@ -1041,12 +994,8 @@ func TestReadBehindBeadsFetchesUnloadedClosedBlocker(t *testing.T) {
 		return map[string]string{git.TrailerFor("checkpoint", "ocp"): "land1"}, nil
 	}
 	readContains = func(bd.Bead, string, string) (bool, error) { return false, nil }
-	seam(t, &listByID, func(ids []string) ([]bd.Bead, error) {
-		return withIDs([]bd.Bead{
-			{ID: "dep", Kind: contract.KindBuild, Parent: "ocp", Status: "closed"},
-			{ID: "ocp", Kind: contract.KindCheckpoint, Container: true, Status: "closed"},
-		}, ids), nil
-	})
+	graph(t).Seed(bd.Bead{ID: "dep", Kind: contract.KindBuild, Parent: "ocp", Status: "closed"},
+		bd.Bead{ID: "ocp", Kind: contract.KindCheckpoint, Container: true, Status: "closed"})
 	beads := []bd.Bead{
 		{ID: "cp", Kind: contract.KindCheckpoint, Container: true, Status: "open"},
 		{ID: "b", Kind: contract.KindBuild, Parent: "cp", Status: "open", BlockedBy: []string{"dep"}},
@@ -1058,5 +1007,21 @@ func TestReadBehindBeadsFetchesUnloadedClosedBlocker(t *testing.T) {
 	landed, contains := readBehind(beads, extra, map[string]string{"cp": "t1"})
 	if landed["ocp"] != "land1" || contains["land1@t1"] || len(contains) != 1 {
 		t.Errorf("landed %v contains %v, want ocp→land1 off the tip", landed, contains)
+	}
+}
+
+// TestMainLeavesNoScratchRepo runs this test binary once more, matching no test, with its own TMPDIR:
+// TestMain's scratch repo must be gone when the binary exits.
+func TestMainLeavesNoScratchRepo(t *testing.T) {
+	tmp := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNoSuchTestExists$")
+	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "MUGICREW_TUI_CPU_GUARD=", cpuLogEnv+"=") // the child's reading is not the run's
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child test binary failed: %v\n%s", err, out)
+	}
+	left, _ := filepath.Glob(filepath.Join(tmp, "tui-test-*"))
+	if len(left) != 0 {
+		t.Errorf("a tui test run left scratch repos behind: %v", left)
 	}
 }

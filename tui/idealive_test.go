@@ -39,8 +39,8 @@ func TestIdeateLiveSection(t *testing.T) {
 			hdr = append(hdr, r.title)
 		}
 	}
-	// directly below Actionable (after its rows): a listed (w waits, so Actionable only); exited x absent
-	if strings.Join(hdr, "|") != "Actionable (2)|Live (1)|Initiatives (1)||" || ideaLiveKeys(rows) != "live:a" {
+	// directly below Actionable (after its rows): a listed (w waits, so Actionable only); exited x is dead, in Actionable
+	if strings.Join(hdr, "|") != "Actionable (3)|Live (1)|Initiatives (1)||" || ideaLiveKeys(rows) != "live:a" {
 		t.Errorf("headers %v live %s", hdr, ideaLiveKeys(rows))
 	}
 	if got := m.View(); !strings.Contains(ansi.Strip(got), "Live (1)") {
@@ -103,7 +103,7 @@ func TestIdeateLiveShadeFallbackKeys(t *testing.T) {
 	m = ideaAt(t, m, "live:a")
 	sess["a"] = session.Info{State: session.Exited}
 	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: sess})
-	if got := cursorKey(m); got != "a" {
+	if got := cursorKey(m); got != "act:a" { // now dead: its Actionable twin
 		t.Errorf("fell back to %q", got)
 	}
 }

@@ -12,13 +12,6 @@ import (
 	"jayulabs.org/mugicrew/contract"
 )
 
-// The spine read and the Retrospective create (which writes the related edge in the
-// same bd create), vars so tests touch no live bd.
-var (
-	readSpine        = bd.Spine
-	newRetrospective = bd.NewRetrospective
-)
-
 func canRetro(b *bd.Bead) bool {
 	if b == nil {
 		return false
@@ -43,7 +36,7 @@ func (m Model) retrospective(b *bd.Bead) (tea.Model, tea.Cmd) {
 	}
 	target := *b
 	return m.startRead(target.ID, "checking", func() writeDoneMsg {
-		ids, open, err := readSpine(target.ID)
+		ids, open, err := bd.Spine(target.ID)
 		return writeDoneMsg{target.ID, func(m Model) (tea.Model, tea.Cmd) {
 			switch {
 			case err != nil:
@@ -67,7 +60,7 @@ func (m Model) retrospective(b *bd.Bead) (tea.Model, tea.Cmd) {
 func (m Model) retroStart(target bd.Bead, spine []string) (tea.Model, tea.Cmd) {
 	title := "Retrospective " + target.Title
 	return m.startWrite(target.ID, "filing", func() writeDoneMsg {
-		id, err := newRetrospective(target, spine)
+		id, err := bd.NewRetrospective(target, spine)
 		return writeDoneMsg{target.ID, func(m Model) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.setStatus("retrospective: " + err.Error())

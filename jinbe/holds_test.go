@@ -6,29 +6,28 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/session"
 )
 
-// holdRig stubs the step's seams: blocked beads by errand id, a queue of session
-// tables (the last repeats), and records the closes.
+// holdRig seeds a bdtest graph for the step (the Hold Errand and the beads it blocks, all
+// unclaimed: the step needs no claim) and stubs the tmux session table, a queue of tables
+// (the last repeats). What a test asserts is the graph's end state.
 type holdRig struct {
-	targets map[string][]bd.Bead
-	tables  []map[string]session.Info
-	tabErr  error
-	reads   int
-	closed  map[string]string
-	reasons []string
+	g      *bdtest.Fake
+	tables []map[string]session.Info
+	tabErr error
+	reads  int
 }
 
 func newHoldRig(t *testing.T) *holdRig {
 	t.Helper()
-	r := &holdRig{targets: map[string][]bd.Bead{}, closed: map[string]string{}}
-	oldT, oldS, oldC := holdTargets, holdSessions, holdClose
-	t.Cleanup(func() { holdTargets, holdSessions, holdClose = oldT, oldS, oldC })
-	holdTargets = func(id string) ([]bd.Bead, error) { return r.targets[id], nil }
+	r := &holdRig{g: bdtest.New(t, bd.Bead{ID: "cp1", Kind: contract.KindCheckpoint, Status: "closed"})}
+	oldS := holdSessions
+	t.Cleanup(func() { holdSessions = oldS })
 	holdSessions = func() (map[string]session.Info, error) {
 		if r.tabErr != nil {
 			return nil, r.tabErr
@@ -40,13 +39,39 @@ func newHoldRig(t *testing.T) *holdRig {
 		}
 		return r.tables[i], nil
 	}
-	holdClose = func(id, reason string) error { r.closed[id] = reason; return nil }
 	return r
 }
 
-func (r *holdRig) run(open []bd.Bead) (checked []string) {
+// seed puts the Hold Errand e in the graph with each blocked bead behind it through a blocks
+// edge (a Rollback bead undoes cp1), and returns e.
+func (r *holdRig) seed(e bd.Bead, blocked ...bd.Bead) bd.Bead {
+	r.g.Seed(e)
+	for _, b := range blocked {
+		b.BlockedBy = append(b.BlockedBy, e.ID)
+		if b.Kind == contract.KindRollback && len(b.Related) == 0 {
+			b.Related = []string{"cp1"}
+		}
+		r.g.Seed(b)
+	}
+	return e
+}
+
+func (r *holdRig) run(open ...bd.Bead) (checked []string) {
 	ClearHolds(open, func(string) bool { return true }, func(id string) { checked = append(checked, id) })
 	return checked
+}
+
+// outcome fails the test unless Errand id ended closed with reason, or, for reason "", still
+// in the status it was seeded in.
+func (r *holdRig) outcome(t *testing.T, id, seeded, reason string) {
+	t.Helper()
+	got := r.g.Bead(id)
+	switch {
+	case reason == "" && got.Status != seeded:
+		t.Fatalf("%s status = %q (reason %q), want it left %q", id, got.Status, got.CloseReason, seeded)
+	case reason != "" && (got.Status != "closed" || got.CloseReason != reason):
+		t.Fatalf("%s status = %q reason = %q, want closed %q", id, got.Status, got.CloseReason, reason)
+	}
 }
 
 func errand(id, status, key string) bd.Bead {
@@ -64,42 +89,36 @@ func TestClearHoldsMootEveryKeyLineAndKind(t *testing.T) {
 		for _, kind := range kinds {
 			t.Run(k+"/"+string(kind), func(t *testing.T) {
 				r := newHoldRig(t)
-				r.targets["e1"] = []bd.Bead{closedBlocked("c1", kind, "obsolete: Spec superseded")}
-				r.run([]bd.Bead{errand("e1", "open", k)})
-				if got := r.closed["e1"]; got != "obsolete: c1 closed" {
-					t.Fatalf("reason = %q", got)
-				}
+				r.run(r.seed(errand("e1", "open", k), closedBlocked("c1", kind, "obsolete: Spec superseded")))
+				r.outcome(t, "e1", "open", "obsolete: c1 closed")
 			})
 		}
 	}
 }
 
 func TestClearHoldsLeavesAlone(t *testing.T) {
+	closedCP := func(id, reason string) bd.Bead { return closedBlocked(id, contract.KindCheckpoint, reason) }
 	cases := map[string]struct {
 		e       bd.Bead
-		targets []bd.Bead
+		blocked []bd.Bead
 	}{
-		"withdrawn":    {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindCheckpoint, "withdrawn")}},
-		"withdrawn: x": {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindCheckpoint, "withdrawn: head")}},
+		"withdrawn":    {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedCP("c", "withdrawn")}},
+		"withdrawn: x": {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedCP("c", "withdrawn: head")}},
 		"cancelled":    {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindChart, "cancelled: why")}},
-		"draft":        {errand("e1", "deferred", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindCheckpoint, "x")}},
-		"no key":       {errand("e1", "open", "Ask: something"), []bd.Bead{closedBlocked("c", contract.KindCheckpoint, "x")}},
+		"draft":        {errand("e1", "deferred", "Closed MR: !1"), []bd.Bead{closedCP("c", "x")}},
+		"no key":       {errand("e1", "open", "Ask: something"), []bd.Bead{closedCP("c", "x")}},
 		"no target":    {errand("e1", "open", "Closed MR: !1"), nil},
-		"two targets": {errand("e1", "open", "Closed MR: !1"), []bd.Bead{
-			closedBlocked("c", contract.KindCheckpoint, "x"), closedBlocked("d", contract.KindCheckpoint, "x")}},
-		"other kind": {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindSignal, "x")}},
-		"still open": {errand("e1", "open", "Closed MR: !1"), []bd.Bead{{ID: "c", Kind: contract.KindCheckpoint, Status: "open"}}},
+		"two targets":  {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedCP("c", "x"), closedCP("d", "x")}},
+		"other kind":   {errand("e1", "open", "Closed MR: !1"), []bd.Bead{closedBlocked("c", contract.KindSignal, "x")}},
+		"still open":   {errand("e1", "open", "Closed MR: !1"), []bd.Bead{{ID: "c", Kind: contract.KindCheckpoint, Status: "open"}}},
 		"not errand": {bd.Bead{ID: "e1", Kind: contract.KindLatch, Status: "open", Description: "Closed MR: !1\n"},
-			[]bd.Bead{closedBlocked("c", contract.KindCheckpoint, "x")}},
+			[]bd.Bead{closedCP("c", "x")}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := newHoldRig(t)
-			r.targets["e1"] = c.targets
-			r.run([]bd.Bead{c.e})
-			if len(r.closed) != 0 {
-				t.Fatalf("closed %v", r.closed)
-			}
+			r.run(r.seed(c.e, c.blocked...))
+			r.outcome(t, "e1", c.e.Status, "")
 		})
 	}
 }
@@ -108,17 +127,14 @@ func TestClearHoldsLeavesAlone(t *testing.T) {
 // open list alone would read it as exactly one.
 func TestClearHoldsCountsClosedTargetsToo(t *testing.T) {
 	r := newHoldRig(t)
-	r.targets["e1"] = []bd.Bead{closedBlocked("c0", contract.KindCheckpoint, "x"), {ID: "c", Kind: contract.KindCheckpoint, Status: "open"}}
-	r.run([]bd.Bead{errand("e1", "open", "Foreign: abc"), {ID: "c", Kind: contract.KindCheckpoint, Status: "open", BlockedBy: []string{"e1"}}})
-	if len(r.closed) != 0 {
-		t.Fatalf("closed %v", r.closed)
-	}
+	r.run(r.seed(errand("e1", "open", "Foreign: abc"),
+		closedBlocked("c0", contract.KindCheckpoint, "x"), bd.Bead{ID: "c", Kind: contract.KindCheckpoint, Status: "open"}))
+	r.outcome(t, "e1", "open", "")
 }
 
 func TestClearHoldsLiveness(t *testing.T) {
-	moot := func(r *holdRig) []bd.Bead {
-		r.targets["e1"] = []bd.Bead{closedBlocked("c", contract.KindCheckpoint, "x")}
-		return []bd.Bead{errand("e1", "in_progress", "Closed MR: !1")}
+	moot := func(r *holdRig) bd.Bead {
+		return r.seed(errand("e1", "in_progress", "Closed MR: !1"), closedBlocked("c", contract.KindCheckpoint, "x"))
 	}
 	alive := map[string]session.Info{"e1": {State: session.Alive}}
 	closing := map[string]session.Info{"e1": {State: session.Alive, Closing: true}}
@@ -140,8 +156,10 @@ func TestClearHoldsLiveness(t *testing.T) {
 			r := newHoldRig(t)
 			r.tables = c.tables
 			r.run(moot(r))
-			if _, got := r.closed["e1"]; got != c.want {
-				t.Fatalf("closed = %v, want %v", got, c.want)
+			if c.want {
+				r.outcome(t, "e1", "in_progress", "obsolete: c closed")
+			} else {
+				r.outcome(t, "e1", "in_progress", "")
 			}
 		})
 	}
@@ -149,50 +167,60 @@ func TestClearHoldsLiveness(t *testing.T) {
 		r := newHoldRig(t)
 		r.tabErr = errors.New("tmux")
 		r.run(moot(r))
-		if len(r.closed) != 0 {
-			t.Fatalf("closed %v", r.closed)
-		}
+		r.outcome(t, "e1", "in_progress", "")
 	})
 	t.Run("one table read per tick with nothing decided", func(t *testing.T) {
 		r := newHoldRig(t)
-		r.run([]bd.Bead{errand("e1", "open", "Closed MR: !1")})
+		r.run(r.seed(errand("e1", "open", "Closed MR: !1")))
 		if r.reads != 0 {
 			t.Fatalf("reads = %d", r.reads)
 		}
 	})
 }
 
+// A failed close leaves its Hold Errand standing and the step goes on to the next one.
+func TestClearHoldsCloseFailureLeavesTheHoldAndGoesOn(t *testing.T) {
+	r := newHoldRig(t)
+	r.g.FailOn("Close", "e1", errors.New("bd down"))
+	r.run(r.seed(errand("e1", "open", "Closed MR: !1"), closedBlocked("c1", contract.KindCheckpoint, "x")),
+		r.seed(errand("e2", "open", "Closed MR: !2"), closedBlocked("c2", contract.KindCheckpoint, "x")))
+	r.outcome(t, "e1", "open", "")
+	r.outcome(t, "e2", "open", "obsolete: c2 closed")
+}
+
 func TestClearHoldsPacingAndErrors(t *testing.T) {
 	r := newHoldRig(t)
-	open := []bd.Bead{errand("e1", "open", "Closed MR: !1"), errand("e2", "open", "Closed MR: !2")}
+	open := []bd.Bead{r.seed(errand("e1", "open", "Closed MR: !1")), r.seed(errand("e2", "open", "Closed MR: !2"))}
 	ClearHolds(open, func(id string) bool { return id == "e2" }, func(id string) {
 		if id != "e2" {
 			t.Fatalf("stamped %s", id)
 		}
 	})
-	holdTargets = func(string) ([]bd.Bead, error) { return nil, errors.New("bd down") }
+	r.g.FailOn("Edges", "e1", errors.New("bd down"))
 	var stamped []string
 	ClearHolds(open[:1], func(string) bool { return true }, func(id string) { stamped = append(stamped, id) })
-	if len(stamped) != 1 || len(r.closed) != 0 {
-		t.Fatalf("a failed check still stamps: %v closed %v", stamped, r.closed)
+	if len(stamped) != 1 {
+		t.Fatalf("a failed check still stamps: %v", stamped)
 	}
+	r.outcome(t, "e1", "open", "")
 }
 
 // The pacing stamp lands after the check's reads, on a failed read too.
 func TestClearHoldsStampsAfterTheReads(t *testing.T) {
 	for _, fail := range []bool{false, true} {
-		newHoldRig(t)
-		var log []string
-		holdTargets = func(string) ([]bd.Bead, error) {
-			log = append(log, "read")
-			if fail {
-				return nil, errors.New("bd down")
-			}
-			return nil, nil
+		r := newHoldRig(t)
+		if fail {
+			r.g.FailOn("Edges", "e1", errors.New("bd down"))
 		}
-		ClearHolds([]bd.Bead{errand("e1", "open", "Closed MR: !1")}, func(string) bool { return true }, func(string) { log = append(log, "stamp") })
-		if !slices.Equal(log, []string{"read", "stamp"}) {
-			t.Fatalf("fail=%v: order %v", fail, log)
+		stamps := 0
+		ClearHolds([]bd.Bead{r.seed(errand("e1", "open", "Closed MR: !1"))}, func(string) bool { return true }, func(string) {
+			stamps++
+			if r.g.CallIndex(func(c string) bool { return c == "Edges e1" }) < 0 {
+				t.Fatalf("fail=%v: stamped before the read", fail)
+			}
+		})
+		if stamps != 1 {
+			t.Fatalf("fail=%v: stamps %d", fail, stamps)
 		}
 	}
 }
@@ -210,8 +238,8 @@ type landRig struct {
 func newLandRig(t *testing.T) *landRig {
 	t.Helper()
 	l := &landRig{holdRig: newHoldRig(t), onMain: map[string]bool{}}
-	oF, oL, oR, oS, oD := fetchForge, landedBase, rollbackTarget, showBead, repoDirOf
-	t.Cleanup(func() { fetchForge, landedBase, rollbackTarget, showBead, repoDirOf = oF, oL, oR, oS, oD })
+	oF, oL, oD := fetchForge, landedBase, repoDirOf
+	t.Cleanup(func() { fetchForge, landedBase, repoDirOf = oF, oL, oD })
 	fetchForge = func(git.Repo) (string, error) { l.fetches++; return "", l.fetchErr }
 	landedBase = func(tr string) (string, error) {
 		l.asked = append(l.asked, tr)
@@ -220,16 +248,12 @@ func newLandRig(t *testing.T) *landRig {
 		}
 		return "", git.ErrNotLanded
 	}
-	rollbackTarget = func(string) (string, bool, error) { return "cp1", true, nil }
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "closed"}, nil
-	}
 	repoDirOf = func(bd.Bead) (git.Repo, string) { return "", "" }
 	return l
 }
 
-func openBlocked(id string, kind contract.Kind) []bd.Bead {
-	return []bd.Bead{{ID: id, Kind: kind, Status: "open"}}
+func openBlocked(id string, kind contract.Kind) bd.Bead {
+	return bd.Bead{ID: id, Kind: kind, Status: "open"}
 }
 
 func TestClearHoldsLandedTrailerClearsAsKeyLine(t *testing.T) {
@@ -250,12 +274,9 @@ func TestClearHoldsLandedTrailerClearsAsKeyLine(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.key+"/"+string(c.kind), func(t *testing.T) {
 			l := newLandRig(t)
-			l.targets["e1"] = openBlocked("c1", c.kind)
 			l.onMain[c.trailer] = true
-			l.run([]bd.Bead{errand("e1", "open", c.key)})
-			if got := l.closed["e1"]; got != "cleared: "+c.key {
-				t.Fatalf("reason = %q", got)
-			}
+			l.run(l.seed(errand("e1", "open", c.key), openBlocked("c1", c.kind)))
+			l.outcome(t, "e1", "open", "cleared: "+c.key)
 			if l.fetches != 1 || len(l.asked) != 1 || l.asked[0] != c.trailer {
 				t.Fatalf("fetches %d asked %v, want one fetch for %q", l.fetches, l.asked, c.trailer)
 			}
@@ -280,11 +301,11 @@ func TestClearHoldsLandedReadLeavesOpen(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			l := newLandRig(t)
-			l.targets["e1"] = openBlocked("c1", c.kind)
 			l.onMain[checkpointTrailer("c1")] = c.fetches == 0 // foreign/chart: landed, yet never read
-			l.run([]bd.Bead{errand("e1", "open", c.key)})
-			if len(l.closed) != 0 || l.fetches != c.fetches {
-				t.Fatalf("closed %v fetches %d", l.closed, l.fetches)
+			l.run(l.seed(errand("e1", "open", c.key), openBlocked("c1", c.kind)))
+			l.outcome(t, "e1", "open", "")
+			if l.fetches != c.fetches {
+				t.Fatalf("fetches %d, want %d", l.fetches, c.fetches)
 			}
 		})
 	}
@@ -292,21 +313,22 @@ func TestClearHoldsLandedReadLeavesOpen(t *testing.T) {
 
 func TestClearHoldsMootDecidesBeforeLandedRead(t *testing.T) {
 	l := newLandRig(t)
-	l.targets["e1"] = []bd.Bead{closedBlocked("c1", contract.KindCheckpoint, "x")}
 	l.onMain[checkpointTrailer("c1")] = true
-	l.run([]bd.Bead{errand("e1", "open", "Merged MR: !1")})
-	if l.closed["e1"] != "obsolete: c1 closed" || l.fetches != 0 {
-		t.Fatalf("closed %v fetches %d", l.closed, l.fetches)
+	l.run(l.seed(errand("e1", "open", "Merged MR: !1"), closedBlocked("c1", contract.KindCheckpoint, "x")))
+	l.outcome(t, "e1", "open", "obsolete: c1 closed")
+	if l.fetches != 0 {
+		t.Fatalf("fetches %d", l.fetches)
 	}
 }
 
 func TestClearHoldsFetchErrorLeavesOpenAndStamps(t *testing.T) {
 	l := newLandRig(t)
 	l.fetchErr = errors.New("net")
-	l.targets["e1"] = openBlocked("c1", contract.KindCheckpoint)
 	l.onMain[checkpointTrailer("c1")] = true
-	if got := l.run([]bd.Bead{errand("e1", "open", "Merged MR: !1")}); len(l.closed) != 0 || len(got) != 1 {
-		t.Fatalf("closed %v stamped %v", l.closed, got)
+	got := l.run(l.seed(errand("e1", "open", "Merged MR: !1"), openBlocked("c1", contract.KindCheckpoint)))
+	l.outcome(t, "e1", "open", "")
+	if len(got) != 1 {
+		t.Fatalf("stamped %v", got)
 	}
 }
 
@@ -314,20 +336,17 @@ func TestClearHoldsFetchErrorLeavesOpenAndStamps(t *testing.T) {
 // Errand cleared, then the container's reconcile closes it landed without --force.
 func TestClearHoldsRollsContainerForward(t *testing.T) {
 	r := &jinbeSeamRec{trailerLanded: true}
-	stubJinbeSeams(t, r)
 	h := newHoldRig(t)
 	cp := openCheckpoint()
-	cp.BlockedBy = []string{"e1"}
-	h.targets["e1"] = []bd.Bead{cp}
-	h.run([]bd.Bead{errand("e1", "open", "Merged MR: !7"), cp})
-	if got := h.closed["e1"]; got != "cleared: Merged MR: !7" {
-		t.Fatalf("hold closed %q", got)
-	}
-	if err := reconcileCheckpoint(cp); err != nil {
+	e := h.seed(errand("e1", "open", "Merged MR: !7"), cp)
+	stubJinbeSeamsOver(t, r, h.g)
+	h.run(e)
+	h.outcome(t, "e1", "open", "cleared: Merged MR: !7")
+	if err := reconcileCheckpoint(h.g.Bead(cp.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.closed) != 1 || r.closed[0] != cp.ID {
-		t.Fatalf("closed %v, want the Checkpoint landed", r.closed)
+	if got := r.closed(); !slices.Equal(got, []string{"e1", cp.ID}) {
+		t.Fatalf("closed %v, want the hold then the Checkpoint landed", got)
 	}
 }
 
@@ -394,11 +413,8 @@ func TestClearHoldsRestReadVariants(t *testing.T) {
 			x := newRestRig(t)
 			x.mr, x.pl = c.mr, c.pl
 			blocked := bd.Bead{ID: "c1", Kind: c.kind, Status: "open", Description: "MR: !77\n"}
-			x.targets["e1"] = []bd.Bead{blocked}
-			x.run([]bd.Bead{errand("e1", "open", c.key)})
-			if x.closed["e1"] != c.want {
-				t.Fatalf("reason = %q, want %q", x.closed["e1"], c.want)
-			}
+			x.run(x.seed(errand("e1", "open", c.key), blocked))
+			x.outcome(t, "e1", "open", c.want)
 			if x.mrReads != c.mrN || x.plReads != c.plN || x.fetches != c.fet {
 				t.Fatalf("mr %d pipeline %d fetch %d, want %d %d %d", x.mrReads, x.plReads, x.fetches, c.mrN, c.plN, c.fet)
 			}
@@ -411,23 +427,23 @@ func TestClearHoldsRollbackReadsRecordedRevertMR(t *testing.T) {
 	x.mr = forge.MR{State: "merged"}
 	var got int
 	forgeMR = func(_ forge.Project, iid int) (*forge.MR, error) { got = iid; return &x.mr, nil }
-	x.targets["e1"] = []bd.Bead{{ID: "r1", Kind: contract.KindRollback, Status: "open", Description: "MR: !77\n"}}
 	e := errand("e1", "open", "Pipeline: 9")
 	e.Description += "MR: !5\n"
-	x.run([]bd.Bead{e})
-	if got != 77 || x.closed["e1"] != "cleared: Pipeline: 9" {
-		t.Fatalf("iid %d closed %v", got, x.closed)
+	x.run(x.seed(e, bd.Bead{ID: "r1", Kind: contract.KindRollback, Status: "open", Description: "MR: !77\n"}))
+	x.outcome(t, "e1", "open", "cleared: Pipeline: 9")
+	if got != 77 {
+		t.Fatalf("iid %d", got)
 	}
 }
 
 func TestClearHoldsLandedDecidesBeforeRest(t *testing.T) {
 	x := newRestRig(t)
 	x.mr = forge.MR{State: "opened"}
-	x.targets["e1"] = openBlocked("c1", contract.KindCheckpoint)
 	x.onMain[checkpointTrailer("c1")] = true
-	x.run([]bd.Bead{errand("e1", "open", "Closed MR: !3")})
-	if x.mrReads != 0 || x.closed["e1"] != "cleared: Closed MR: !3" {
-		t.Fatalf("mr reads %d closed %v", x.mrReads, x.closed)
+	x.run(x.seed(errand("e1", "open", "Closed MR: !3"), openBlocked("c1", contract.KindCheckpoint)))
+	x.outcome(t, "e1", "open", "cleared: Closed MR: !3")
+	if x.mrReads != 0 {
+		t.Fatalf("mr reads %d", x.mrReads)
 	}
 }
 
@@ -436,10 +452,10 @@ func TestClearHoldsRestErrorLeavesOpenAndStamps(t *testing.T) {
 		x := newRestRig(t)
 		x.restErr = err
 		x.mr = forge.MR{State: "opened"}
-		x.targets["e1"] = openBlocked("c1", contract.KindCheckpoint)
-		stamped := x.run([]bd.Bead{errand("e1", "open", "Closed MR: !3")})
-		if len(x.closed) != 0 || len(stamped) != 1 {
-			t.Fatalf("%v: closed %v stamped %v", err, x.closed, stamped)
+		stamped := x.run(x.seed(errand("e1", "open", "Closed MR: !3"), openBlocked("c1", contract.KindCheckpoint)))
+		x.outcome(t, "e1", "open", "")
+		if len(stamped) != 1 {
+			t.Fatalf("%v: stamped %v", err, stamped)
 		}
 	}
 }
@@ -449,13 +465,11 @@ func TestClearHoldsRestErrorLeavesOpenAndStamps(t *testing.T) {
 func TestClearHoldsResolvesRollbackOnce(t *testing.T) {
 	x := newRestRig(t)
 	x.mr = forge.MR{State: "opened"}
-	var targets, shows int
-	rollbackTarget = func(string) (string, bool, error) { targets++; return "cp1", true, nil }
-	oShow := showBead
-	showBead = func(id string) (bd.Bead, error) { shows++; return oShow(id) }
-	x.targets["e1"] = []bd.Bead{{ID: "r1", Kind: contract.KindRollback, Status: "open", Description: "MR: !77\n"}}
-	x.run([]bd.Bead{errand("e1", "open", "Pipeline: 9")})
-	if targets != 1 || shows != 1 || x.fetches != 1 || x.mrReads != 1 {
+	x.run(x.seed(errand("e1", "open", "Pipeline: 9"), bd.Bead{ID: "r1", Kind: contract.KindRollback, Status: "open", Description: "MR: !77\n"}))
+	count := func(call string) int {
+		return len(slices.DeleteFunc(x.g.Calls(), func(c string) bool { return c != call }))
+	}
+	if targets, shows := count("Edges r1"), count("Show cp1"); targets != 1 || shows != 1 || x.fetches != 1 || x.mrReads != 1 {
 		t.Fatalf("target reads %d show reads %d fetches %d mr reads %d", targets, shows, x.fetches, x.mrReads)
 	}
 }

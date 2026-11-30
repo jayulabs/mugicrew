@@ -46,34 +46,36 @@ func TestRemote(t *testing.T) {
 }
 
 func TestUnpushed(t *testing.T) {
-	stub(t, map[string]string{"dolt_log": "count(*),min(date)\n0,\n"}, nil)
+	marked := "1"
+	stubFn := func(out map[string]string) *[]string {
+		out["dolt_remote_branches"] = "count(*)\n" + marked + "\n"
+		return stub(t, out, nil)
+	}
+	stubFn(map[string]string{"dolt_log": "count(*),min(date)\n0,\n"})
 	if n, old, err := Unpushed("b"); err != nil || n != 0 || !old.IsZero() {
 		t.Errorf("zero: %d %v %v", n, old, err)
 	}
-	stub(t, map[string]string{"dolt_log": "count(*),min(date)\n3,2026-10-28 01:02:03.5\n"}, nil)
+	seen := stubFn(map[string]string{"dolt_log": "count(*),min(date)\n3,2026-10-28 01:02:03.5\n"})
 	n, old, err := Unpushed("b")
 	if err != nil || n != 3 || !old.Equal(time.Date(2026, 10, 28, 1, 2, 3, 500_000_000, time.UTC)) {
 		t.Errorf("N: %d %v %v", n, old, err)
 	}
+	if got := (*seen)[len(*seen)-1]; !strings.Contains(got, "dolt_log('remotes/backup_relay/pushed..main')") {
+		t.Errorf("marked read: %q", got)
+	}
+	marked = "0" // no mark: all of main
+	seen = stubFn(map[string]string{"dolt_log": "count(*),min(date)\n9,2026-10-01 00:00:00\n"})
+	if n, old, err := Unpushed("b"); err != nil || n != 9 || old.IsZero() {
+		t.Errorf("no mark: %d %v %v", n, old, err)
+	}
+	if got := (*seen)[len(*seen)-1]; !strings.Contains(got, "dolt_log('main')") {
+		t.Errorf("unmarked read: %q", got)
+	}
 }
 
-func TestPushCall(t *testing.T) {
-	for _, c := range []struct{ user, want string }{
-		{"", "CALL DOLT_PUSH('backup', 'main')"},
-		{"bob", "CALL DOLT_PUSH('--user', 'bob', 'backup', 'main')"},
-		{"o'neil", "CALL DOLT_PUSH('--user', 'o''neil', 'backup', 'main')"},
-	} {
-		seen := stub(t, nil, nil)
-		if err := Push("b", c.user); err != nil {
-			t.Fatal(err)
-		}
-		if got := (*seen)[0]; got != c.want || strings.Contains(got, "force") {
-			t.Errorf("user %q: %q, want %q", c.user, got, c.want)
-		}
-	}
-	stub(t, nil, errors.New("rejected"))
-	if err := Push("b", ""); err == nil || err.Error() != "rejected" {
-		t.Errorf("err = %v", err)
+func TestPushCallIsCredentialFreeToTheRelay(t *testing.T) {
+	if got := pushCall(); got != "CALL DOLT_PUSH('backup_relay', 'main')" {
+		t.Errorf("pushCall = %q", got)
 	}
 }
 

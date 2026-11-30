@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -116,6 +117,16 @@ func mergeAdopt(bs []key.Binding) []key.Binding {
 // unpinned item (the later on a tie) until it fits, after first shortening labels to key-only; pinned items never drop and an
 // overflowing remainder is clipped, never cut with … (FR12–14).
 func sectionedBar(bs []key.Binding, w int, refLive bool) string {
+	var kb strings.Builder
+	for _, b := range bs {
+		fmt.Fprintf(&kb, "%q\x00%q\x00%t\x01", b.Help().Key, b.Help().Desc, b.Enabled())
+	}
+	k := fmt.Sprintf("%s|%d,%t|%s", kb.String(), w, refLive, styleKey())
+	return barMemo.memoize(k, func() string { return sectionedBarRaw(bs, w, refLive) }, nil)
+}
+
+// sectionedBarRaw is sectionedBar drawn fresh, with no memo.
+func sectionedBarRaw(bs []key.Binding, w int, refLive bool) string {
 	var items []hintItem
 	for _, b := range mergeAdopt(helpable(bs)) {
 		if !slices.Contains(offBar, b.Help().Key) {

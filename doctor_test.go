@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/internal/isolate"
 	"jayulabs.org/mugicrew/jira"
 )
 
@@ -36,9 +38,6 @@ func doctorWS(t *testing.T, missing ...string) string {
 		lookPath, doctorBD, doctorToolVersion, doctorExe, doctorOS = oldLook, oldBD, oldVer, oldExe, oldOS
 	})
 	doctorExe = func() (string, error) { return "/bin/mugicrew", nil }
-	oldLegacy := doctorLegacyTasks
-	t.Cleanup(func() { doctorLegacyTasks = oldLegacy })
-	doctorLegacyTasks = func(string) ([]bd.Bead, error) { return nil, nil }
 	oldActor := doctorActor
 	t.Cleanup(func() { doctorActor = oldActor })
 	doctorActor = func() (string, bool) { return "alice@laptop", false }
@@ -1139,37 +1138,30 @@ func TestDoctorWorkspaceSetUpRow(t *testing.T) {
 	}
 }
 
-func stubSpecList(t *testing.T, specs string) {
-	t.Helper()
-	prev := doctorBD
-	t.Cleanup(func() { doctorBD = prev })
-	doctorBD = func(d string, args ...string) (string, error) {
-		if args[0] == "list" {
-			return specs, nil
-		}
-		return prev(d, args...)
-	}
-}
-
 func TestDoctorOldFormSpecsWarnByName(t *testing.T) {
 	doctorWS(t)
-	body := func(title, desc string) map[string]string { return map[string]string{"title": title, "description": desc} }
-	b, _ := json.Marshal([]map[string]string{
-		body("Heading spec", "intro\n\n## Tasks\n\n- a\n"),
-		body("Optional spec", "intro\n\n## Tasks (optional)\n\n- a\n"),
-		body("Adopt spec", "intro\n\ntask: mc-1\n"),
-		body("Tasksomething spec", "### Tasksomething\n"),
-		body("Clean spec", "## Errands\n\nerrand: mc-2\n"),
-	})
-	stubSpecList(t, string(b))
+	spec := func(id, title, desc string) bd.Bead {
+		return bd.Bead{ID: id, Title: title, Description: desc, Status: "open", Labels: []string{"kind:spec"}}
+	}
+	bdtest.New(t,
+		spec("s1", "Heading spec", "intro\n\n## Tasks\n\n- a\n"),
+		spec("s2", "Optional spec", "intro\n\n## Tasks (optional)\n\n- a\n"),
+		spec("s3", "Adopt spec", "intro\n\ntask: mc-1\n"),
+		spec("s4", "Tasksomething spec", "### Tasksomething\n"),
+		spec("s5", "Clean spec", "## Errands\n\nerrand: mc-2\n"),
+		bd.Bead{ID: "s6", Title: "Closed spec", Description: "## Tasks\n", Status: "closed", Labels: []string{"kind:spec"}},
+		bd.Bead{ID: "o1", Title: "Not a spec", Description: "## Tasks\n", Status: "open"},
+	)
 	out, _ := doctorRun(t)
 	for _, want := range []string{"warn  old-form spec Heading spec", "warn  old-form spec Optional spec", "warn  old-form spec Adopt spec", "edit it to ## Errands / errand: <id>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in %q", want, out)
 		}
 	}
-	if strings.Contains(out, "Clean spec") || strings.Contains(out, "Tasksomething spec") {
-		t.Errorf("clean Spec flagged: %q", out)
+	for _, not := range []string{"Clean spec", "Tasksomething spec", "Closed spec", "Not a spec"} {
+		if strings.Contains(out, not) {
+			t.Errorf("%s flagged: %q", not, out)
+		}
 	}
 	for _, r := range checkOldFormSpecs(".") {
 		if r.status == stWarn && r.fix.safe != nil {
@@ -1180,9 +1172,17 @@ func TestDoctorOldFormSpecsWarnByName(t *testing.T) {
 
 func TestDoctorOldFormSpecsNoneOK(t *testing.T) {
 	doctorWS(t)
-	stubSpecList(t, "[]")
 	out, _ := doctorRun(t)
 	if !strings.Contains(out, "ok  old-form specs") {
+		t.Errorf("out %q", out)
+	}
+}
+
+func TestDoctorOldFormSpecsSkipsWhenUnreadable(t *testing.T) {
+	doctorWS(t)
+	bdtest.New(t).FailOn("List", "*", errors.New("no graph"))
+	out, _ := doctorRun(t)
+	if !strings.Contains(out, "skip  old-form specs: cannot list open Specs") {
 		t.Errorf("out %q", out)
 	}
 }
@@ -1226,9 +1226,12 @@ func TestCheckBackup(t *testing.T) {
 		count         int
 		age           time.Duration
 		unpushedErr   error
+		envMode       os.FileMode // backup.env's mode; 0 = no file
 		backupRow     string
 		freshnessRow  string
 		wantInstallMD bool
+		wantChmod     bool
+		wantRun       bool
 	}{
 		{name: "no repo", noRepo: true, backupRow: "skip  off-machine backup: no git repo", freshnessRow: "skip  backup freshness: backup not configured"},
 		{name: "store not server", bd: func(_ string, a ...string) (string, error) { return doctorBDWhere(a) }, backupRow: "skip  off-machine backup: bd store is not a server", freshnessRow: "skip  backup freshness: backup not configured"},
@@ -1237,10 +1240,27 @@ func TestCheckBackup(t *testing.T) {
 		{name: "credentialed url hides credential", bd: server, url: "https://u:secret@dolt.lan/db", ok: true, backupRow: "ok  off-machine backup: https://***@dolt.lan/db", freshnessRow: "ok  backup freshness: 0 commits unpushed"},
 		{name: "fresh unpushed", bd: server, url: "https://dolt.lan/db", ok: true, count: 3, age: 23 * time.Hour, backupRow: "ok  off-machine backup: https://dolt.lan/db", freshnessRow: "ok  backup freshness: 3 commits unpushed"},
 		{name: "stale", bd: server, url: "https://dolt.lan/db", ok: true, count: 5, age: 30 * time.Hour, backupRow: "ok  off-machine backup: https://dolt.lan/db", freshnessRow: "warn  backup freshness: 5 commits unpushed, oldest 30h0m0s", wantInstallMD: true},
-		{name: "never pushed", bd: server, url: "https://dolt.lan/db", ok: true, unpushedErr: errors.New("unknown ref remotes/backup/main"), backupRow: "ok  off-machine backup: https://dolt.lan/db", freshnessRow: "warn  backup freshness: unpushed commits unreadable: unknown ref remotes/backup/main", wantInstallMD: true},
+		{name: "never pushed", bd: server, url: "https://dolt.lan/db", ok: true, unpushedErr: errors.New("unknown ref remotes/backup/main"), backupRow: "ok  off-machine backup: https://dolt.lan/db", freshnessRow: "warn  backup freshness: unpushed commits unreadable: unknown ref remotes/backup/main", wantInstallMD: true, wantRun: true},
+		{name: "env 0600 quiet", bd: server, url: "https://dolt.lan/db", ok: true, envMode: 0o600, backupRow: "ok  off-machine backup: https://dolt.lan/db", freshnessRow: "ok  backup freshness: 0 commits unpushed"},
+		{name: "env wide warns", bd: server, url: "https://dolt.lan/db", ok: true, envMode: 0o644, backupRow: "warn  off-machine backup: https://dolt.lan/db; @ENV@ is readable beyond its owner", freshnessRow: "ok  backup freshness: 0 commits unpushed", wantInstallMD: true, wantChmod: true},
+		{name: "env wide beside file://", bd: server, url: "file://@DIR@", ok: true, envMode: 0o640, backupRow: "warn  off-machine backup: file:// destination is on this machine's filesystem; @ENV@ is readable beyond its owner", freshnessRow: "ok  backup freshness: 0 commits unpushed", wantInstallMD: true, wantChmod: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := doctorWS(t)
+			_, _ = isolate.Dirs(t)
+			envPath := filepath.Join(os.Getenv("HOME"), ".config", "mugicrew", "backup.env")
+			if tc.envMode != 0 {
+				if err := os.MkdirAll(filepath.Dir(envPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(envPath, []byte("DOLT_REMOTE_PASSWORD=hunter2\n"), tc.envMode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(envPath, tc.envMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.backupRow = strings.ReplaceAll(tc.backupRow, "@ENV@", envPath)
 			if tc.bd != nil {
 				wrapped := tc.bd
 				doctorBD = func(d string, a ...string) (string, error) {
@@ -1281,6 +1301,18 @@ func TestCheckBackup(t *testing.T) {
 				if r.status == stWarn && !strings.Contains(strings.Join(r.fix.steps, " "), "install.md") {
 					t.Errorf("fix does not name install.md: %+v", r)
 				}
+			}
+			if tc.wantRun {
+				f := strings.Join(got[1].fix.steps, " ")
+				if !strings.Contains(f, "mugicrew backup push") || !strings.Contains(f, "Backup troubleshooting") || strings.Contains(f, "hand") || strings.Contains(f, "First push") {
+					t.Errorf("unreadable fix = %q", f)
+				}
+			}
+			if tc.wantChmod != strings.Contains(strings.Join(got[0].fix.steps, " "), "chmod 600 "+envPath) {
+				t.Errorf("chmod fix = %v, want %v", got[0].fix.steps, tc.wantChmod)
+			}
+			if strings.Contains(plainStyle.rollCall(got[0])+strings.Join(got[0].fix.steps, " "), "hunter2") {
+				t.Error("credential value leaked")
 			}
 		})
 	}

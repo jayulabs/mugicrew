@@ -82,6 +82,16 @@ func TestRouteCoversEveryKindInTable(t *testing.T) {
 			want: Destination{Placement: Worktree, Branch: "effort/ws-conf", Container: "checkpoint/ws-cp", Mode: Replace, Tip: "m41n"},
 		},
 		{
+			name: "replay chart-conflict → Replace on the respin Chart, pinned at its empty cut (Base:)",
+			bead: bd.Bead{ID: "ws-cc", Kind: contract.KindChartConflict, Parent: "ws-chart", Description: "replay\nBase: m41n\nTip: 0ldhead\nReplay-from: fr0m\nvariant: replay"},
+			want: Destination{Placement: Worktree, Branch: "effort/ws-cc", Container: "chart/ws-chart", Mode: Replace, Tip: "m41n"},
+		},
+		{
+			name: "sweep chart-conflict → Squash onto the respin Chart (its Tip: pin is stale by then)",
+			bead: bd.Bead{ID: "ws-cc", Kind: contract.KindChartConflict, Parent: "ws-chart", Description: "Base: m41n\nTip: t1p\nvariant: sweep"},
+			want: Destination{Placement: Worktree, Branch: "effort/ws-cc", Container: "chart/ws-chart"},
+		},
+		{
 			name: "requested chart rebase → Replace at the pinned Tip",
 			bead: bd.Bead{ID: "ws-cc", Kind: contract.KindChartConflict, Parent: "ws-chart", Description: "Base: b4se\nTip: t1p\nvariant: requested"},
 			want: Destination{Placement: Worktree, Branch: "effort/ws-cc", Container: "chart/ws-chart", Mode: Replace, Tip: "t1p"},

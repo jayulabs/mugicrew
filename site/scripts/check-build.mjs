@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { walk, run } from './lib.mjs';
 
-export const ROUTES = ['index.html', 'workspace.html', 'framework.html', 'game.html', 'try.html', 'try/install.html'];
+export const ROUTES = ['index.html', 'try.html', 'try/install.html'];
 
 // The Learn routes: the guides, the generated glossary, the verbs page and Customization.
 export const LEARN_ROUTES = [

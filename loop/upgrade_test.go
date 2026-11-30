@@ -16,6 +16,7 @@ import (
 
 // fakeUpgrader is an Upgrader under the test's hand.
 type fakeUpgrader struct {
+	g                 polls // the graph the loop polls
 	mu                sync.Mutex
 	target, blockedBy string
 	known             bool
@@ -24,11 +25,13 @@ type fakeUpgrader struct {
 	doctors           int
 	docCode, docFixes int
 	onInstall         func() // runs inside Install, before it returns
+	checks            int    // calls into Check
 }
 
 func (f *fakeUpgrader) Check() (string, string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.checks++
 	return f.target, f.blockedBy, f.known
 }
 func (f *fakeUpgrader) Install(t string) int {
@@ -51,6 +54,11 @@ func (f *fakeUpgrader) set(target, blockedBy string) {
 	f.target, f.blockedBy = target, blockedBy
 	f.mu.Unlock()
 }
+func (f *fakeUpgrader) checked() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checks
+}
 func (f *fakeUpgrader) got() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -60,11 +68,11 @@ func (f *fakeUpgrader) got() []string {
 // upgradeLoop is an idle loop opted in with a fake Upgrader and a session table.
 func upgradeLoop(t *testing.T, table func() (map[string]session.Info, error)) (*Loop, *fakeUpgrader) {
 	t.Helper()
-	l, _, _, release, _ := blockingLoop(t)
+	l, _, _, release, g := blockingLoop(t)
 	close(release)
-	idle(l)
+	idle(g, l)
 	l.Interval = 2 * time.Millisecond
-	f := &fakeUpgrader{known: true}
+	f := &fakeUpgrader{known: true, g: g}
 	l.Upgrade, l.UpgradeGate = f, func() bool { return true }
 	o := sessionTable
 	sessionTable = table
@@ -74,11 +82,13 @@ func upgradeLoop(t *testing.T, table func() (map[string]session.Info, error)) (*
 
 func empty() (map[string]session.Info, error) { return nil, nil }
 
-func runFor(t *testing.T, l *Loop) {
+func runFor(t *testing.T, l *Loop, f *fakeUpgrader) {
 	t.Helper()
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
-	time.Sleep(60 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, _ := runFull(t, l, sig)
+	<-polled                          // the first tick's upgrade step has run
+	time.Sleep(60 * time.Millisecond) // the negative tests: nothing installs over more ticks
 	sig <- os.Interrupt
 	<-res
 }
@@ -88,7 +98,7 @@ func TestUpgradeInstallsAtNaturalIdle(t *testing.T) {
 	evs := captureEvents(t)
 	l, f := upgradeLoop(t, empty)
 	f.set("1.3.0", "")
-	runFor(t, l)
+	runFor(t, l, f)
 	if got := f.got(); len(got) == 0 || got[0] != "1.3.0" {
 		t.Fatalf("installs = %v; want 1.3.0", got)
 	}
@@ -118,7 +128,7 @@ func TestUpgradeWaitsForSessionsAndReadErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l, f := upgradeLoop(t, table)
 			f.set("1.3.0", "")
-			runFor(t, l)
+			runFor(t, l, f)
 			if got := f.got(); len(got) != 0 {
 				t.Fatalf("installed %v with %s", got, name)
 			}
@@ -132,7 +142,7 @@ func TestUpgradeNotOptedInNeverInstalls(t *testing.T) {
 	l, f := upgradeLoop(t, empty)
 	l.UpgradeGate = func() bool { return false }
 	f.set("1.3.0", "")
-	runFor(t, l)
+	runFor(t, l, f)
 	if got := f.got(); len(got) != 0 {
 		t.Fatalf("installs = %v; want none", got)
 	}
@@ -143,7 +153,7 @@ func TestUpgradeSkippedLoggedOncePerValue(t *testing.T) {
 	evs := captureEvents(t)
 	l, f := upgradeLoop(t, empty)
 	f.set("", "1.4.0")
-	runFor(t, l)
+	runFor(t, l, f)
 	var n int
 	for _, e := range *evs {
 		if e.Name == "upgrade.skipped" {
@@ -164,7 +174,7 @@ func TestUpgradeUnknownCacheDoesNotArm(t *testing.T) {
 	l, f := upgradeLoop(t, empty)
 	f.known = false
 	f.set("1.3.0", "")
-	runFor(t, l)
+	runFor(t, l, f)
 	if got := f.got(); len(got) != 0 {
 		t.Fatalf("installs = %v", got)
 	}
@@ -178,19 +188,12 @@ func TestUpgradeNpmFailureIsRememberedAndNewerTargetRearms(t *testing.T) {
 	f.npm = 1
 	f.set("1.3.0", "")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	var failedState bool
-	deadline := time.After(2 * time.Second)
-wait:
-	for {
-		select {
-		case s := <-states:
-			if s.UpgradeFailed == "1.3.0" && s.State == looplock.On {
-				failedState = true
-				break wait
-			}
-		case <-deadline:
-			break wait
+	for s := range states {
+		if s.UpgradeFailed == "1.3.0" && s.State == looplock.On {
+			failedState = true
+			break
 		}
 	}
 	time.Sleep(40 * time.Millisecond)
@@ -198,7 +201,7 @@ wait:
 		t.Fatalf("installs = %v; want exactly one try of 1.3.0", got)
 	}
 	f.set("1.3.1", "")
-	time.Sleep(40 * time.Millisecond)
+	waitFor(t, "the install of 1.3.1", func() bool { return len(f.got()) >= 2 })
 	sig <- os.Interrupt
 	<-res
 	if !failedState {
@@ -228,7 +231,7 @@ func TestUpgradeCleanDoctorLeadsToSwapRestart(t *testing.T) {
 	g := &swapOnInstall{fakeUpgrader: f, swap: swap}
 	l.Upgrade = g
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
+	res, _ := runFull(t, l, sig)
 	got := <-res
 	if got.err != nil || got.r == nil || got.r.Bin != bin || got.r.Rev != "1.2.3" {
 		t.Fatalf("Run = %+v, %v; want Restart onto %s", got.r, got.err, bin)
@@ -239,18 +242,18 @@ func TestUpgradeCleanDoctorLeadsToSwapRestart(t *testing.T) {
 // dispatched under the old dispatcher once the new binary is on disk.
 func TestUpgradeCleanInstallDispatchesNothingAfterward(t *testing.T) {
 	captureEvents(t)
-	l, _, started, release, _ := blockingLoop(t)
+	l, _, started, release, g := blockingLoop(t)
 	defer close(release)
 	l.Interval = 2 * time.Millisecond
 	o := sessionTable
 	sessionTable = empty
 	t.Cleanup(func() { sessionTable = o })
-	f := &fakeUpgrader{known: true}
+	f := &fakeUpgrader{known: true, g: g}
 	f.set("1.3.0", "")
 	l.UpgradeGate = func() bool { return true }
 	_, swap, _, _ := swapStubs(t, l)
 	l.Upgrade = &swapOnInstall{fakeUpgrader: f, swap: swap}
-	res, _ := runFull(l, make(chan os.Signal, 2))
+	res, _ := runFull(t, l, make(chan os.Signal, 2))
 	got := <-res
 	if got.err != nil || got.r == nil {
 		t.Fatalf("Run = %+v, %v; want the swap Restart", got.r, got.err)
@@ -284,14 +287,9 @@ func TestUpgradeTrippedDoctorStopsWithoutRestart(t *testing.T) {
 			f.set("1.3.0", "")
 			f.docCode, f.docFixes = c.code, c.fixes
 			l.Upgrade = &swapOnInstall{fakeUpgrader: f, swap: swap}
-			res, states := runFull(l, make(chan os.Signal, 2))
-			select {
-			case got := <-res:
-				if got.err != nil || got.r != nil {
-					t.Fatalf("Run = %+v, %v; want a clean stop with no Restart", got.r, got.err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("loop did not stop")
+			res, states := runFull(t, l, make(chan os.Signal, 2))
+			if got := <-res; got.err != nil || got.r != nil {
+				t.Fatalf("Run = %+v, %v; want a clean stop with no Restart", got.r, got.err)
 			}
 			var last State
 			for len(states) > 0 {
@@ -322,6 +320,22 @@ func clockAt(t *testing.T) (adv func(time.Duration)) {
 	return func(d time.Duration) { mu.Lock(); cur = cur.Add(d); mu.Unlock() }
 }
 
+// awaitWaiting blocks until the loop has logged n upgrade.waiting events: the wait
+// clock is armed (or re-armed on a changed target), so a test advancing the fake
+// clock never races the loop's first read of it.
+func awaitWaiting(t *testing.T, evs *[]eventlogtest.Event, n int) {
+	t.Helper()
+	eventlogtest.Wait(t, evs, func(es []eventlogtest.Event) bool {
+		c := 0
+		for _, e := range es {
+			if e.Name == "upgrade.waiting" {
+				c++
+			}
+		}
+		return c >= n
+	})
+}
+
 // liveTable is a session table whose one session ends when end(true) is called.
 func liveTable() (table func() (map[string]session.Info, error), end func(bool)) {
 	var ended atomic.Bool
@@ -344,8 +358,11 @@ func TestUpgradeDrainsAfter24hAndInstallsOnceSessionsEnd(t *testing.T) {
 	f.set("1.3.0", "")
 	l.Upgrade = &swapOnInstall{fakeUpgrader: f, swap: swap}
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                          // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1)           // and logged the wait it armed
+	time.Sleep(30 * time.Millisecond) // then ticks on: nothing installs or drains before 24h
 	if got := f.got(); len(got) != 0 || hasEvent(*evs, "upgrade.draining") {
 		t.Fatalf("before 24h: installs %v, draining logged", got)
 	}
@@ -385,8 +402,10 @@ func TestUpgradeDrainSupersededBySwapSkipsInstall(t *testing.T) {
 	f.set("1.3.0", "")
 	version.Store("1.5.0")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1) // and logged the wait it armed
 	adv(24 * time.Hour)
 	for s := range states {
 		if s.State == "draining" {
@@ -410,7 +429,7 @@ func TestUpgradeDrainSupersededBySwapSkipsInstall(t *testing.T) {
 // A superseded upgrade drain does not wait for live sessions: it restarts as a plain
 // swap, and the lock stops naming the stale target.
 func TestUpgradeDrainSupersededDoesNotWaitForSessions(t *testing.T) {
-	captureEvents(t)
+	evs := captureEvents(t)
 	table, _ := liveTable()
 	l, f := upgradeLoop(t, table)
 	_, swap, _, version := swapStubs(t, l)
@@ -418,8 +437,10 @@ func TestUpgradeDrainSupersededDoesNotWaitForSessions(t *testing.T) {
 	f.set("1.3.0", "")
 	version.Store("1.5.0")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1) // and logged the wait it armed
 	adv(24 * time.Hour)
 	for s := range states {
 		if s.State == "draining" {
@@ -427,31 +448,32 @@ func TestUpgradeDrainSupersededDoesNotWaitForSessions(t *testing.T) {
 		}
 	}
 	swap(2)
-	select {
-	case got := <-res:
-		if got.err != nil || got.r == nil || got.r.Rev != "1.5.0" {
-			t.Fatalf("Run = %+v, %v; want a Restart with Rev 1.5.0", got.r, got.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("superseded drain still waits on the live session")
+	if got := <-res; got.err != nil || got.r == nil || got.r.Rev != "1.5.0" { // a drain still waiting on the live session hangs here
+		t.Fatalf("Run = %+v, %v; want a Restart with Rev 1.5.0", got.r, got.err)
 	}
 }
 
 // A newer target appearing mid-wait keeps the clock running: the cap counts from the
 // first arm, so a busy loop still drains within 24h of it.
 func TestUpgradeNewerTargetKeepsWaitClock(t *testing.T) {
-	captureEvents(t)
+	evs := captureEvents(t)
 	table, _ := liveTable()
 	l, f := upgradeLoop(t, table)
 	swapStubs(t, l)
 	adv := clockAt(t)
 	f.set("1.3.0", "")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1) // and logged the wait it armed
 	adv(23 * time.Hour)
 	f.set("1.4.0", "")
-	time.Sleep(60 * time.Millisecond)
+	// a Check that began after the set returned 1.4.0; the next one starts only once that
+	// tick finished arming it
+	seen := f.checked()
+	waitFor(t, "a tick to see 1.4.0", func() bool { return f.checked() >= seen+2 })
+	awaitWaiting(t, evs, 2) // and that tick re-armed the wait on 1.4.0
 	adv(2 * time.Hour)
 	var s State
 	for s = range states {
@@ -468,15 +490,17 @@ func TestUpgradeNewerTargetKeepsWaitClock(t *testing.T) {
 
 // A stop during the upgrade drain wins: nothing installs.
 func TestUpgradeDrainStopWinsNothingInstalls(t *testing.T) {
-	captureEvents(t)
+	evs := captureEvents(t)
 	table, _ := liveTable()
 	l, f := upgradeLoop(t, table)
 	swapStubs(t, l)
 	adv := clockAt(t)
 	f.set("1.3.0", "")
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1) // and logged the wait it armed
 	adv(25 * time.Hour)
 	for s := range states {
 		if s.State == "draining" {
@@ -496,7 +520,7 @@ func TestUpgradeDrainStopWinsNothingInstalls(t *testing.T) {
 // A stop that arrives while the drain's npm install and doctor run still wins:
 // the install finishes, but Run returns a plain stop, not the swap Restart.
 func TestUpgradeDrainStopDuringInstallWins(t *testing.T) {
-	captureEvents(t)
+	evs := captureEvents(t)
 	table, end := liveTable()
 	l, f := upgradeLoop(t, table)
 	swapStubs(t, l)
@@ -505,10 +529,12 @@ func TestUpgradeDrainStopDuringInstallWins(t *testing.T) {
 	sig := make(chan os.Signal, 2)
 	f.onInstall = func() {
 		sig <- os.Interrupt
-		time.Sleep(50 * time.Millisecond) // let Loop.signals close the gen's stop
+		<-l.gen.Load().stop // Loop.signals has closed the gen's stop
 	}
-	res, states := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond)
+	polled := firstPoll(t, f.g)
+	res, states := runFull(t, l, sig)
+	<-polled                // the loop armed its wait and recorded the identity
+	awaitWaiting(t, evs, 1) // and logged the wait it armed
 	adv(25 * time.Hour)
 	for s := range states {
 		if s.State == "draining" {

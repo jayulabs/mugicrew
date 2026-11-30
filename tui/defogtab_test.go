@@ -2,6 +2,7 @@ package tui
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/session"
 )
 
@@ -741,5 +743,118 @@ func TestDefogSaveKeepsFoldedActionable(t *testing.T) {
 	}
 	if got := readSection(t, dir, "defog"); got != `{"s:act":true}` {
 		t.Errorf("defog section = %s", got)
+	}
+}
+
+// A Chart's Approval is Actionable on Defog when HITL or awaiting the human's un-draft, once each;
+// a plain AFK one is the loop's. The un-draft waiter
+// reads the awaiting-un-draft state though its session exited.
+func TestDefogChartApprovals(t *testing.T) {
+	autoApproveOn(t)
+	g := graphData{beads: []bd.Bead{
+		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
+		dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
+		dbead("wt", contract.KindApproval, "open", "ch", 2, func(b *bd.Bead) { b.Description = undraftBody }),
+		dbead("af", contract.KindApproval, "open", "ch", 3),
+	}, sessions: map[string]session.Info{"wt": {State: session.Exited}}}
+	var ids []string
+	for _, r := range g.defogAct() {
+		ids = append(ids, r.b.ID)
+	}
+	slices.Sort(ids)
+	if got := strings.Join(ids, ","); got != "hi,wt" {
+		t.Errorf("Actionable = %s, want hi,wt", got)
+	}
+	if s := g.leafState(&g.beads[2]); s != sUndraft {
+		t.Errorf("wt state = %v, want sUndraft", s)
+	}
+}
+
+// An Approval's home tab follows its container; a paused Chart Approval sits in Defog's paused
+// band and not Execute's.
+func TestApprovalHomeTabFollowsContainer(t *testing.T) {
+	beads := []bd.Bead{
+		dbead("ch", contract.KindChart, "open", "", 1, isContainer),
+		dbead("cp", contract.KindCheckpoint, "open", "", 2, isContainer),
+		dbead("ac", contract.KindApproval, "open", "ch", 1, labeled("paused:manual")),
+		dbead("ak", contract.KindApproval, "open", "cp", 1),
+	}
+	if homeTab(beads[2], beads) != tabDefog || homeTab(beads[3], beads) != tabExecute {
+		t.Errorf("home tabs = %d, %d", homeTab(beads[2], beads), homeTab(beads[3], beads))
+	}
+	g := graphData{beads: beads}
+	_, _, _, dp := g.defogBands()
+	_, _, _, ep := g.actionBands()
+	if !slices.ContainsFunc(dp, func(r dRow) bool { return r.b.ID == "ac" }) {
+		t.Errorf("paused Chart Approval not in Defog's paused band")
+	}
+	if slices.ContainsFunc(ep, func(r eRow) bool { return r.b.ID == "ac" }) {
+		t.Errorf("paused Chart Approval in Execute's paused band")
+	}
+}
+
+// Spec mc-f84vv FR 5, 7 as amended: an un-draft waiter is in the frontier band, where band() puts
+// every one, and the Defog badge does not count it.
+func TestDefogUndraftWaiterIsFrontierAndUnbadged(t *testing.T) {
+	autoApproveOn(t)
+	g := graphData{beads: []bd.Bead{
+		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
+		dbead("wt", contract.KindApproval, "open", "ch", 1, func(b *bd.Bead) { b.Description = undraftBody }),
+	}, sessions: map[string]session.Info{"wt": {State: session.Exited}}}
+	wait, _, front, _ := g.defogBands()
+	if len(wait) != 0 || len(front) != 1 || front[0].b.ID != "wt" {
+		t.Errorf("wait = %d rows, front = %d rows; want the un-draft waiter in front only", len(wait), len(front))
+	}
+	if n := g.defogBadge(); n != 0 {
+		t.Errorf("badge = %d, want 0", n)
+	}
+}
+
+// A HITL Chart Approval whose session waits on the human is in the wait band and counts in the badge.
+func TestDefogChartApprovalWaitingSessionCounts(t *testing.T) {
+	for name, w := range map[string]session.Waiting{"turn": session.WaitTurn, "ask": session.WaitAsk} {
+		t.Run(name, func(t *testing.T) {
+			autoApproveOn(t)
+			g := graphData{beads: []bd.Bead{
+				dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
+				dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
+			}, sessions: map[string]session.Info{"hi": {State: session.Alive, Waiting: w}}}
+			wait, _, front, _ := g.defogBands()
+			if len(wait) != 1 || wait[0].b.ID != "hi" || len(front) != 0 {
+				t.Errorf("wait = %d rows, front = %d rows; want the Approval in wait", len(wait), len(front))
+			}
+			if n := g.defogBadge(); n != 1 {
+				t.Errorf("badge = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// Spec mc-f84vv FR 10: on the Defog row of an un-draft-waiting Chart Approval, w opens its MR link,
+// its detail shows the wait, and enter offers no session.
+func TestDefogUndraftChartApprovalKeys(t *testing.T) {
+	autoApproveOn(t)
+	ran := stubLaunch(t, nil)
+	t.Setenv("BROWSER", "x")
+	stubCommonDir(t, t.TempDir())
+	stubActions(t)
+	m := sized(t, 160, 40)
+	m.landName = "gitlab"
+	beads := []bd.Bead{
+		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
+		dbead("wt", contract.KindApproval, "open", "ch", 1, func(b *bd.Bead) { b.Description = undraftBody }),
+	}
+	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: map[string]session.Info{"wt": {State: session.Exited}}})
+	m = defogAt(t, press(t, m, runeKey("2")), "act:wt")
+	tab := m.tabAt(tabDefog).(defogTab)
+	if d := ansi.Strip(tab.detailText()); !strings.Contains(d, "awaiting un-draft") {
+		t.Errorf("detail lacks the awaiting un-draft state:\n%s", d)
+	}
+	if r, _ := tab.selRow(); r.leaf() { // enter routes no HITL session; the row acts as Execute's did
+		t.Errorf("row routes as a session leaf")
+	}
+	runW(t, m)
+	if len(*ran) != 1 || !strings.Contains(strings.Join((*ran)[0], " "), mrURL) {
+		t.Errorf("ran %v, want the MR link opened", *ran)
 	}
 }

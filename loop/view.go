@@ -10,13 +10,11 @@ import (
 	"jayulabs.org/mugicrew/git"
 )
 
-// Seams under the live adapter's reads, so the loop's tests run with no live bd/git. The
+// Seams under the live adapter's git reads, so the loop's tests run with no live git. The
 // adapter itself is a var (newLiveView) so a test can swap in an in-memory View.
 var (
-	listChildren  = bd.ListChildren
-	landedBase    = git.LandedBase
-	headOf        = git.Head
-	splitBlockers = bd.SplitBlockers
+	landedBase = git.LandedBase
+	headOf     = git.Head
 )
 
 // LiveReads are the raw bd/git reads under the live adapter. NewLiveViewOver takes them so a
@@ -38,14 +36,14 @@ type LiveReads struct {
 // reaches the adapter.
 func seamReads() LiveReads {
 	return LiveReads{
-		ListChildren: func(id string) ([]bd.Bead, error) { return listChildren(id) },
+		ListChildren: func(id string) ([]bd.Bead, error) { return bd.ListChildren(id) },
 		LandedBase:   func(t string) (string, error) { return landedBase(t) },
 		Head:         func(r string) (string, error) { return headOf(r) },
-		Blockers:     func(id string) (open, closed []bd.Bead, err error) { return splitBlockers(id) },
+		Blockers:     func(id string) (open, closed []bd.Bead, err error) { return bd.SplitBlockers(id) },
 		Contains: func(cp bd.Bead, tip, sha string) (bool, error) {
 			return contexts.RepoOf(cp).Contains(tip, sha)
 		},
-		Show:       func(id string) (bd.Bead, error) { return showBead(id) },
+		Show:       func(id string) (bd.Bead, error) { return bd.Show(id) },
 		EffortRefs: func() (*git.EffortSet, error) { return effortRefsAcross() },
 	}
 }

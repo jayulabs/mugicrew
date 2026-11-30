@@ -199,6 +199,45 @@ func TestAutoExitSetting(t *testing.T) {
 	}
 }
 
+// BackgroundGraceSetting layers background_grace as auto_exit is layered (Spec
+// D5, ADR 0447 §5): local over checked-in over the 5m default; "0" is off, not
+// the default; a bare integer, a negative value or bad syntax is unusable and
+// falls through, naming the layer.
+func TestBackgroundGraceSetting(t *testing.T) {
+	const none = "\x00"
+	for _, tc := range []struct {
+		name, local, shared string
+		want                BackgroundGrace
+	}{
+		{"neither", none, none, BackgroundGrace{D: 5 * time.Minute, Source: "default"}},
+		{"missing key falls through", "concurrency = 2\n", "other = 1\n", BackgroundGrace{D: 5 * time.Minute, Source: "default"}},
+		{"shared", none, "background_grace = \"2m\"\n", BackgroundGrace{D: 2 * time.Minute, Source: "config.toml"}},
+		{"local over shared", "background_grace = \"90s\"\n", "background_grace = \"2m\"\n", BackgroundGrace{D: 90 * time.Second, Source: "local"}},
+		{"local missing key falls to shared", "concurrency = 2\n", "background_grace = \"2m\"\n", BackgroundGrace{D: 2 * time.Minute, Source: "config.toml"}},
+		{"zero is off", "background_grace = \"0\"\n", "background_grace = \"2m\"\n", BackgroundGrace{Source: "local"}},
+		{"shared zero is off, not default", none, "background_grace = \"0\"\n", BackgroundGrace{Source: "config.toml"}},
+		{"local integer falls to shared", "background_grace = 120\n", "background_grace = \"2m\"\n", BackgroundGrace{D: 2 * time.Minute, Source: "config.toml", Unusable: "local"}},
+		{"local negative falls to shared", "background_grace = \"-1m\"\n", "background_grace = \"2m\"\n", BackgroundGrace{D: 2 * time.Minute, Source: "config.toml", Unusable: "local"}},
+		{"local bad syntax falls to shared", "background_grace = \"abc\"\n", "background_grace = \"2m\"\n", BackgroundGrace{D: 2 * time.Minute, Source: "config.toml", Unusable: "local"}},
+		{"shared integer falls to default", none, "background_grace = 120\n", BackgroundGrace{D: 5 * time.Minute, Source: "default", Unusable: "config.toml"}},
+		{"shared negative falls to default", none, "background_grace = \"-1m\"\n", BackgroundGrace{D: 5 * time.Minute, Source: "default", Unusable: "config.toml"}},
+		{"shared bad syntax falls to default", none, "background_grace = \"abc\"\n", BackgroundGrace{D: 5 * time.Minute, Source: "default", Unusable: "config.toml"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := gitRepo(t)
+			if tc.local != none {
+				writeLocal(t, root, tc.local)
+			}
+			if tc.shared != none {
+				writeConfig(t, root, tc.shared)
+			}
+			if got := BackgroundGraceSetting(root); got != tc.want {
+				t.Errorf("BackgroundGraceSetting = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAutoApproveSetting(t *testing.T) {
 	const none = "\x00"
 	on, off := "[approvals]\nauto_approve = true\n", "[approvals]\nauto_approve = false\n"
@@ -720,5 +759,19 @@ func TestSetLocalTheme(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(root, ".git", "mugicrew", "config.toml"))
 	if err != nil || strings.Contains(string(b), "tui") || !strings.Contains(string(b), "concurrency") {
 		t.Errorf("emptied [tui] not dropped or rest lost: %q %v", b, err)
+	}
+}
+
+func TestLandStrategySettingAcceptsPush(t *testing.T) {
+	root := t.TempDir()
+	cfg := filepath.Join(root, ".mugicrew")
+	os.MkdirAll(cfg, 0o755)
+	os.WriteFile(filepath.Join(cfg, "config.toml"), []byte("land_strategy = \"push\"\n"), 0o644)
+	if s := LandStrategySetting(root); s.Name != "push" || s.Source != "config.toml" || s.Unusable != "" {
+		t.Errorf("setting = %+v, want push from config.toml", s)
+	}
+	os.WriteFile(filepath.Join(cfg, "config.toml"), []byte("land_strategy = \"svn\"\n"), 0o644)
+	if s := LandStrategySetting(root); s.Name != "local" || s.Unusable != "config.toml" {
+		t.Errorf("setting = %+v, want the default with an unusable shared value", s)
 	}
 }

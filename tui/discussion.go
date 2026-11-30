@@ -23,9 +23,6 @@ var (
 	keyDiscussionDrop   = key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "drop"))
 )
 
-// newDiscussion is the create seam, a var so tests file nothing against a live bd.
-var newDiscussion = bd.NewDiscussion
-
 // discussionCreatedMsg is a new discussion's create outcome.
 type discussionCreatedMsg struct {
 	b   bd.Bead
@@ -98,15 +95,25 @@ func (m Model) discussionsOpen() (tea.Model, tea.Cmd) {
 	return m.push(d), nil
 }
 
-// discussionNew creates the Discussion <YYYY-MM-DD HH:MM> bead off the event loop (ADR
-// 0194 §5); discussionCreated then runs the normal launch on it.
+// discussionNew opens the one-field New Discussion form; nothing is filed until enter
+// (ADR 0194 §2).
 func (m Model) discussionNew() (Model, tea.Cmd) {
-	title := "Discussion " + time.Now().Format("2006-01-02 15:04")
+	return m.push(inputDialog("New Discussion", []string{"title"}, "", discussionFile)), nil
+}
+
+// discussionFile is the form's submit: the trimmed title, or Discussion <YYYY-MM-DD HH:MM>
+// when blank, then the create off the event loop (ADR 0194 §5); discussionCreated then
+// runs the normal launch on it.
+func discussionFile(m Model, d dialog) (Model, tea.Cmd) {
+	title := strings.TrimSpace(d.inputs[0].text)
+	if title == "" {
+		title = "Discussion " + time.Now().Format("2006-01-02 15:04")
+	}
 	return m, func() tea.Msg {
-		if err := refuseLegacy(); err != nil { // before filing: a refusal leaves no unlaunched bead
+		if err := bd.RefuseLegacyTasks(""); err != nil { // before filing: a refusal leaves no unlaunched bead
 			return discussionCreatedMsg{err: err}
 		}
-		id, err := newDiscussion(title, "A Robin discussion: read-only Q&A about the Workspace, started from the TUI.")
+		id, err := bd.NewDiscussion(title, "A Robin discussion: read-only Q&A about the Workspace, started from the TUI.")
 		return discussionCreatedMsg{b: bd.Bead{ID: id, Kind: contract.KindDiscussion, Status: "open", Title: title}, err: err}
 	}
 }
@@ -134,7 +141,7 @@ func (m Model) discussionDrop(b bd.Bead) (tea.Model, tea.Cmd) {
 		m.setStatus(why)
 		return m, nil
 	}
-	title, closeIt := "Drop discussion?", func() error { return closeBead(b.ID, "dropped") }
+	title, closeIt := "Drop discussion?", func() error { return bd.Close(b.ID, "dropped") }
 	if b.Kind == contract.KindCheckup {
 		title, closeIt = "Drop Checkup?", func() error { return closeCheckup(b) }
 	}
@@ -142,7 +149,7 @@ func (m Model) discussionDrop(b bd.Bead) (tea.Model, tea.Cmd) {
 		func(m Model, d dialog) (Model, tea.Cmd) {
 			return into(m.startAct(d.id, "dropping", func() writeDoneMsg {
 				// A session-less discussion may still hold Drafts (tmux died before hitl-run published them).
-				err := dropDrafts(b)
+				err := dropDrafts(b, bd.UnderClaim(b.ID))
 				if err == nil {
 					err = closeIt()
 				}

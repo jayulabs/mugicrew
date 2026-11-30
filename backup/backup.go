@@ -2,7 +2,9 @@
 // remote (a Dolt remote named backup on the bd-managed sql-server's database).
 // SQL goes to that server over the dolt CLI as a SQL client, never bd sql, whose
 // client caps a call at about 10 s (a large push outlasts it). It never starts
-// the server: a down server is an error.
+// the server: a down server is an error. The server only pushes main to the
+// backup relay's bare store; the destination is dialed by a dolt CLI child in the
+// relay's clone, which alone gets the password (relay.go, ADR 0455).
 package backup
 
 import (
@@ -38,10 +40,21 @@ func Remote(beadsDir string) (url string, ok bool, err error) {
 	return rows[0][0], true, nil
 }
 
-// Unpushed is the count of commits on main the backup remote lacks, and the
-// date of the oldest (zero when count is 0).
+// Unpushed is the count of commits on main the relay's pushed mark lacks, and
+// the date of the oldest (zero when count is 0). With no mark (no backup_relay
+// remote, or the tracking ref does not exist) every commit main reaches is
+// unpushed. It only reads: the verb alone fetches the mark.
 func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
-	rows, err := query(beadsDir, "select count(*), min(date) from dolt_log('remotes/"+RemoteName+"/"+Branch+".."+Branch+"')")
+	mark := "remotes/" + RelayRemote + "/" + PushedBranch
+	rows, err := query(beadsDir, "select count(*) from dolt_remote_branches where name = "+quote(mark))
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	rng := Branch
+	if len(rows) > 0 && len(rows[0]) > 0 && rows[0][0] != "0" {
+		rng = mark + ".." + Branch
+	}
+	rows, err = query(beadsDir, "select count(*), min(date) from dolt_log('"+rng+"')")
 	if err != nil {
 		return 0, time.Time{}, err
 	}
@@ -59,19 +72,9 @@ func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
 	return count, oldest, nil
 }
 
-// Push pushes main to the backup remote, authenticating as user when set. It
-// never forces.
-func Push(beadsDir, user string) error {
-	_, err := SQL(beadsDir, pushCall(user))
-	return err
-}
-
-func pushCall(user string) string {
-	args := []string{quote(RemoteName), quote(Branch)}
-	if user != "" {
-		args = append([]string{"'--user'", quote(user)}, args...)
-	}
-	return "CALL DOLT_PUSH(" + strings.Join(args, ", ") + ")"
+// pushCall is the server's credential-free push of main to the relay's bare store.
+func pushCall() string {
+	return "CALL DOLT_PUSH(" + quote(RelayRemote) + ", " + quote(Branch) + ")"
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }

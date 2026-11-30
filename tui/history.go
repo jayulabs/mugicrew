@@ -1,6 +1,7 @@
 package tui
 
-// The History tab (FR45–48; ADR 0233 (the-history-tab-lists-every-mainline-commit…)): the mainline log — main's newest
+// The History tab (FR45–48; ADR 0233 (the-history-tab-lists-every-mainline-commit…), ADR 0426
+// (a-history-land-or-revert-row-falls-back…)): the mainline log — main's newest
 // first-parent commits, one row each, newest first: a land (Checkpoint, Chart or Spec
 // anchor) with a kind badge, a revert, or a dimmed plain commit; Checkpoint lands carry
 // rollback badges. enter reveals a land's or revert's bead in Graph, u (undo) files a Rollback
@@ -9,6 +10,7 @@ package tui
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -33,8 +35,6 @@ var readMainline = func() ([]git.MainlineCommit, error) {
 }
 
 var (
-	newRollback = bd.NewRollback
-
 	keyHistReveal = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "reveal"))
 	keyRollback   = key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "undo"))
 )
@@ -55,9 +55,9 @@ type histRow struct {
 	sha   string
 	time  time.Time
 	id    string // the bead landed or reverted
-	title string // its bead title; "" when the bead is missing from the snapshot
+	title string // land/revert: the live bead title, else the title derived from subj, else ""
 	lkind string // histLand: the land trailer's kind
-	subj  string // histPlain: the commit's subject
+	subj  string // the commit's subject, every row kind
 	ctx   string // the declared repo context it landed in; "" for the Workspace
 	badge string // histLand of a Checkpoint: its Rollback state, "" for none
 }
@@ -77,6 +77,13 @@ func historyRows(cs []git.MainlineCommit, beads []bd.Bead) []histRow {
 	for _, b := range beads {
 		titles[b.ID], kinds[b.ID] = b.Title, b.Kind
 	}
+	// A land trailer names a Checkpoint even once its bead has aged out of the
+	// snapshot, so an open Rollback of it still resolves. Snapshot kinds win.
+	for _, c := range cs {
+		if _, ok := kinds[c.Lands]; !ok && c.Kind == string(contract.KindCheckpoint) {
+			kinds[c.Lands] = contract.KindCheckpoint
+		}
+	}
 	badges := rollbackBadges(cs, beads, kinds)
 	var rows []histRow
 	for _, c := range cs {
@@ -90,12 +97,38 @@ func historyRows(cs []git.MainlineCommit, beads []bd.Bead) []histRow {
 		case c.Reverts != "":
 			r.kind, r.id = histRevert, c.Reverts
 		default:
-			r.kind, r.subj = histPlain, c.Subject
+			r.kind = histPlain
 		}
-		r.title = titles[r.id]
+		r.subj = c.Subject
+		if r.kind != histPlain {
+			// ADR 0426 §1: live title, else the subject's, else "" (histLine shows the bare id).
+			if r.title = titles[r.id]; r.title == "" {
+				r.title = subjectTitle(r.kind == histRevert, c.Subject)
+			}
+		}
 		rows = append(rows, r)
 	}
 	return rows
+}
+
+const revertPrefix = "revert: "
+
+var landPrefix = regexp.MustCompile(`^(feat|docs)(\([^)]*\))?: `)
+
+// subjectTitle is the title a land or revert commit's subject carries (the shape
+// git.LandSubject writes, ADR 0426 §2), "" when the subject isn't that shape.
+func subjectTitle(revert bool, subject string) string {
+	if revert {
+		var ok bool
+		if subject, ok = strings.CutPrefix(subject, revertPrefix); !ok {
+			return ""
+		}
+	}
+	loc := landPrefix.FindStringIndex(subject)
+	if loc == nil {
+		return ""
+	}
+	return strings.TrimSpace(subject[loc[1]:])
 }
 
 // rollbackBadges is each Checkpoint's badge: rolled back when the window holds its
@@ -379,12 +412,21 @@ func (m Model) rollbackForm(msg rollbackMsg) Model {
 				}
 			}
 		}
-		target := bd.Bead{ID: msg.id}
+		target, inSnapshot := bd.Bead{ID: msg.id}, false
 		if i := beadIndex(h.beads, msg.id); i >= 0 {
-			target = h.beads[i]
+			target, inSnapshot = h.beads[i], true
 		}
 		next, cmd := m.startWrite(msg.id, "filing", func() writeDoneMsg {
-			id, err := newRollback(title, d.inputs[1].text, target)
+			var id string
+			var err error
+			// An old row's Checkpoint has left the snapshot: read it by id so the
+			// Rollback copies the target's own context: and repo: stamp.
+			if !inSnapshot {
+				target, err = bd.Show(msg.id)
+			}
+			if err == nil {
+				id, err = bd.NewRollbackUnder(title, d.inputs[1].text, target, bd.AcceptedRace("0438", "2: rollback create"))
+			}
 			return writeDoneMsg{msg.id, func(m Model) (tea.Model, tea.Cmd) {
 				if err != nil {
 					return m.retry(d, "create", err)

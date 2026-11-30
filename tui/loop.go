@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/looplock"
 )
 
@@ -269,7 +270,7 @@ func (m Model) runLoopVerb(pending string, args ...string) (tea.Model, tea.Cmd) 
 			}
 		}
 		if args[0] == "start" { // a start takes work: refuse while kind:task beads remain (ADR 0355)
-			if err := refuseLegacy(); err != nil {
+			if err := bd.RefuseLegacyTasks(""); err != nil {
 				return loopDoneMsg{err: err}
 			}
 		}

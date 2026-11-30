@@ -5,12 +5,14 @@ title: Working the spine
 
 import SurfaceTabs from '@site/src/components/SurfaceTabs';
 import Recording from '@site/src/components/Recording';
+import FogChart from '@site/src/components/FogChart';
+import CheckpointLifecycle from '@site/src/components/CheckpointLifecycle';
 
 # Working the spine
 
 This guide follows one piece of work from the first request to the commit on mainline: Signal → Chart → Spec → Checkpoint → Build, then Review and Approval, then the land. At each stage it says what the loop needs from you (HITL) and what the crew runs on its own (AFK), so you know when to act and when to wait.
 
-New to the terms? The [Bead glossary](/learn/bead-glossary) lists every kind. For the flow as a picture, see [the framework](/framework).
+New to the terms? The [Bead glossary](/learn/bead-glossary) lists every kind. For the flow as a picture, see [Basic concepts](/learn/basic-concepts#the-spine).
 
 Two rules hold throughout. Where a step is yours, the TUI tab gives the keys and the CLI tab gives the command; where the CLI has no verb for it, the tab says so and gives the command that reads the state. And the loop only dispatches AFK work while it runs, so start it once:
 
@@ -57,6 +59,8 @@ A Jira Signal leaves this walk at triage: it becomes an [Initiative](/learn/orga
 
 **You:** work through the fog in the Chart's Survey: you start a charting session and answer the questions in it. **AFK:** the work the Survey seeds. [Research](/learn/bead-glossary#research) beads run on their own, and a [Prototype](/learn/bead-glossary#prototype) is built by Sanji; only a [Grilling](/learn/bead-glossary#grilling) bead needs you to be interviewed. A Chart with no fog is finished in place, with your assent.
 
+<FogChart />
+
 <SurfaceTabs
   tui={<ol><li>Press <code>2</code> for the Defog tab, then <code>j</code>/<code>k</code> to the Survey or Grilling row.</li><li>Press <code>d</code> to read the bead's detail first, then <code>enter</code> to launch the session (or <code>enter</code> to attach to one already running).</li><li>Answer the questions in the pane. Decisions are recorded on the Chart's branch.</li></ol>}
   cli={<div><p>Defogging is a TUI session; the CLI has no verb to start one. Read its state instead:</p><pre><code className="language-bash">mugicrew ps{'\n'}mugicrew transcript &lt;bead&gt;</code></pre></div>}
@@ -87,6 +91,8 @@ The Approval opens the same way as a Checkpoint's; step 8 shows the keys. If you
 ## 6. The Checkpoint and its Builds
 
 **You:** keep the loop running. **AFK:** Zoro cuts the [Checkpoint](/learn/bead-glossary#checkpoint) branch and slices the Spec into [Builds](/learn/bead-glossary#build). Franky executes each Build on its own effort branch and integrates it onto the Checkpoint. A Build that proves the Spec wrong raises a [Pivot](/learn/bead-glossary#pivot) and a defect beyond a Build's slice raises a Critique; both wait for you only if the loop cannot settle them.
+
+<CheckpointLifecycle />
 
 <SurfaceTabs
   tui={<p>Press <code>3</code> for the Execute tab. Rows with a live <code>●</code> are running now; press <code>t</code> on one to read its transcript.</p>}

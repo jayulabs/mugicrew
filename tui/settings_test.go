@@ -25,7 +25,7 @@ import (
 func settingsModel(t *testing.T) (Model, *[]string) {
 	t.Helper()
 	prev := lipgloss.ColorProfile() // so the selection marker shows in View
-	lipgloss.SetColorProfile(termenv.ANSI)
+	lipgloss.SetColorProfile(termenv.ANSI256)
 	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
 	var saved []string
 	origs := []any{savePool, saveAutoExit, saveKindProfile, saveAutoApprove, saveMouse, loop.ReadMouse}

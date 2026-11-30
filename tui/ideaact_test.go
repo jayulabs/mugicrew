@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -29,8 +30,8 @@ func TestIdeateActionableSignalBands(t *testing.T) {
 	}
 	sess := map[string]session.Info{"turn": turn, "ask": ask, "live": {State: session.Alive}, "exit": {State: session.Exited}, "p3turn": turn}
 	m, _ := drainedModel(t, bs, sess)
-	// waiting first (beadCmp: priority), then ready; live, exited, P3 and Backlog out
-	if got, want := actKeys(m), "act:ask,act:turn,act:p3turn,act:ready1,act:ready2"; got != want {
+	// waiting first (beadCmp: priority), then the dead gone and exit, then ready; live, P3 and Backlog out
+	if got, want := actKeys(m), "act:ask,act:turn,act:p3turn,act:gone,act:exit,act:ready1,act:ready2"; got != want {
 		t.Errorf("act %q, want %q", got, want)
 	}
 	if n := m.tabAt(tabIdeate).count(); n != 3 {
@@ -55,7 +56,7 @@ func TestIdeateActionableInitiativeTable(t *testing.T) {
 		{"alive working, not drained", false, session.Info{State: session.Alive}, ""},
 		{"none, drained", true, session.Info{}, "act:i"},
 		{"exited, drained", true, session.Info{State: session.Exited}, "act:i"},
-		{"exited, not drained", false, session.Info{State: session.Exited}, ""},
+		{"exited, not drained", false, session.Info{State: session.Exited}, "act:i"},
 		{"none, not drained", false, session.Info{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -80,7 +81,8 @@ func TestIdeateActionableInitiativeTable(t *testing.T) {
 		{"P3 alive waiting, not drained", false, turn, "act:i"},
 		{"P3 alive working", true, session.Info{State: session.Alive}, ""},
 		{"P3 none, drained", true, session.Info{}, ""},
-		{"P3 exited, drained", true, session.Info{State: session.Exited}, ""},
+		{"P3 exited, drained", true, session.Info{State: session.Exited}, "act:i"},
+		{"P3 exited, not drained", false, session.Info{State: session.Exited}, "act:i"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bs := []bd.Bead{ini("i", "open", "Init", 3)}
@@ -227,11 +229,11 @@ func TestIdeateActionablePausedBand(t *testing.T) {
 	sess := map[string]session.Info{"plive": {State: session.Alive}, "pturn": turn, "pexit": {State: session.Exited}, "il": {State: session.Alive}}
 	m, _ := drainedModel(t, bs, sess)
 	got := actKeys(m)
-	// waiting (pturn), frontier (ready), then paused in beadCmp order; blocked, Live and exited stay out
-	if !strings.HasPrefix(got, "act:pturn,act:ready,") {
+	// waiting (pturn), dead (pexit, though own-paused), frontier (ready), then paused in beadCmp order; blocked and Live stay out
+	if !strings.HasPrefix(got, "act:pturn,act:pexit,act:ready,") {
 		t.Errorf("act %q", got)
 	}
-	rest := strings.Split(strings.TrimPrefix(got, "act:pturn,act:ready,"), ",")
+	rest := strings.Split(strings.TrimPrefix(got, "act:pturn,act:pexit,act:ready,"), ",")
 	for _, k := range []string{"act:pboth", "act:ip", "act:pm"} {
 		if !slices.Contains(rest, k) {
 			t.Errorf("%s missing from paused band %v", k, rest)
@@ -246,10 +248,10 @@ func TestIdeateActionablePausedBand(t *testing.T) {
 		t.Errorf("paused band %v, want 11 rows (3 plus each cause)", rest)
 	}
 	tab := m.tabAt(tabIdeate)
-	if tab.actN() != 2+len(rest) || tab.count() != 1 {
+	if tab.actN() != 3+len(rest) || tab.count() != 1 {
 		t.Errorf("actN %d count %d", tab.actN(), tab.count())
 	}
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "Actionable (13)") {
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "Actionable (14)") {
 		t.Errorf("header:\n%s", v)
 	}
 
@@ -313,5 +315,101 @@ func TestIdeateActionableHomePausedBacklog(t *testing.T) {
 	}, nil)
 	if got := actKeys(m); got != "act:p1" {
 		t.Errorf("act %q, want act:p1 once", got)
+	}
+}
+
+func inProgress(b bd.Bead) bd.Bead { b.Status = "in_progress"; return b }
+
+// A dead triage session (exited or gone) sorts after every alive waiting row and before the
+// frontier, exited and gone mixed in bead order (ADR 0439 §3).
+func TestIdeateDeadSignalsJoinWaitingBand(t *testing.T) {
+	turn := session.Info{State: session.Alive, Waiting: session.WaitTurn}
+	bs := []bd.Bead{
+		sig("ready", "open", 0, ""), sig("turn", "in_progress", 3, ""),
+		sig("gone1", "in_progress", 2, ""), sig("exit1", "in_progress", 1, ""),
+		inProgress(claimed(sig("away", "open", 0, ""), "other@elsewhere")),
+	}
+	sess := map[string]session.Info{"turn": turn, "exit1": {State: session.Exited}}
+	m, _ := drainedModel(t, bs, sess)
+	if got, want := actKeys(m), "act:turn,act:exit1,act:gone1,act:ready"; got != want {
+		t.Errorf("act %q, want %q", got, want)
+	}
+	if lbl := ansi.Strip(tabLabel(tabIdeate, m.tabAt(tabIdeate))); lbl != "1 Ideate ●1" {
+		t.Errorf("amber counts alive waiting only: %q", lbl)
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "Actionable (4)") {
+		t.Errorf("header counts the whole band:\n%s", v)
+	}
+	// only dead rows: no amber
+	m, _ = drainedModel(t, []bd.Bead{sig("g", "in_progress", 1, "")}, nil)
+	if n := m.tabAt(tabIdeate).count(); n != 0 {
+		t.Errorf("amber count %d, want 0", n)
+	}
+	// a dead Signal that is own-paused is in the waiting band, once
+	p := sig("p", "in_progress", 1, "")
+	p.Labels = []string{"paused"}
+	m, _ = drainedModel(t, []bd.Bead{p}, map[string]session.Info{"p": {State: session.Exited}})
+	if got := actKeys(m); got != "act:p" {
+		t.Errorf("paused dead %q", got)
+	}
+}
+
+func TestIdeateDeadInitiativeRows(t *testing.T) {
+	exited := session.Info{State: session.Exited}
+	for _, prio := range []int{1, 3} {
+		for _, drained := range []bool{true, false} {
+			for _, c := range []struct {
+				name string
+				sess map[string]session.Info
+				ini  bd.Bead
+			}{
+				{"exited", map[string]session.Info{"i": exited}, ini("i", "open", "Init", prio)},
+				{"gone", nil, inProgress(ini("i", "open", "Init", prio))},
+			} {
+				bs := []bd.Bead{c.ini}
+				if !drained {
+					bs = append(bs, bd.Bead{ID: "mem", Kind: "build", Status: "open", Parent: "i", Created: epoch})
+				}
+				m, _ := drainedModel(t, bs, c.sess)
+				if got := actKeys(m); got != "act:i" {
+					t.Errorf("%s P%d drained=%v: act %q", c.name, prio, drained, got)
+				}
+				if n := m.tabAt(tabIdeate).count(); n != 0 {
+					t.Errorf("%s: amber %d", c.name, n)
+				}
+			}
+		}
+	}
+	// a drained Initiative with no session that is not gone stays in the frontier, after the dead row
+	bs := []bd.Bead{ini("d", "open", "Drained", 1), inProgress(ini("g", "open", "Gone", 1))}
+	m, _ := drainedModel(t, bs, nil)
+	if got := actKeys(m); got != "act:g,act:d" {
+		t.Errorf("act %q", got)
+	}
+	// launching or held: not dead
+	m, _ = drainedModel(t, []bd.Bead{inProgress(ini("i", "open", "Init", 1))}, nil)
+	g := m.tabAt(tabIdeate).(ideaTab).gate
+	g.launching = map[string]bool{"i": true}
+	if len(g.ideaAct()) != 0 {
+		t.Errorf("launching Initiative banded: %v", g.ideaAct())
+	}
+	g.launching = nil
+	g.launched = map[string]time.Time{"i": time.Now()}
+	if len(g.ideaAct()) != 0 {
+		t.Errorf("held Initiative banded: %v", g.ideaAct())
+	}
+}
+
+// A dead cut session counts as none for the Backlog: the P3 group stays there, and the
+// waiting-band row twins with the Backlog's header row.
+func TestIdeateDeadCutKeepsBacklog(t *testing.T) {
+	bs := []bd.Bead{ini("i", "open", "Init", 3), sig("s", "open", 3, "i")}
+	m, _ := drainedModel(t, bs, map[string]session.Info{"i": {State: session.Exited}})
+	if got := actKeys(m); got != "act:i" {
+		t.Errorf("act %q", got)
+	}
+	g := m.tabAt(tabIdeate).(ideaTab).gate
+	if ps := g.parkedInits(g.sessions, g.isHeld); len(ps) != 1 {
+		t.Errorf("parked %v", ps)
 	}
 }

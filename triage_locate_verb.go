@@ -51,9 +51,6 @@ var locateDeps = func() locate.Deps {
 	}
 }
 
-// showSignal reads --signal's bead; a seam for the verb's tests.
-var showSignal = bd.Show
-
 type listFlag []string
 
 func (l *listFlag) String() string     { return strings.Join(*l, ",") }
@@ -75,7 +72,7 @@ func runTriageLocate(argv []string, w io.Writer) error {
 	}
 	d := locateDeps()
 	if *signal != "" {
-		b, err := showSignal(*signal)
+		b, err := bd.Show(*signal)
 		if err != nil {
 			return err
 		}

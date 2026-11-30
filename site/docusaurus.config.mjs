@@ -81,11 +81,8 @@ export default {
       title: 'mugicrew',
       logo: { alt: 'mugicrew compass rose', src: 'img/compass-rose.svg' },
       items: [
-        { to: '/workspace', label: 'Workspace', position: 'left' },
-        { to: '/framework', label: 'Framework', position: 'left' },
-        { to: '/game', label: 'Game', position: 'left' },
-        { to: '/try', label: 'Try it', position: 'left' },
         { to: '/learn', label: 'Learn', position: 'left' },
+        { to: '/try', label: 'Try it', position: 'left' },
         { href: 'https://github.com/jayulabs/mugicrew', label: 'GitHub', position: 'right' },
         { href: 'https://www.npmjs.com/package/@jayulabs/mugicrew', label: 'npm', position: 'right' },
       ],

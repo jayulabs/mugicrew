@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 )
 
 func TestDoctorBdActorWarnsWithoutDevice(t *testing.T) {
@@ -43,25 +44,18 @@ func TestDoctorBdActorSkipsWhenUnreadable(t *testing.T) {
 	}
 }
 
-func bareClaims(ids ...string) func(string, string) ([]bd.Bead, error) {
-	return func(string, string) ([]bd.Bead, error) {
-		var bs []bd.Bead
-		for _, id := range ids {
-			bs = append(bs, bd.Bead{ID: id})
-		}
-		return bs, nil
+// seedBareClaims seeds a fake with one in-progress bead per id, each claimed by the bare name.
+func seedBareClaims(t *testing.T, ids ...string) *bdtest.Fake {
+	t.Helper()
+	var bs []bd.Bead
+	for _, id := range ids {
+		bs = append(bs, bd.Bead{ID: id, Status: "in_progress", Assignee: "alice"})
 	}
-}
-
-func stubBareClaims(t *testing.T, f func(string, string) ([]bd.Bead, error)) {
-	old := doctorBareClaims
-	t.Cleanup(func() { doctorBareClaims = old })
-	doctorBareClaims = f
+	return bdtest.New(t, bs...)
 }
 
 func TestDoctorBareClaimsOKWhenNone(t *testing.T) {
 	doctorWS(t)
-	stubBareClaims(t, bareClaims())
 	out, _ := doctorRun(t)
 	if !strings.Contains(out, "ok  bare-name claims") {
 		t.Errorf("out %q", out)
@@ -70,11 +64,11 @@ func TestDoctorBareClaimsOKWhenNone(t *testing.T) {
 
 func TestDoctorBareClaimsWarnsWithSafeReassign(t *testing.T) {
 	doctorWS(t)
-	var gotBare string
-	stubBareClaims(t, func(_, bare string) ([]bd.Bead, error) { gotBare = bare; return bareClaims("x1", "x2")("", "") })
+	f := seedBareClaims(t, "x1", "x2")
+	f.Seed(bd.Bead{ID: "y1", Status: "in_progress", Assignee: "alice@laptop"}, bd.Bead{ID: "z1", Status: "open", Assignee: "alice"})
 	out, code := doctorRun(t)
-	if code != 0 || gotBare != "alice" {
-		t.Errorf("code %d bare %q", code, gotBare)
+	if code != 0 {
+		t.Errorf("a warn exited %d", code)
 	}
 	for _, w := range []string{"warn  bare-name claims: 2 in-progress", "Safe — doctor fix runs:", "bd update x1 x2 --if-assignee alice --assignee alice@laptop"} {
 		if !strings.Contains(out, w) {
@@ -86,16 +80,17 @@ func TestDoctorBareClaimsWarnsWithSafeReassign(t *testing.T) {
 func TestDoctorBareClaimsSkipsWithoutDevice(t *testing.T) {
 	doctorWS(t)
 	doctorActor = func() (string, bool) { return "alice", false }
-	stubBareClaims(t, func(string, string) ([]bd.Bead, error) { t.Error("listed without a Device"); return nil, nil })
+	seedBareClaims(t, "x1")
 	out, _ := doctorRun(t)
-	if !strings.Contains(out, "skip  bare-name claims") {
+	if !strings.Contains(out, "skip  bare-name claims") || strings.Contains(out, "warn  bare-name claims") {
 		t.Errorf("out %q", out)
 	}
 }
 
 func TestDoctorBareClaimsSkipsWhenUnreadable(t *testing.T) {
 	doctorWS(t)
-	stubBareClaims(t, func(string, string) ([]bd.Bead, error) { return nil, errors.New("no graph\nmore") })
+	f := seedBareClaims(t)
+	f.FailOn("List", "*", errors.New("no graph\nmore"))
 	out, _ := doctorRun(t)
 	if !strings.Contains(out, "skip  bare-name claims: cannot list beads: no graph") {
 		t.Errorf("out %q", out)
@@ -104,11 +99,10 @@ func TestDoctorBareClaimsSkipsWhenUnreadable(t *testing.T) {
 
 func TestDoctorFixReassignsBareClaimsThenOK(t *testing.T) {
 	ran, _ := fixWS(t, "acme.atlassian.net")
-	left := []string{"x1"}
-	stubBareClaims(t, func(string, string) ([]bd.Bead, error) { return bareClaims(left...)("", "") })
+	f := seedBareClaims(t, "x1")
 	doctorExec = func(argv []string) (string, error) {
 		*ran = append(*ran, argv)
-		left = nil
+		f.Mutate("x1", func(b *bd.Bead) { b.Assignee = "alice@laptop" })
 		return "ok", nil
 	}
 	out, _ := fixRun(t)

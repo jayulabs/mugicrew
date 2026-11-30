@@ -18,23 +18,17 @@ func retroModel(t *testing.T) (Model, *[]string) {
 	calls := stubActions(t)
 	m := sized(t, 160, 40)
 	m.crew = map[string]contract.Crewmate{"robin": fakeCrew{}}
+	m = pick(t, press(t, m, runeKey("4")), "s", "any") // s any reads every closed bead: load the fixture after the entry reads, which would drop it from the default set
 	m, _ = send(t, m, loadedMsg{beads: []bd.Bead{
 		{ID: "sp", Kind: contract.KindSpec, Status: "closed", Title: "Done spec", Created: epoch},
 		{ID: "bd", Kind: contract.KindBuild, Status: "closed", Title: "A build", Created: epoch},
 	}})
-	m = pick(t, press(t, m, runeKey("4")), "s", "any")
 	return m, calls
 }
 
 func TestRetrospectiveFlow(t *testing.T) {
 	m, calls := retroModel(t)
-	var got bd.Bead
-	var gotSpine []string
-	seam(t, &readSpine, func(string) ([]string, bool, error) { return []string{"sp", "x"}, false, nil })
-	seam(t, &newRetrospective, func(target bd.Bead, spine []string) (string, error) {
-		got, gotSpine = target, spine
-		return "disc", nil
-	})
+	graph(t).Seed(bd.Bead{ID: "x", Kind: contract.KindBuild, Parent: "sp", Status: "closed", Title: "A child", Created: epoch}) // sp's spine is sp and x
 
 	// ineligible: status line, no Cmd
 	n, cmd := send(t, press(t, selectBead(t, m, "bd"), runeKey("n")), runeKey("t"))
@@ -53,14 +47,14 @@ func TestRetrospectiveFlow(t *testing.T) {
 	}
 
 	// open spine refuses
-	seam(t, &readSpine, func(string) ([]string, bool, error) { return nil, true, nil })
+	graph(t).Mutate("x", func(b *bd.Bead) { b.Status = "open" })
 	_, cmd = send(t, press(t, m, runeKey("n")), runeKey("t"))
 	if o := settle(t, m, cmd); len(o.modals) != 0 || !strings.Contains(statusOf(o), "sp's spine still has open beads") {
 		t.Errorf("open spine: modals=%d status=%q", len(o.modals), statusOf(o))
 	}
 
 	// closed spine: dialog; y creates, relates, launches
-	seam(t, &readSpine, func(string) ([]string, bool, error) { return []string{"sp", "x"}, false, nil })
+	graph(t).Mutate("x", func(b *bd.Bead) { b.Status = "closed" })
 	_, cmd = send(t, press(t, m, runeKey("n")), runeKey("t"))
 	o := settle(t, m, cmd)
 	if len(o.modals) != 1 || o.modals[0].title != "Start a retrospective on Done spec?" {
@@ -68,18 +62,18 @@ func TestRetrospectiveFlow(t *testing.T) {
 	}
 	o, cmd = send(t, o, runeKey("y"))
 	drain(t, o, cmd, 4)
-	if got.ID != "sp" || got.Title != "Done spec" || strings.Join(gotSpine, " ") != "sp x" {
-		t.Errorf("created on %+v spine %v", got, gotSpine)
+	filed := filedOf(t, contract.KindDiscussion)
+	if len(filed) != 1 || filed[0].Title != "Retrospective Done spec" || !slices.Equal(filed[0].Related, []string{"sp"}) || !strings.Contains(filed[0].Description, "Spine: sp x") {
+		t.Fatalf("filed %+v, want one Retrospective related to sp with spine sp x", filed)
 	}
-	if got := strings.Join(*calls, ";"); strings.Contains(got, "related") || !strings.Contains(got, "startSession disc") {
+	if got := strings.Join(*calls, ";"); strings.Contains(got, "related") || !strings.Contains(got, "startSession "+filed[0].ID) {
 		t.Errorf("calls = %q", got)
 	}
 }
 
 func TestRetrospectiveCreateFailureNamesError(t *testing.T) {
 	m, calls := retroModel(t)
-	seam(t, &readSpine, func(string) ([]string, bool, error) { return []string{"sp"}, false, nil })
-	seam(t, &newRetrospective, func(bd.Bead, []string) (string, error) { return "", errors.New("boom") })
+	graph(t).FailOn("Create", "*", errors.New("boom"))
 	m = selectBead(t, m, "sp")
 	_, cmd := send(t, press(t, m, runeKey("n")), runeKey("t"))
 	o := settle(t, m, cmd)
@@ -104,7 +98,6 @@ func TestRetrospectiveRoutedInFocus(t *testing.T) {
 
 func TestRetrospectiveDialogOpenedMeanwhile(t *testing.T) {
 	m, _ := retroModel(t)
-	seam(t, &readSpine, func(string) ([]string, bool, error) { return []string{"sp"}, false, nil })
 	m = selectBead(t, m, "sp")
 	n, cmd := send(t, press(t, m, runeKey("n")), runeKey("t"))
 	n = n.push(confirmDialog("x", nil, "", nil)) // opened before the spine read lands
@@ -152,17 +145,14 @@ func TestNewMenuRetrospectiveRowOrder(t *testing.T) {
 
 func TestNewMenuRetrospectivePinnedAcrossReload(t *testing.T) {
 	m, _ := retroModel(t)
-	var read string
-	seam(t, &readSpine, func(id string) ([]string, bool, error) { read = id; return []string{id}, false, nil })
 	o := press(t, selectBead(t, m, "sp"), runeKey("n"))
 	o, _ = send(t, o, loadedMsg{beads: []bd.Bead{
 		{ID: "aaa", Kind: contract.KindSpec, Status: "closed", Title: "Other", Created: epoch},
 		{ID: "sp", Kind: contract.KindSpec, Status: "closed", Title: "Done spec", Created: epoch},
 	}})
-	_, cmd := send(t, o, runeKey("t"))
-	settle(t, o, cmd)
-	if read != "sp" {
-		t.Errorf("spine read on %q, want sp", read)
+	n, cmd := send(t, o, runeKey("t"))
+	if d := settle(t, n, cmd); len(d.modals) != 1 || d.modals[0].title != "Start a retrospective on Done spec?" {
+		t.Errorf("modals = %d, status %q, want the retrospective dialog on sp", len(d.modals), statusOf(d))
 	}
 }
 
@@ -170,7 +160,6 @@ func TestNewMenuRetrospectivePinnedAcrossReload(t *testing.T) {
 // it starts nothing, answers nothing and hints nothing (Spec mc-6giio FR8, FR10).
 func TestRNoLongerStartsRetrospective(t *testing.T) {
 	m, _ := defaultFocus(t)
-	seam(t, &readSpine, func(string) ([]string, bool, error) { t.Error("spine read"); return nil, false, nil })
 	check := func(where string, m Model) {
 		t.Helper()
 		if h := hintsOf(m); strings.Contains(h, "retrospective") {

@@ -5,7 +5,6 @@
 package bd
 
 import (
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,19 +55,6 @@ func retrying(once func() (string, error)) (string, error) {
 // runOnce is one bd exec; a var so a test fakes the process under the retry.
 var runOnce = func(dir string, args ...string) (string, error) { return execBd(dir, args...) }
 
-// sqlRows runs q against the graph and returns its CSV rows below the header.
-func sqlRows(q string) ([][]string, error) {
-	out, err := run("sql", "--csv", q)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return rows[1:], nil
-}
-
 func execBd(dir string, args ...string) (string, error) {
 	cmd := exec.Command("bd", args...)
 	cmd.Dir = dir
@@ -112,17 +98,13 @@ func readGraphRoot() (string, error) {
 }
 
 // newSignalArgs is the pure argv for filing a Signal, split out so the §3.1
-// footgun (--no-inherit-labels on every runtime create) is checkable without a
-// DB. A Signal is a chain head — no --parent — so it has nothing to inherit
-// from; the flag is set unconditionally anyway, so the one-kind-routing
-// invariant holds by construction across every create, not by remembering which
-// ones have a parent.
+// footgun (--no-inherit-labels on every runtime create) is checkable without a DB.
 func newSignalArgs(title, description string) []string {
 	return unparentedArgs(Successor{Kind: contract.KindSignal}, title, description)
 }
 
-// unparentedArgs is the argv for an unparented bead of kind: a Signal (chain head),
-// a Rollback (leaf, ADR 0047 §3) or an Initiative (epic, s.Container), --no-inherit-labels set as on every create.
+// unparentedArgs is the argv for an unparented bead of kind s.Kind, --no-inherit-labels
+// set as on every create, for the creates not yet on the core (latch, remnant, a Signal with a ref).
 // The title is kind-prefix stripped (ADR 0097); with no parent, the event names the kind.
 func unparentedArgs(s Successor, title, description string) []string {
 	typ := "task"
@@ -138,49 +120,95 @@ func unparentedArgs(s Successor, title, description string) []string {
 	)
 }
 
+// unparentedSpec is the create for an unparented bead of kind: a Signal (chain head), a
+// Rollback (leaf, ADR 0047 §3) or an Initiative (epic, s.Container), NoInherit set as on
+// every create, so the one-kind-routing invariant holds by construction. The title is
+// kind-prefix stripped (ADR 0097); with no parent, the event names the kind. prio, when
+// set, is the bead's birth priority; ser is the create's read-then-create exclusion, nil
+// for a plain insert.
+func unparentedSpec(s Successor, title, description string, prio *int, ser Serializer) (CreateSpec, error) {
+	s.Title, s.Description, s.Serializer = stripTitle(title, "kind", string(s.Kind)), description, ser
+	spec, err := successorSpec("", s)
+	if err != nil {
+		return CreateSpec{}, err
+	}
+	spec.Priority = prio
+	return spec, nil
+}
+
+// createUnparented runs unparentedSpec through the core.
+func createUnparented(s Successor, title, description string, prio *int, ser Serializer) (string, error) {
+	spec, err := unparentedSpec(s, title, description, prio, ser)
+	if err != nil {
+		return "", err
+	}
+	return core.Create(spec)
+}
+
 // NewSignal files a Signal as a chain head (spec §7.1): a kind:signal task with
 // no parent. Returns the new bead ID.
 func NewSignal(title, description string) (string, error) {
-	return run(newSignalArgs(title, description)...)
+	return NewSignalAt(title, description, nil)
 }
+
+// NewSignalAt is NewSignal born at priority prio (bd 0-4); nil leaves bd's default.
+func NewSignalAt(title, description string, prio *int) (string, error) {
+	return createUnparented(Successor{Kind: contract.KindSignal}, title, description, prio, nil)
+}
+
+// OffshootOrder is which way an offshoot Signal is ordered against its cause's container.
+type OffshootOrder int
+
+const (
+	// Unordered lays no order edge.
+	Unordered OffshootOrder = iota
+	// FollowUp is blocked by the container.
+	FollowUp
+	// Prerequisite blocks the container.
+	Prerequisite
+)
 
 // NewOffshoot files an offshoot Signal as draftedBy's Draft in one atomic create (ADR 0267):
-// discovered-from cause, plus edge ("blocked-by:<id>" or "blocks:<id>") when ordered, and
-// born a direct child of the Initiative parent when set (ADR 0348 §6, §7).
-func NewOffshoot(title, body, draftedBy, cause, edge, parent string) (string, error) {
-	deps := "discovered-from:" + cause
-	if edge != "" {
-		deps += "," + edge
+// discovered-from cause, plus an order edge against container (a blocks Dep for a follow-up, an
+// Incoming blocks edge for a prerequisite) when order is not Unordered, and born a direct child
+// of the Initiative parent when set (ADR 0348 §6, §7). ser serializes the placement read.
+func NewOffshoot(title, body, draftedBy, cause, container string, order OffshootOrder, parent string, ser Serializer) (string, error) {
+	s := Successor{Kind: contract.KindSignal, DraftedBy: draftedBy, Parent: parent, Title: stripTitle(title, "kind", string(contract.KindSignal)), Description: body, Serializer: ser}
+	deps := []Edge{{Type: "discovered-from", To: cause}}
+	if order == FollowUp {
+		deps = append(deps, Edge{Type: "blocks", To: container})
 	}
-	if parent == "" {
-		args := unparentedArgs(Successor{Kind: contract.KindSignal, DraftedBy: draftedBy}, title, body)
-		return run(append(args, "--deps", deps)...)
+	spec, err := successorSpec("", s, deps...)
+	if err != nil {
+		return "", err
 	}
-	return run(offshootParentedArgs(Successor{Kind: contract.KindSignal, DraftedBy: draftedBy}, title, body, parent, deps)...)
-}
-
-// offshootParentedArgs is the create argv for an offshoot Signal s born a direct child of parent.
-func offshootParentedArgs(s Successor, title, body, parent, deps string) []string {
-	s.Parent, s.Title, s.Description = parent, stripTitle(title, "kind", string(contract.KindSignal)), body
-	return successorCreateArgs("", s, deps)
+	if order == Prerequisite {
+		spec.Incoming = []Edge{{From: container, Type: "blocks"}}
+	}
+	return core.Create(spec)
 }
 
 // NewSignalWithRef is NewSignal carrying an external ref (a jira-<KEY> intake).
-func NewSignalWithRef(title, description, ref string) (string, error) {
-	return run(unparentedArgs(Successor{Kind: contract.KindSignal, ExternalRef: ref}, title, description)...)
+func NewSignalWithRef(title, description, ref string, ser Serializer) (string, error) {
+	return createUnparented(Successor{Kind: contract.KindSignal, ExternalRef: ref}, title, description, nil, ser)
 }
 
 // NewDiscussion files a Robin discussion (ADR 0194 §5): an open, unparented
 // kind:discussion task, a human action so not a Draft. Returns the new bead ID.
 func NewDiscussion(title, description string) (string, error) {
-	return run(unparentedArgs(Successor{Kind: contract.KindDiscussion}, title, description)...)
+	return createUnparented(Successor{Kind: contract.KindDiscussion}, title, description, nil, nil)
 }
 
 // NewInitiative starts an Initiative from the Initiatives tab: an open, unparented
 // kind:initiative epic with no predecessor and its seed text verbatim as the body.
-// Priority is the caller's follow-up update, as for a Signal.
 func NewInitiative(title, body, ref string) (string, error) {
-	id, err := run(unparentedArgs(Successor{Kind: contract.KindInitiative, Container: true, ExternalRef: ref}, title, body)...)
+	return NewInitiativeUnder(title, body, ref, nil, nil)
+}
+
+// NewInitiativeUnder is NewInitiative born at priority prio (nil leaves bd's default), its
+// create serialized by s (a caller that read initiativesByRef first); nil s is a plain insert.
+func NewInitiativeUnder(title, body, ref string, prio *int, s Serializer) (string, error) {
+	id, err := createUnparented(Successor{Kind: contract.KindInitiative, Container: true, ExternalRef: ref}, title, body, prio, s)
 	if err == nil {
 		slog.Info("initiative.new", "bead", id, "kind", "initiative")
 	}
@@ -197,17 +225,27 @@ func NewInitiative(title, body, ref string) (string, error) {
 // target adds no label. The caller passes the target it already loaded, so no read
 // here can fail the human's action.
 func NewRollback(title, body string, target Bead) (string, error) {
-	return newRelated(Successor{Kind: contract.KindRollback}, title, body, target, true)
+	return NewRollbackUnder(title, body, target, nil)
+}
+
+// NewRollbackUnder is NewRollback with the create serialized by s; nil s is a plain insert.
+func NewRollbackUnder(title, body string, target Bead, s Serializer) (string, error) {
+	return newRelated(Successor{Kind: contract.KindRollback}, title, body, target, true, s)
 }
 
 // newRelated files an unparented s bead and the related edge to target in the one
 // bd create, copying target's context and repo stamp when stamp is set. An error
 // returns id "".
-func newRelated(s Successor, title, body string, target Bead, stamp bool) (string, error) {
+func newRelated(s Successor, title, body string, target Bead, stamp bool, ser Serializer) (string, error) {
 	if dir := RepoStampOf(target); stamp && dir != "" && ContextOf(target) != "" {
 		s.Context, s.Repo = ContextOf(target), dir
 	}
-	id, err := run(append(unparentedArgs(s, title, body), "--deps", "related:"+target.ID)...)
+	spec, err := unparentedSpec(s, title, body, nil, ser)
+	if err != nil {
+		return "", err
+	}
+	spec.Deps = []Edge{{Type: "related", To: target.ID}}
+	id, err := core.Create(spec)
 	if err != nil {
 		return "", err
 	}
@@ -218,11 +256,16 @@ func newRelated(s Successor, title, body string, target Bead, stamp bool) (strin
 // NewRollback: an unparented kind:checkup task, not a Draft, whose body names the
 // target and carries problem when given, the related edge to target riding the create.
 func NewCheckup(target Bead, problem string) (string, error) {
+	return NewCheckupUnder(target, problem, nil)
+}
+
+// NewCheckupUnder is NewCheckup with the create serialized by s; nil s is a plain insert.
+func NewCheckupUnder(target Bead, problem string, s Serializer) (string, error) {
 	body := fmt.Sprintf("Target: %s (%s)", target.ID, target.Title)
 	if problem != "" {
 		body += "\n\nProblem: " + problem
 	}
-	return newRelated(Successor{Kind: contract.KindCheckup}, "Repair "+target.Title, body, target, true)
+	return newRelated(Successor{Kind: contract.KindCheckup}, "Repair "+target.Title, body, target, true, s)
 }
 
 // NewRetrospective files a human Retrospective on a finished target: an unparented
@@ -233,7 +276,7 @@ func NewCheckup(target Bead, problem string) (string, error) {
 // spine is the target's spine ids. On any error the ID is "".
 func NewRetrospective(target Bead, spine []string) (string, error) {
 	body := "A Robin retrospective on " + target.ID + ", started from the TUI.\nTarget: " + target.ID + "\nSpine: " + strings.Join(spine, " ")
-	return newRelated(Successor{Kind: contract.KindDiscussion}, "Retrospective "+target.Title, body, target, false)
+	return newRelated(Successor{Kind: contract.KindDiscussion}, "Retrospective "+target.Title, body, target, false, nil)
 }
 
 // OpenCheckupOn is target's open Checkup, if any (ADR 0272 §2: at most one): an
@@ -259,6 +302,9 @@ func openCheckupIn(beads []Bead, target string) (Bead, bool) {
 // cutBranch is the cut-at-SHA helper Jinbe's handOff uses; a var so a test fakes it.
 var cutBranch = git.CutBranch
 
+// fetchBeforeCut brings main current before a branch cut, under push and gitlab; a var so a test fakes it.
+var fetchBeforeCut = func() error { return git.Repo("").FetchMainlineBeforeCut() }
+
 // NewSurgery files a human Surgery (Spec D2, ADR 0091): an unparented
 // kind:checkpoint container with no caused-by edge (so SpecOf is not-found), its
 // checkpoint/<id> branch cut at main HEAD's SHA with no anchor, then the
@@ -269,6 +315,11 @@ var cutBranch = git.CutBranch
 // its member (--parent, still no caused-by edge); required (Require Initiatives)
 // refuses an empty one. Both are checked before any create.
 func NewSurgery(title, problem, initiative string, required bool) (surgeryID, checkpointID string, err error) {
+	return NewSurgeryUnder(title, problem, initiative, required, nil)
+}
+
+// NewSurgeryUnder is NewSurgery with the Checkpoint create serialized by s when an Initiative was checked (s is ignored otherwise).
+func NewSurgeryUnder(title, problem, initiative string, required bool, s Serializer) (surgeryID, checkpointID string, err error) {
 	if initiative == "" && required {
 		return "", "", errors.New("surgery new: Require Initiatives is on — name an open Initiative (--initiative <id>)")
 	}
@@ -277,11 +328,14 @@ func NewSurgery(title, problem, initiative string, required bool) (surgeryID, ch
 			return "", "", err
 		}
 	}
-	args := []string{"create", "--type", "epic", "--labels", "kind:" + string(contract.KindCheckpoint), "--no-inherit-labels"}
-	if initiative != "" {
-		args = append(args, "--parent", initiative)
+	if initiative == "" {
+		s = nil // no guard read was made, so there is nothing to serialize against
 	}
-	cp, err := run(append(args, "--title", stripTitle(title, "kind", string(contract.KindCheckpoint)), "--description", "", "--silent")...)
+	if err := fetchBeforeCut(); err != nil { // before any create: a refused fetch leaves no orphan Checkpoint
+		return "", "", err
+	}
+	cp, err := core.Create(CreateSpec{Type: "epic", Labels: []string{"kind:" + string(contract.KindCheckpoint)}, NoInherit: true,
+		Parent: initiative, Title: stripTitle(title, "kind", string(contract.KindCheckpoint)), Serializer: s})
 	if err != nil {
 		return "", "", err
 	}
@@ -354,85 +408,42 @@ func LatchOf(ref string) (b Bead, ok bool, err error) {
 	return Bead{}, false, nil
 }
 
-// newLatchArgs is the argv for filing a Latch born blocking every bead in blocks
-// (one blocks:<id> dep each, the offshoot filing's encoding), so no write leaves it blocking nothing.
-func newLatchArgs(title, body, ref, draftedBy string, blocks []string) []string {
-	args := unparentedArgs(Successor{Kind: contract.KindLatch, ExternalRef: ref, DraftedBy: draftedBy}, title, body)
-	if len(blocks) == 0 {
-		return args
+// NewLatch files an unparented kind:latch carrying ref, born blocking every bead in blocks
+// (one Incoming blocks edge each) in one create, so no write leaves it blocking nothing; a
+// non-empty draftedBy files it as that bead's Draft. The one-Latch-per-ref guard is the land
+// lock (ADR 0459 §3): it re-reads LatchOf inside the lock, and when another writer filed a
+// Latch on ref meanwhile it files nothing and returns that Latch's id with found true, so the
+// caller lays the blocks edges outside the lock as for a Latch it found before. A lock timeout
+// is an ordinary error. The caller's own LatchOf read stays before the lock, after any network
+// read, and no caller holds the lock, so it never nests.
+func NewLatch(title, body, ref, draftedBy string, blocks []string) (id string, found bool, err error) {
+	err = WithLandLock(func(land Serializer) error {
+		if l, ok, err := LatchOf(ref); err != nil {
+			return err
+		} else if ok {
+			id, found = l.ID, true
+			return nil
+		}
+		spec, err := unparentedSpec(Successor{Kind: contract.KindLatch, ExternalRef: ref, DraftedBy: draftedBy}, title, body, nil, land)
+		if err != nil {
+			return err
+		}
+		for _, b := range blocks {
+			spec.Incoming = append(spec.Incoming, Edge{From: b, Type: "blocks"})
+		}
+		id, err = core.Create(spec)
+		return err
+	})
+	if err != nil {
+		return "", false, err
 	}
-	deps := make([]string, len(blocks))
-	for i, id := range blocks {
-		deps[i] = "blocks:" + id
-	}
-	return append(args, "--deps", strings.Join(deps, ","))
-}
-
-// NewLatch files an unparented kind:latch carrying ref, born blocking every bead
-// in blocks in the same create; a non-empty draftedBy files it as that bead's Draft.
-func NewLatch(title, body, ref, draftedBy string, blocks []string) (string, error) {
-	return run(newLatchArgs(title, body, ref, draftedBy, blocks)...)
+	return id, found, nil
 }
 
 // ListAll returns every bead including closed lineage (`bd list --all`, spec
 // §9.1: the Graph tab shows all kinds and states). `-n 0` lifts the default
 // 50-row cap so the whole graph comes back.
 func ListAll() ([]Bead, error) { return core.List(Query{All: true}) }
-
-// defaultIDsSQL is the TUI's default id set as one flat UNION (no CTEs: Dolt
-// fails them): open beads, closed members/Landings/Approvals of open Charts,
-// Checkpoints and Initiatives, closed Initiatives and their members, finished
-// Charts within 24 h with their children and caused-by Specs, and landed:
-// Landings within 24 h with their closed Checkpoints, and the closed Checkpoint of an
-// open Remnant, and a respin's lineage (the closed caused-by Remnant of an open
-// Checkpoint, its related landed Checkpoint and that one's caused-by Spec). It reads bd's internal
-// tables, so column names are the table names (depends_on_issue_id), not the
-// list JSON's. The first arm is status!='closed' rather than OpenSet's four statuses so
-// any other non-closed status (bd's pinned, hooked) still loads. The window clock is Dolt's; tabs re-apply their own over it.
-const defaultIDsSQL = `select id from issues where status!='closed'
-union select d.issue_id from dependencies d join issues p on p.id=d.depends_on_issue_id join labels l on l.issue_id=p.id
- where d.type='parent-child' and ((p.status!='closed' and l.label in ('kind:chart','kind:checkpoint','kind:initiative'))
-  or (p.status='closed' and l.label='kind:initiative')
-  or (p.status='closed' and l.label='kind:chart' and p.issue_type!='event' and p.closed_at>=utc_timestamp()-interval 24 hour))
-union select p.id from issues p join labels l on l.issue_id=p.id where p.status='closed' and (l.label='kind:initiative'
-  or (l.label='kind:chart' and p.issue_type!='event' and p.closed_at>=utc_timestamp()-interval 24 hour))
-union select d.issue_id from dependencies d join issues p on p.id=d.depends_on_issue_id join labels l on l.issue_id=p.id
- where d.type='caused-by' and p.status='closed' and l.label='kind:chart' and p.issue_type!='event' and p.closed_at>=utc_timestamp()-interval 24 hour
-union select i.id from issues i join labels l on l.issue_id=i.id where i.status='closed' and l.label='kind:landing'
-  and i.close_reason like 'landed: %' and i.closed_at>=utc_timestamp()-interval 24 hour
-union select d.depends_on_issue_id from dependencies d join issues i on i.id=d.issue_id join labels l on l.issue_id=i.id
-  join issues p on p.id=d.depends_on_issue_id join labels lp on lp.issue_id=p.id
- where d.type='parent-child' and i.status='closed' and l.label='kind:landing' and i.close_reason like 'landed: %'
-  and i.closed_at>=utc_timestamp()-interval 24 hour and lp.label='kind:checkpoint' and p.status='closed'
-union select p.id from dependencies d join issues w on w.id=d.issue_id join labels l on l.issue_id=w.id join issues p on p.id=d.depends_on_issue_id
- where d.type='parent-child' and l.label='kind:mr-watch' and w.status!='closed' and p.status='closed'
-union select p.id from dependencies d join issues r on r.id=d.issue_id join labels l on l.issue_id=r.id join issues p on p.id=d.depends_on_issue_id
- where d.type='related' and l.label='kind:remnant' and r.status!='closed' and p.status='closed'
-union select r.id from dependencies d join issues c on c.id=d.issue_id join labels lc on lc.issue_id=c.id
-  join issues r on r.id=d.depends_on_issue_id join labels lr on lr.issue_id=r.id
- where d.type='caused-by' and c.status!='closed' and lc.label='kind:checkpoint' and r.status='closed' and lr.label='kind:remnant'
-union select p.id from dependencies d join issues c on c.id=d.issue_id join labels lc on lc.issue_id=c.id
-  join issues r on r.id=d.depends_on_issue_id join labels lr on lr.issue_id=r.id
-  join dependencies d2 on d2.issue_id=r.id join issues p on p.id=d2.depends_on_issue_id
- where d.type='caused-by' and c.status!='closed' and lc.label='kind:checkpoint' and lr.label='kind:remnant' and d2.type='related'
-union select s.id from dependencies d join issues c on c.id=d.issue_id join labels lc on lc.issue_id=c.id
-  join issues r on r.id=d.depends_on_issue_id join labels lr on lr.issue_id=r.id
-  join dependencies d2 on d2.issue_id=r.id join dependencies d3 on d3.issue_id=d2.depends_on_issue_id join issues s on s.id=d3.depends_on_issue_id
- where d.type='caused-by' and c.status!='closed' and lc.label='kind:checkpoint' and lr.label='kind:remnant' and d2.type='related' and d3.type='caused-by'`
-
-// DefaultIDs is the ids of the default set (ADR 0232): the first of the slow
-// tier's two bd calls, ListByID the second.
-func DefaultIDs() ([]string, error) {
-	rows, err := sqlRows(defaultIDsSQL)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		ids = append(ids, r[0])
-	}
-	return ids, nil
-}
 
 // ListByID fetches the beads with the given ids in the list row shape. Always
 // --all (without it closed ids silently return nothing), never --brief
@@ -457,11 +468,7 @@ func SearchClosed(words string) ([]Bead, error) {
 		return nil, nil
 	}
 	longest := slices.MaxFunc(ws, func(a, b string) int { return len(a) - len(b) })
-	out, err := run("search", longest, "-s", "closed", "-n", "0", "--json")
-	if err != nil {
-		return nil, err
-	}
-	rows, err := parseBeads([]byte(out))
+	rows, err := core.SearchClosed(longest)
 	if err != nil {
 		return nil, err
 	}
@@ -667,8 +674,10 @@ const (
 	// PausedBehindMainline: a Build reported the Checkpoint branch lacks mainline code it
 	// needs and the backstop confirmed it; a human-requested rebase lifts it (ADR 0420).
 	PausedBehindMainline = "behind-mainline"
-	// PausedUnmet: Brook read a Latch's watched MR closed unmerged or missing (a 404);
-	// a human unpause, or a run-now whose re-read finds it open or merged, lifts it.
+	// PausedUnmet: Brook read a Latch's watched MR closed unmerged or missing (a 404),
+	// its deploy-reach environment gone, or its landed commit unnameable; a human
+	// unpause, or a run-now whose re-read finds the MR open or merged, or a deploy-reach
+	// Latch waiting (MR open, or merged and not yet deployed), lifts it.
 	// Loop-written, so it pauses only its own bead and does not cascade.
 	PausedUnmet = "unmet"
 	// PausedRecovering: recover's fence while it repairs a stranded bead; left
@@ -691,13 +700,68 @@ func BehindMainlineRemedy(parent string) string {
 	return "checkpoint/" + parent + " is behind mainline — r requests a rebase"
 }
 
+// The unmet case labels: Brook writes unmet:<case> beside paused:unmet so the pause
+// line can say which unmet case hit. The check never reads them.
+const (
+	unmetPrefix = "unmet:"
+	// UnmetMR: the watched MR is closed unmerged or missing.
+	UnmetMR = "mr"
+	// UnmetEnvironment: the deploy-reach environment is gone.
+	UnmetEnvironment = "environment"
+	// UnmetLandedCommit: the merged MR's landed commit cannot be named.
+	UnmetLandedCommit = "landed-commit"
+)
+
+// UnmetLabels is every unmet:<case> label b carries.
+func UnmetLabels(b Bead) []string {
+	var out []string
+	for _, l := range b.Labels {
+		if strings.HasPrefix(l, unmetPrefix) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// UnmetLabel is the label for unmet case c.
+func UnmetLabel(c string) string { return unmetPrefix + c }
+
+// RemoveLabel removes label from id.
+func RemoveLabel(id, label string) error {
+	return core.RemoveLabel([]string{id}, label)
+}
+
+// unmetWords is each unmet case's words and fix on the pause line.
+var unmetWords = map[string]string{
+	UnmetMR:           "watched MR is closed or missing — reopen it and run-now, or withdraw the latch",
+	UnmetEnvironment:  "environment gone — withdraw and re-file",
+	UnmetLandedCommit: "landed commit unnameable — withdraw",
+}
+
 // PauseNote is the pause line's words for cause on b: the cause itself, except
 // paused:context, which names the undeclared context and the three fixes (ADR 0158),
-// and paused:unmet, which names the closed or missing MR and the two fixes.
+// and paused:unmet, which names the one unmet case its unmet:<case> label records and
+// that case's fix, then the Watches value. With no case label a Latch with no condition
+// prints the MR case and a deploy-reach Latch prints all three cases.
 func PauseNote(b Bead, cause string) string {
 	if cause == PausedUnmet {
-		note := "unmet (watched MR is closed or missing — reopen it and run-now, or withdraw the latch)"
-		if w := watchesLine(b); w != "" {
+		w := watchesLine(b)
+		words := ""
+		for _, c := range []string{UnmetMR, UnmetEnvironment, UnmetLandedCommit} {
+			if b.HasLabel(UnmetLabel(c)) {
+				words = unmetWords[c]
+				break
+			}
+		}
+		if words == "" {
+			if len(strings.Fields(w)) <= 2 {
+				words = unmetWords[UnmetMR]
+			} else {
+				words = unmetWords[UnmetMR] + "; " + unmetWords[UnmetEnvironment] + "; " + unmetWords[UnmetLandedCommit]
+			}
+		}
+		note := "unmet (" + words + ")"
+		if w != "" {
 			note += ": " + w
 		}
 		return note
@@ -860,6 +924,9 @@ func Comments(id string) ([]Comment, error) { return core.Comments(id) }
 // AddComment appends text as a comment on id.
 func AddComment(id, text string) error { return core.AddComment(id, text) }
 
+// AppendNotes adds line to id's notes through the process default Core.
+func AppendNotes(id, line string) error { return core.AppendNotes(id, line) }
+
 func parseComments(js []byte) ([]Comment, error) {
 	var cs []Comment
 	if err := json.Unmarshal(js, &cs); err != nil {
@@ -903,17 +970,14 @@ func newestNote(cs []Comment, prefix string) string {
 	return ""
 }
 
-// Reopen reopens a closed bead (`bd reopen`): the integrate backstop's undo of a
-// close whose work never reached its container (Spec D6).
-func Reopen(id string) error {
-	_, err := run("reopen", id)
-	return err
-}
+// ReopenUnder reopens a closed bead through the core, under the Serializer the caller names
+// for the read-then-write it belongs to: the integrate backstop's undo of a close whose work
+// never reached its container (Spec D6).
+func ReopenUnder(id string, s Serializer) error { return core.Reopen(id, s) }
 
 // Unpause removes only its own paused:<cause>; any other cause stays.
 func Unpause(id, cause string) error {
-	_, err := run("label", "remove", id, pausedPrefix+cause)
-	return err
+	return core.RemoveLabel([]string{id}, pausedPrefix+cause)
 }
 
 // SetField writes one whole field of id through the core, under the Serializer the
@@ -925,12 +989,24 @@ func SetField(id string, f Field, value string, s Serializer) error {
 	return core.SetField(id, f, value, s)
 }
 
+// SetFields writes several whole fields of id in one call, all or none, under s. A
+// title-field value loses a leading kind prefix first, as SetField's does (ADR 0097).
+func SetFields(id string, fs []FieldValue, s Serializer) error {
+	fs = slices.Clone(fs)
+	for i := range fs {
+		if fs[i].Field == TitleField {
+			fs[i].Value = stripTitle(fs[i].Value, "id", id)
+		}
+	}
+	return core.SetFields(id, fs, s)
+}
+
 // SetDescription writes id's whole description through the core, under s.
 func SetDescription(id, body string, s Serializer) error {
 	return core.SetField(id, Description, body, s)
 }
 
-// Update runs `bd update <id> <args...>` — the TUI's edit escape hatch (spec
+// Update runs `bd update <id> <args...>`, the escape hatch for session and remnant (spec
 // §9.3: set any field via bd). The caller supplies the flags (--status,
 // --priority, --assignee, --title, …); bd update covers close/reopen/unclaim
 // through --status and --assignee, so no separate verbs are needed here. A
@@ -1027,6 +1103,12 @@ func JoinVerdict(cp Bead, kids, pivots []Bead, resume string) JoinRefusal {
 // re-checked against bd here (JoinVerdict), so a Landing or pivot newer than any
 // TUI snapshot still refuses; a refusal is a JoinRefusal.
 func NewSurgeryOn(cpID, title, problem string) (string, error) {
+	return NewSurgeryOnUnder(cpID, title, problem, nil)
+}
+
+// NewSurgeryOnUnder is NewSurgeryOn with the Surgery's create serialized by s (the JoinVerdict
+// guard read it follows); nil s is a plain insert.
+func NewSurgeryOnUnder(cpID, title, problem string, s Serializer) (string, error) {
 	cp, err := Show(cpID)
 	if err != nil {
 		if IsNotFound(err) {
@@ -1048,22 +1130,60 @@ func NewSurgeryOn(cpID, title, problem string) (string, error) {
 	if r := JoinVerdict(cp, kids, pivots, "l to resume"); r != "" {
 		return "", r
 	}
-	sg, err := SpawnChild(cpID, Successor{Kind: contract.KindSurgery, Title: title, Description: problem})
+	sg, err := SpawnChild(cpID, Successor{Kind: contract.KindSurgery, Title: title, Description: problem, Serializer: s})
 	if err != nil {
 		return "", err
 	}
 	return sg, Claim(sg)
 }
 
-// SpawnBlockingErrand is SpawnBlockingErrandIfAbsent behind a seam for tests.
-var SpawnBlockingErrand = SpawnBlockingErrandIfAbsent
+// SpawnBlockingErrand is SpawnBlockingErrandUnder behind a seam for tests: the loop's
+// foreign-landing tests swap it, and HoldForeign reaches the create only through it.
+var SpawnBlockingErrand = SpawnBlockingErrandUnder
+
+// betweenHoldReads is a test-only hook (see export_test.go) HoldForeign runs after its
+// unlocked read and before it takes the land lock. Production leaves it nil.
+var betweenHoldReads func()
 
 // HoldForeign is the answer to a trailer another Bead Graph landed (ADR 0187 §3):
 // file one Brook-owned HITL Errand blocking the container, idempotent on (container,
 // foreign sha), and return the refusal once, on the call that files it. An already-filed
-// hold returns nil: the held bead stays pending, never failing toward a pause. It is the
-// one home of this land policy: Jinbe, Nami and the loop all call it; tests swap SpawnBlockingErrand.
+// foreign-land hold Errand returns nil: the held bead stays pending, never failing toward
+// a pause. It is the one home of this land policy and has no Serializer parameter: the
+// loop, Nami, Jinbe and the TUI's run-now all call it, and the guard is read and written
+// under the land lock (ADR 0450). A first, unlocked read returns at once when the hold
+// exists, so a held container's every-tick re-run takes no lock; only when none is found
+// does it take the land lock, read again (that read decides) and create, the create
+// carrying the land token. A land-lock timeout is returned as the filing error. It runs
+// no git and the lock is not reentrant: call it after every git and Forge read and outside
+// any WithLandLock closure. Tests swap SpawnBlockingErrand.
 func HoldForeign(cp Bead, foreign *git.ForeignLanding) error {
+	return holdForeign(cp, foreign)
+}
+
+// holdFiled is whether an open blocking Errand of the container already carries key.
+func holdFiled(containerID, key string) (bool, error) {
+	_, found, err := OpenErrandWithKey(containerID, key)
+	return found, err
+}
+
+// holdForeign is the one home of the policy and of the land lock: an unlocked read, then
+// under the land lock the create, whose own read decides.
+func holdForeign(cp Bead, foreign *git.ForeignLanding) error {
+	key := "Foreign: " + foreign.Sha + "\n"
+	held, err := holdFiled(cp.ID, key)
+	if err != nil || held {
+		return err
+	}
+	if betweenHoldReads != nil {
+		betweenHoldReads()
+	}
+	return WithLandLock(func(land Serializer) error {
+		return fileHold(cp, foreign, key, land)
+	})
+}
+
+func fileHold(cp Bead, foreign *git.ForeignLanding, key string, land Serializer) error {
 	where, probe := "Mainline", "mugicrew probe foreign"
 	if c := ContextOf(cp); RepoStampOf(cp) != "" && c != "" {
 		where, probe = "Mainline of context "+c, "mugicrew probe foreign --context "+c
@@ -1088,7 +1208,7 @@ func HoldForeign(cp Bead, foreign *git.ForeignLanding) error {
 				"`" + probe + "` may be run first to confirm the foreign land.",
 			Ask: "will you run the rename, the branch re-cuts and the loop restart after this Errand closes?",
 		}}, "")
-	_, created, err := SpawnBlockingErrand(cp.ID, "Foreign: "+foreign.Sha+"\n", cp.Title+": mainline holds a foreign land of this bead", body, "")
+	_, created, err := SpawnBlockingErrand(cp.ID, key, cp.Title+": mainline holds a foreign land of this bead", body, "", land)
 	if err != nil {
 		return err
 	}
@@ -1128,6 +1248,8 @@ func Anchor(s AnchorSeams, r git.Repo, specID, trailer string) (string, error) {
 		if r != "" {
 			tip = func() (string, error) { return s.RepoFetch(r) }
 		}
+	} else if name == git.LandStrategyPush { // the helper-free fetch; no answer proceeds on local main
+		tip = func() (string, error) { return r.FetchMainlineAt(name) }
 	}
 	return pinAnchor(s, r, tip, specID, trailer)
 }
@@ -1158,15 +1280,15 @@ func pinAnchor(s AnchorSeams, r git.Repo, tip func() (string, error), specID, tr
 	return sha, err
 }
 
-// SetLineIfUnset appends line to the bead's body through update (bd.Update's shape,
-// so callers keep their seam) unless body already carries a key line: the one
-// set-if-unset body pin writer. It returns the body as it now stands.
-func SetLineIfUnset(update func(id string, args []string) error, id, body, key, line string) (string, error) {
+// SetLineIfUnset appends line to the bead's body through SetDescription under s: it appends line
+// unless body already carries a key line, writes only then, and returns the body as it
+// now stands. It reaches only bd.Core.
+func SetLineIfUnset(id, body, key, line string, s Serializer) (string, error) {
 	next, ok := withLineIfUnset(body, key, line)
 	if !ok {
 		return body, nil
 	}
-	return next, update(id, []string{"--description", next})
+	return next, SetDescription(id, next, s)
 }
 
 // withLineIfUnset is body with line appended, and true, unless body already carries a
@@ -1252,43 +1374,26 @@ func RemoveBodyLine(body, prefix string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+// NoAnswerPrefix and NoAnswerLine are the Landing body marker Jinbe writes while its
+// remote gives no answer; Jinbe, the TUI and Doctor all read it from here.
+const (
+	NoAnswerPrefix = "No answer: "
+	NoAnswerLine   = "No answer: logged"
+)
+
 // HasBodyLine is whether the body holds line as a whole line, wherever it sits.
 func HasBodyLine(body, line string) bool {
 	return strings.Contains("\n"+body+"\n", "\n"+line+"\n")
 }
 
-// EditBody re-reads the bead through show and writes edit of its current body through
-// update: for a write that must not undo what earlier arms of the tick wrote to a body
-// the caller holds stale.
-func EditBody(show func(string) (Bead, error), update func(id string, args []string) error, id string, edit func(body string) string) error {
-	b, err := show(id)
+// EditBodyUnder reads id through Show and writes edit of its current body through
+// SetDescription under s: reaching only the core.
+func EditBodyUnder(id string, edit func(body string) string, s Serializer) error {
+	b, err := Show(id)
 	if err != nil {
 		return err
 	}
-	return update(id, []string{"--description", edit(b.Description)})
-}
-
-// kindsSQL is every bead's kind label. One query reads the kind of beads no list holds
-// (the Logs f filter names closed history, ADR 0232).
-const kindsSQL = "SELECT issue_id, label FROM labels WHERE label LIKE 'kind:%'"
-
-// Kinds maps every bead id to its kind, read with one bd sql over the labels table.
-func Kinds() (map[string]contract.Kind, error) {
-	out, err := run("sql", "--csv", kindsSQL)
-	if err != nil {
-		return nil, fmt.Errorf("bd: read kinds: %w", err)
-	}
-	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
-	if err != nil {
-		return nil, fmt.Errorf("bd: read kinds: %w", err)
-	}
-	ks := make(map[string]contract.Kind, len(rows))
-	for _, r := range rows[min(1, len(rows)):] { // skip the header
-		if len(r) == 2 {
-			ks[r[0]] = contract.Kind(strings.TrimPrefix(r[1], "kind:"))
-		}
-	}
-	return ks, nil
+	return SetDescription(id, edit(b.Description), s)
 }
 
 // RunIn is one bd call from dir, the choke point for verbs outside this package

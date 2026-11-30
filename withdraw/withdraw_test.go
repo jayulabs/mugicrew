@@ -2,13 +2,12 @@ package withdraw
 
 import (
 	"errors"
-	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
@@ -21,31 +20,104 @@ type closeCall struct {
 	reason string
 }
 
-var (
-	cas    []string // the CAS claims and their reverts, in order
-	casErr map[string]error
-)
-
-// graph stubs the snapshot and the close, and returns what was closed.
-func graph(t *testing.T, bs ...bd.Bead) *[]closeCall {
+// seeded installs a per-test bdtest fake holding bs as bd's core, and stubs the non-bd seams
+// (takeInventory, required) as graph does. The real liveness holds run under a per-test
+// BEADS_DIR. The tests read what the fake holds afterwards.
+func seeded(t *testing.T, bs ...bd.Bead) *bdtest.Fake {
 	t.Helper()
-	var calls []closeCall
-	ol, oc, oc2, ou, oi := listAll, forceClose, casClaim, unclaim, takeInventory
-	t.Cleanup(func() { listAll, forceClose, casClaim, unclaim, takeInventory = ol, oc, oc2, ou, oi })
+	f := bdtest.New(t, bs...)
+	stubSeams(t)
+	return f
+}
+
+// stubSeams stubs the non-bd seams (takeInventory, required) and points the real liveness
+// holds at a per-test BEADS_DIR.
+func stubSeams(t *testing.T) {
+	t.Helper()
+	oi, oq := takeInventory, required
+	t.Cleanup(func() { takeInventory, required = oi, oq })
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) { return Inventory{}, nil }
-	t.Setenv("BEADS_DIR", t.TempDir()) // the real liveness holds
-	casClaim = func(id string) error { cas = append(cas, "claim "+id); return casErr[id] }
-	unclaim = func(id string) error { cas = append(cas, "unclaim "+id); return nil }
-	cas, casErr = nil, map[string]error{}
-	listAll = func() ([]bd.Bead, error) { return bs, nil }
-	oq := required
-	t.Cleanup(func() { required = oq })
 	required = func() bool { return false }
-	forceClose = func(ids []string, reason string) error {
-		calls = append(calls, closeCall{ids, reason})
-		return nil
+	t.Setenv("BEADS_DIR", t.TempDir()) // the real liveness holds
+}
+
+// closedIDs is the ids closed through f, in close order.
+func closedIDs(f *bdtest.Fake) []string { return bd.IDs(f.ClosedByRun()) }
+
+// closeBatches is each Close call through f as the ids it closed and the reason they carry,
+// in call order, so a test sees the batches a withdraw closed in.
+func closeBatches(f *bdtest.Fake) []closeCall {
+	var out []closeCall
+	for _, c := range f.Calls() {
+		if ids, ok := strings.CutPrefix(c, "Close "); ok {
+			batch := strings.Split(ids, ",")
+			out = append(out, closeCall{batch, f.Bead(batch[0]).CloseReason})
+		}
 	}
-	return &calls
+	return out
+}
+
+// closedWith is the ids closed through f with exactly reason, in close order.
+func closedWith(f *bdtest.Fake, reason string) []string {
+	var out []string
+	for _, b := range f.ClosedByRun() {
+		if b.CloseReason == reason {
+			out = append(out, b.ID)
+		}
+	}
+	return out
+}
+
+// claimCalls is the claim and unclaim calls f saw, in order, as "Claim s2" or "Unclaim s2".
+func claimCalls(f *bdtest.Fake) []string {
+	return slices.DeleteFunc(f.Calls(), func(c string) bool {
+		return !strings.HasPrefix(c, "Claim ") && !strings.HasPrefix(c, "Unclaim ")
+	})
+}
+
+// writeCalls is every call f saw that is no read: a verb that wrote nothing has none.
+func writeCalls(f *bdtest.Fake) []string {
+	return slices.DeleteFunc(f.Calls(), func(c string) bool {
+		verb, _, _ := strings.Cut(c, " ")
+		return slices.Contains([]string{"Show", "List", "Ready", "Edges", "Skeleton", "Comments", "SearchClosed", "GraphDir"}, verb)
+	})
+}
+
+// closeCore is f with its Close overridden: onClose runs first, and an error it returns is
+// Close's own (nothing closes); nil lets f close.
+type closeCore struct {
+	*bdtest.Fake
+	onClose func(ids []string, reason string) error
+}
+
+func (c closeCore) Close(ids []string, reason string, force bool) error {
+	if err := c.onClose(ids, reason); err != nil {
+		return err
+	}
+	return c.Fake.Close(ids, reason, force)
+}
+
+// onClose installs f behind a closeCore running hook on each Close.
+func onClose(t *testing.T, f *bdtest.Fake, hook func(ids []string, reason string) error) {
+	t.Helper()
+	t.Cleanup(bd.Use(closeCore{f, hook}))
+}
+
+// beforeAcquire wraps the acquire seam: hook runs with each id before liveness.Acquire takes it.
+func beforeAcquire(t *testing.T, hook func(id string)) {
+	t.Helper()
+	oa := acquire
+	t.Cleanup(func() { acquire = oa })
+	acquire = func(id string) (*liveness.Hold, error) { hook(id); return liveness.Acquire(id) }
+}
+
+// releasing is seeded for a test whose cancel releases a chain: bd's release reads Require
+// Initiatives from the cwd's repo, so it runs from a dir that has none.
+func releasing(t *testing.T, bs ...bd.Bead) *bdtest.Fake {
+	t.Helper()
+	f := seeded(t, bs...)
+	t.Chdir(t.TempDir())
+	return f
 }
 
 func b(id string, kind contract.Kind, parent string, blockedBy ...string) bd.Bead {
@@ -70,15 +142,15 @@ func busy(ids ...string) Opts {
 // A Checkpoint whose Spec is still open withdraws both, leaves first, head last;
 // the Initiative's other chain and the Initiative stay.
 func TestWithdrawClosesChain(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	res, err := Withdraw("cp", Opts{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"spec", "b1", "b2", "cp"}
-	if !slices.Equal(res.Closed, want) || len(*calls) != 1 || !slices.Equal((*calls)[0].ids, want) || (*calls)[0].reason != "withdrawn" {
-		t.Errorf("res %v calls %v", res, *calls)
+	if !slices.Equal(res.Closed, want) || !slices.Equal(closedWith(f, "withdrawn"), want) || len(closedIDs(f)) != len(want) {
+		t.Errorf("res %v closed %v", res, closedIDs(f))
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.done"}) {
 		t.Errorf("events = %v", got)
@@ -92,14 +164,16 @@ func TestWithdrawClosesChain(t *testing.T) {
 // Withdrawing an Initiative's last chain leaves it drained; cancel closes the
 // rest, Initiative last, with its reason, and logs on the Initiative.
 func TestCancelClosesMembersThenInitiative(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	if _, err := Cancel("in", Opts{Why: "why"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []closeCall{{[]string{"spec", "b1", "b2", "cp", "s2"}, "cancelled: in"}, {[]string{"in"}, "cancelled: why"}}
-	if !reflect.DeepEqual(*calls, want) {
-		t.Errorf("close = %v, want %v", *calls, want)
+	if got, want := closedWith(f, "cancelled: in"), []string{"spec", "b1", "b2", "cp", "s2"}; !slices.Equal(got, want) {
+		t.Errorf("members closed %v, want %v", got, want)
+	}
+	if got := closedWith(f, "cancelled: why"); !slices.Equal(got, []string{"in"}) || closedIDs(f)[5] != "in" {
+		t.Errorf("initiative closed %v in order %v", got, closedIDs(f))
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"cancel.done"}) {
 		t.Errorf("events = %v", got)
@@ -107,18 +181,19 @@ func TestCancelClosesMembersThenInitiative(t *testing.T) {
 }
 
 // Cancel with a released chain closes the rest and the Initiative, releases the
-// head through bd.ReleaseChain before the close, and records it on cancel.done.
+// head (clears its parent) before the close, and records it on cancel.done.
 func TestCancelReleasesChosenChain(t *testing.T) {
-	calls := graph(t, fixture()...)
-	rel := stubRelease(t)
+	f := releasing(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	res, err := Cancel("in", Opts{Why: "why", Release: []string{"cp"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"s2"}
-	if len(*calls) != 2 || !slices.Equal((*calls)[0].ids, want) || !slices.Equal((*calls)[1].ids, []string{"in"}) || !slices.Equal(*rel, []string{"cp"}) || !slices.Equal(res.Released, []string{"cp"}) {
-		t.Errorf("closed %v released %v res %v", *calls, *rel, res)
+	if got := closedIDs(f); !slices.Equal(got, []string{"s2", "in"}) || !slices.Equal(res.Released, []string{"cp"}) {
+		t.Errorf("closed %v res %v", got, res)
+	}
+	if cp := f.Bead("cp"); cp.Parent != "" || cp.Status != "open" {
+		t.Errorf("released head = parent %q status %q, want a parentless open bead", cp.Parent, cp.Status)
 	}
 	if got := (*evs)[len(*evs)-1]; got.Name != "cancel.done" || !slices.Equal(got.Attrs["released"].([]string), []string{"cp"}) {
 		t.Errorf("events = %v", *evs)
@@ -128,25 +203,21 @@ func TestCancelReleasesChosenChain(t *testing.T) {
 // A released chain ordered after a closing chain refuses and writes nothing.
 func TestCancelRefusesReleasedChainOrderedAfterClosing(t *testing.T) {
 	g := append(fixture(), b("s3", contract.KindSignal, "in", "s2"))
-	calls := graph(t, g...)
-	rel := stubRelease(t)
+	f := seeded(t, g...)
 	_, err := Cancel("in", Opts{Why: "why", Release: []string{"s3"}})
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != OrderedAfter || !slices.Equal(re.Refusals[0].Beads, []string{"s3"}) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 || len(*rel) != 0 {
-		t.Errorf("a refusal wrote: closed %v released %v", *calls, *rel)
+	if w := writeCalls(f); len(w) != 0 || f.Bead("s3").Parent != "in" {
+		t.Errorf("a refusal wrote: %v", w)
 	}
 }
 
 // Under Require Initiatives every unclosed member is locked with the reason and
 // a --release naming one refuses.
 func TestCancelLockedUnderRequire(t *testing.T) {
-	calls := graph(t, fixture()...)
-	rel := stubRelease(t)
-	or := required
-	t.Cleanup(func() { required = or })
+	f := seeded(t, fixture()...)
 	required = func() bool { return true }
 	p, err := plan("in", fixture(), Opts{})
 	if err != nil {
@@ -160,15 +231,14 @@ func TestCancelLockedUnderRequire(t *testing.T) {
 	if !errors.As(err, &re) || re.Refusals[0].Kind != ReleaseLocked || re.Refusals[0].Fix != bd.ReleaseRequiredWhy(bd.Bead{ID: "cp"}) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 || len(*rel) != 0 {
-		t.Errorf("a refusal wrote: closed %v released %v", *calls, *rel)
+	if w := writeCalls(f); len(w) != 0 {
+		t.Errorf("a refusal wrote: %v", w)
 	}
 }
 
 // --release names an unclosed member chain head of the Initiative, nothing else.
 func TestReleaseRejectsNonMember(t *testing.T) {
-	graph(t, fixture()...)
-	stubRelease(t)
+	seeded(t, fixture()...)
 	for _, h := range []string{"b1", "nope", "in"} {
 		if _, err := Cancel("in", Opts{Why: "why", Release: []string{h}}); err == nil || errors.As(err, new(*RefusedError)) {
 			t.Errorf("release %s: err = %v, want a plain error", h, err)
@@ -177,17 +247,6 @@ func TestReleaseRejectsNonMember(t *testing.T) {
 	if _, err := Withdraw("cp", Opts{Release: []string{"cp"}}); err == nil {
 		t.Error("withdraw accepted --release")
 	}
-}
-
-// stubRelease stubs bd.ReleaseChain and returns the heads released.
-func stubRelease(t *testing.T) *[]string {
-	t.Helper()
-	var got []string
-	or, oq := releaseChain, required
-	t.Cleanup(func() { releaseChain, required = or, oq })
-	releaseChain = func(h string) error { got = append(got, h); return nil }
-	required = func() bool { return false }
-	return &got
 }
 
 // A refusal writes nothing, names each blocker with its fix, and logs one
@@ -203,26 +262,28 @@ func TestRefusals(t *testing.T) {
 		{"in flight", busy("b2"), InFlight, []string{"b2"}},
 		{"ordered after", Opts{}, OrderedAfter, []string{"far"}},
 	} {
-		calls := graph(t, g...)
-		evs := eventlogtest.Capture(t)
-		_, err := Withdraw("cp", c.o)
-		var re *RefusedError
-		if !errors.As(err, &re) || re.Refusals[0].Kind != c.kind || !slices.Equal(re.Refusals[0].Beads, c.blamed) || re.Refusals[0].Fix == "" {
-			t.Fatalf("%s: err = %v", c.name, err)
-		}
-		if len(*calls) != 0 {
-			t.Errorf("%s: a refusal closed %v", c.name, *calls)
-		}
-		if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.refused"}) {
-			t.Errorf("%s: events = %v", c.name, got)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			f := seeded(t, g...)
+			evs := eventlogtest.Capture(t)
+			_, err := Withdraw("cp", c.o)
+			var re *RefusedError
+			if !errors.As(err, &re) || re.Refusals[0].Kind != c.kind || !slices.Equal(re.Refusals[0].Beads, c.blamed) || re.Refusals[0].Fix == "" {
+				t.Fatalf("err = %v", err)
+			}
+			if w := writeCalls(f); len(w) != 0 {
+				t.Errorf("a refusal wrote %v", w)
+			}
+			if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.refused"}) {
+				t.Errorf("events = %v", got)
+			}
+		})
 	}
 }
 
 // A Spec's not-yet-carried dependent refuses its withdrawal.
 func TestRefusesSpecDependent(t *testing.T) {
 	g := []bd.Bead{b("spec", contract.KindSpec, ""), b("dep", contract.KindSignal, "", "spec")}
-	graph(t, g...)
+	seeded(t, g...)
 	if _, err := Withdraw("spec", Opts{}); !errors.As(err, new(*RefusedError)) {
 		t.Errorf("err = %v, want a refusal", err)
 	}
@@ -230,7 +291,7 @@ func TestRefusesSpecDependent(t *testing.T) {
 
 // Anything but a chain head is a plain error, nothing written, no event.
 func TestRejectsNonHead(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	for _, id := range []string{"b1", "spec", "in", "nope"} {
 		_, err := Withdraw(id, Opts{})
@@ -241,29 +302,29 @@ func TestRejectsNonHead(t *testing.T) {
 	if _, err := Cancel("cp", Opts{Why: "why"}); err == nil {
 		t.Error("cancel on a Checkpoint: want an error")
 	}
-	if len(*calls) != 0 || len(*evs) != 0 {
-		t.Errorf("wrote %v, events %v", *calls, eventlogtest.Names(*evs))
+	if w := writeCalls(f); len(w) != 0 || len(*evs) != 0 {
+		t.Errorf("wrote %v, events %v", w, eventlogtest.Names(*evs))
 	}
 }
 
 // PlanOf is read-only: it reports refusals and records nothing.
 func TestPlanWritesNothing(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	p, err := PlanOf("cp", busy("b1"))
 	if err != nil || p.Kind != KindWithdraw || len(p.Refusals) != 1 {
 		t.Fatalf("plan = %+v, %v", p, err)
 	}
-	if len(*calls) != 0 || len(*evs) != 0 {
-		t.Errorf("wrote %v, events %v", *calls, eventlogtest.Names(*evs))
+	if w := writeCalls(f); len(w) != 0 || len(*evs) != 0 {
+		t.Errorf("wrote %v, events %v", w, eventlogtest.Names(*evs))
 	}
 }
 
 // A failed close is withdraw.failed on the head, step close, and returns the error.
 func TestCloseFailure(t *testing.T) {
-	graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	boom := errors.New("boom")
-	forceClose = func([]string, string) error { return boom }
+	onClose(t, f, func([]string, string) error { return boom })
 	evs := eventlogtest.Capture(t)
 	if _, err := Withdraw("cp", Opts{}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
@@ -274,8 +335,8 @@ func TestCloseFailure(t *testing.T) {
 }
 
 func TestReadFailure(t *testing.T) {
-	graph(t)
-	listAll = func() ([]bd.Bead, error) { return nil, errors.New("down") }
+	f := seeded(t)
+	f.FailOn("List", "*", errors.New("down"))
 	evs := eventlogtest.Capture(t)
 	if _, err := Cancel("in", Opts{Why: "why"}); err == nil {
 		t.Fatal("want an error")
@@ -287,7 +348,7 @@ func TestReadFailure(t *testing.T) {
 
 // A hold on a set member refuses as in flight on that bead and writes nothing.
 func TestHeldMemberRefuses(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	h, err := liveness.Acquire("b2")
 	if err != nil {
 		t.Fatal(err)
@@ -299,8 +360,8 @@ func TestHeldMemberRefuses(t *testing.T) {
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || !slices.Equal(re.Refusals[0].Beads, []string{"b2"}) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 || len(cas) != 0 {
-		t.Errorf("wrote %v, cas %v", *calls, cas)
+	if w := writeCalls(f); len(w) != 0 {
+		t.Errorf("wrote %v", w)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.refused"}) {
 		t.Errorf("events = %v", got)
@@ -322,8 +383,8 @@ func free(t *testing.T, ids ...string) {
 
 // While the verb is closing, a claim's Acquire on a set member fails; after, it succeeds.
 func TestFenceHoldsDuringClose(t *testing.T) {
-	graph(t, fixture()...)
-	forceClose = func(ids []string, _ string) error {
+	f := seeded(t, fixture()...)
+	onClose(t, f, func(ids []string, _ string) error {
 		for _, id := range ids {
 			if h, err := liveness.Acquire(id); err == nil {
 				h.Release()
@@ -331,27 +392,32 @@ func TestFenceHoldsDuringClose(t *testing.T) {
 			}
 		}
 		return nil
-	}
+	})
 	if _, err := Withdraw("cp", Opts{}); err != nil {
 		t.Fatal(err)
 	}
 	free(t, "spec", "b1", "b2", "cp")
 }
 
-// A CAS mismatch on the second HITL bead reverts the first to open and refuses.
+// A CAS mismatch on the second HITL bead reverts the first to open and refuses. The mismatch
+// is "in" turning up this actor's in_progress between the plan read and its claim.
 func TestCASMismatchReverts(t *testing.T) {
-	calls := graph(t, fixture()...)
-	casErr["in"] = fmt.Errorf("status mismatch: %w", bd.ErrClaimedSince)
+	f := seeded(t, fixture()...)
+	beforeAcquire(t, func(id string) {
+		if id == "in" {
+			f.Seed(bdtest.Claimed(b("in", contract.KindInitiative, "")))
+		}
+	})
 	_, err := Cancel("in", Opts{Why: "why"})
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || !slices.Equal(re.Refusals[0].Beads, []string{"in"}) {
 		t.Fatalf("err = %v", err)
 	}
-	if got := strings.Join(cas, ","); got != "claim s2,claim in,unclaim s2" {
-		t.Errorf("cas = %s", got)
+	if got := claimCalls(f); !slices.Equal(got, []string{"Claim s2", "Claim in", "Unclaim s2"}) {
+		t.Errorf("claims = %v", got)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if s2 := f.Bead("s2"); s2.Status != "open" || s2.Assignee != "" || len(closedIDs(f)) != 0 {
+		t.Errorf("s2 = %s/%q, closed %v", s2.Status, s2.Assignee, closedIDs(f))
 	}
 	free(t, "spec", "b1", "b2", "cp", "s2", "in")
 }
@@ -359,9 +425,9 @@ func TestCASMismatchReverts(t *testing.T) {
 // A CAS failure that is no mismatch (bd itself broke) is withdraw.failed step
 // fence, not an in-flight refusal; the claims taken so far revert.
 func TestCASFaultFailsFence(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
-	casErr["in"] = errors.New("dolt down")
+	f.FailOn("Claim", "in", errors.New("dolt down"))
 	_, err := Cancel("in", Opts{Why: "why"})
 	if err == nil || errors.As(err, new(*RefusedError)) {
 		t.Fatalf("err = %v", err)
@@ -369,69 +435,61 @@ func TestCASFaultFailsFence(t *testing.T) {
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"cancel.failed"}) || (*evs)[0].Attrs["step"] != "fence" {
 		t.Errorf("events = %v", got)
 	}
-	if got := strings.Join(cas, ","); got != "claim s2,claim in,unclaim s2" || len(*calls) != 0 {
-		t.Errorf("cas = %s, closed %v", got, *calls)
+	if got := claimCalls(f); !slices.Equal(got, []string{"Claim s2", "Claim in", "Unclaim s2"}) || len(closedIDs(f)) != 0 {
+		t.Errorf("claims = %v, closed %v", got, closedIDs(f))
 	}
 }
 
 // A close that failed after closing a HITL bead must not unclaim it: bd unclaim
 // resets status to open.
 func TestCloseFailureSparesClosedHITL(t *testing.T) {
-	graph(t, fixture()...)
-	base := listAll
-	n := 0
-	listAll = func() ([]bd.Bead, error) {
-		g, _ := base()
-		g = slices.Clone(g)
-		if n++; n > 2 { // plan, re-plan; then the reads after the failed close
-			for i := range g {
-				if g[i].ID == "s2" {
-					g[i].Status = "closed"
-				}
-			}
-		}
-		return g, nil
-	}
-	forceClose = func([]string, string) error { return errors.New("boom") }
+	f := seeded(t, fixture()...)
+	onClose(t, f, func([]string, string) error {
+		f.Mutate("s2", func(x *bd.Bead) { x.Status = "closed" })
+		return errors.New("boom")
+	})
 	if _, err := Cancel("in", Opts{Why: "why"}); err == nil {
 		t.Fatal("want an error")
 	}
-	if got := strings.Join(cas, ","); got != "claim s2,claim in,unclaim in" {
-		t.Errorf("cas = %s", got)
+	if got := claimCalls(f); !slices.Equal(got, []string{"Claim s2", "Claim in", "Unclaim in"}) {
+		t.Errorf("claims = %v", got)
+	}
+	if s2, in := f.Bead("s2"), f.Bead("in"); s2.Status != "closed" || in.Status != "open" {
+		t.Errorf("s2 %s, in %s", s2.Status, in.Status)
 	}
 }
 
 // A failed close reverts the CAS claims and frees the holds, step close.
 func TestCloseFailureReverts(t *testing.T) {
-	graph(t, fixture()...)
-	forceClose = func([]string, string) error { return errors.New("boom") }
+	f := seeded(t, fixture()...)
+	onClose(t, f, func([]string, string) error { return errors.New("boom") })
 	if _, err := Cancel("in", Opts{Why: "why"}); err == nil {
 		t.Fatal("want an error")
 	}
-	if got := strings.Join(cas, ","); got != "claim s2,claim in,unclaim s2,unclaim in" {
-		t.Errorf("cas = %s", got)
+	if got := claimCalls(f); !slices.Equal(got, []string{"Claim s2", "Claim in", "Unclaim s2", "Unclaim in"}) {
+		t.Errorf("claims = %v", got)
+	}
+	if s2, in := f.Bead("s2"), f.Bead("in"); s2.Status != "open" || in.Status != "open" {
+		t.Errorf("s2 %s, in %s", s2.Status, in.Status)
 	}
 	free(t, "spec", "b1", "b2", "cp", "s2", "in")
 }
 
 // A refusal found only on the re-read under the fence reverts and frees too.
 func TestRefusalUnderFence(t *testing.T) {
-	calls := graph(t, fixture()...)
-	n := 0
-	base := listAll
-	listAll = func() ([]bd.Bead, error) {
-		n++
-		g, _ := base()
-		if n >= 2 {
-			g = append(slices.Clone(g), b("far", contract.KindSignal, "", "b1"))
+	f := seeded(t, fixture()...)
+	seen := false
+	beforeAcquire(t, func(string) {
+		if !seen { // the blocker appears between the plan read and the re-read
+			seen = true
+			f.Seed(b("far", contract.KindSignal, "", "b1"))
 		}
-		return g, nil
-	}
+	})
 	if _, err := Cancel("in", Opts{Why: "why"}); !errors.As(err, new(*RefusedError)) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 || !strings.Contains(strings.Join(cas, ","), "unclaim s2") {
-		t.Errorf("closed %v, cas %v", *calls, cas)
+	if got := claimCalls(f); len(closedIDs(f)) != 0 || !slices.Contains(got, "Unclaim s2") {
+		t.Errorf("closed %v, claims %v", closedIDs(f), got)
 	}
 	free(t, "spec", "b1", "b2", "cp", "s2", "in")
 }
@@ -440,7 +498,7 @@ func TestRefusalUnderFence(t *testing.T) {
 // logs nothing; with Discard the close goes ahead. A lossless chain needs no flag.
 func TestDiscardGate(t *testing.T) {
 	lossy := Inventory{Beads: []BeadLeftovers{{ID: "b1", Branch: "effort/b1", Unintegrated: 2}}}
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	evs := eventlogtest.Capture(t)
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) { return lossy, nil }
 	_, err := Withdraw("cp", Opts{})
@@ -448,11 +506,11 @@ func TestDiscardGate(t *testing.T) {
 	if !errors.As(err, &de) || !strings.Contains(err.Error(), "effort/b1") || !strings.Contains(err.Error(), "--discard") {
 		t.Fatalf("err = %v, want a discard-required error naming the inventory", err)
 	}
-	if len(*calls) != 0 || len(*evs) != 0 {
-		t.Errorf("wrote %v, events %v", *calls, eventlogtest.Names(*evs))
+	if len(closedIDs(f)) != 0 || len(*evs) != 0 {
+		t.Errorf("closed %v, events %v", closedIDs(f), eventlogtest.Names(*evs))
 	}
-	if _, err := Withdraw("cp", Opts{Discard: true}); err != nil || len(*calls) != 1 {
-		t.Errorf("with Discard: err = %v, calls %v", err, *calls)
+	if _, err := Withdraw("cp", Opts{Discard: true}); err != nil || !slices.Equal(closedWith(f, "withdrawn"), []string{"spec", "b1", "b2", "cp"}) {
+		t.Errorf("with Discard: err = %v, closed %v", err, closedIDs(f))
 	}
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) { return Inventory{}, nil }
 	if _, err := Cancel("in", Opts{Why: "why"}); err != nil {
@@ -463,15 +521,15 @@ func TestDiscardGate(t *testing.T) {
 // A failed inventory read (a session table that can't be read) fails the verb with
 // nothing written; PlanOf carries the inventory.
 func TestInventoryFailureFailsTheVerb(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	boom := errors.New("tmux down")
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) { return Inventory{}, boom }
 	evs := eventlogtest.Capture(t)
 	if _, err := Withdraw("cp", Opts{Discard: true}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closedIDs(f)) != 0 {
+		t.Errorf("closed %v", closedIDs(f))
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.failed"}) || (*evs)[0].Attrs["step"] != "inventory" {
 		t.Errorf("events = %v", *evs)
@@ -490,7 +548,7 @@ func TestInventoryFailureFailsTheVerb(t *testing.T) {
 // A fence failure that is not contention (no lock dir) is a failed step fence, not an
 // in-flight refusal.
 func TestFenceNonContentionErrorFails(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	t.Setenv("BEADS_DIR", "")
 	evs := eventlogtest.Capture(t)
 	_, err := Withdraw("cp", Opts{})
@@ -500,20 +558,20 @@ func TestFenceNonContentionErrorFails(t *testing.T) {
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"withdraw.failed"}) || (*evs)[0].Attrs["step"] != "fence" {
 		t.Errorf("events = %v", *evs)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closedIDs(f)) != 0 {
+		t.Errorf("closed %v", closedIDs(f))
 	}
 }
 
 // Cleanup runs while the fence is still held (close → cleanup → release).
 func TestFenceHeldDuringCleanup(t *testing.T) {
-	graph(t, fixture()...)
+	seeded(t, fixture()...)
 	takeInventory = func([]bd.Bead, Opts) (Inventory, error) {
 		return Inventory{Beads: []BeadLeftovers{{ID: "b1", Drafts: []string{"d"}}}}, nil
 	}
 	od := dropDrafts
 	t.Cleanup(func() { dropDrafts = od })
-	dropDrafts = func(bd.Bead, ...any) error {
+	dropDrafts = func(bd.Bead, bd.Serializer, ...any) error {
 		if h, err := liveness.Acquire("b1"); err == nil {
 			h.Release()
 			t.Error("b1 acquirable during cleanup")
@@ -533,7 +591,7 @@ func TestStrategyErrorEmitsFailed(t *testing.T) {
 	strategyName = func() (string, error) { return "", errors.New("no config") }
 	rb := b("rb", contract.KindRollback, "")
 	rb.Description = "MR: !9"
-	graph(t, rb)
+	seeded(t, rb)
 	evs := eventlogtest.Capture(t)
 	if _, err := Withdraw("rb", Opts{}); err == nil {
 		t.Fatal("want an error")
@@ -546,15 +604,15 @@ func TestStrategyErrorEmitsFailed(t *testing.T) {
 // The in-flight test is re-read under the fence: an effort that started after the
 // first read refuses the verb.
 func TestInFlightRereadUnderFence(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	o := Opts{Reread: func() (func(bd.Bead) bool, error) { return busy("b2").InFlight, nil }}
 	_, err := Withdraw("cp", o)
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != InFlight || !slices.Equal(re.Refusals[0].Beads, []string{"b2"}) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closedIDs(f)) != 0 {
+		t.Errorf("closed %v", closedIDs(f))
 	}
 	free(t, "spec", "b1", "b2", "cp")
 }
@@ -575,14 +633,14 @@ func TestFencesApprovalByAutoApproveMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ap := b("ap", contract.KindApproval, "cp")
 			ap.Labels = tc.labels
-			graph(t, append(fixture(), ap)...)
+			f := seeded(t, append(fixture(), ap)...)
 			registry.SetAutoApprove(tc.on)
 			t.Cleanup(registry.ResetModeSnapshots)
 			if _, err := Withdraw("cp", Opts{}); err != nil {
 				t.Fatal(err)
 			}
-			if got := slices.Contains(cas, "claim ap"); got != tc.claimed {
-				t.Errorf("claimed ap = %v, want %v (cas %v)", got, tc.claimed, cas)
+			if got := slices.Contains(claimCalls(f), "Claim ap"); got != tc.claimed {
+				t.Errorf("claimed ap = %v, want %v (claims %v)", got, tc.claimed, claimCalls(f))
 			}
 		})
 	}
@@ -611,8 +669,7 @@ func TestCancelWithdrawsMemberErrandAndReleasesOne(t *testing.T) {
 		b("tk", contract.KindErrand, "in"),
 		b("keep", contract.KindErrand, "in", "b2"),
 	)
-	calls := graph(t, g...)
-	rel := stubRelease(t)
+	f := releasing(t, g...)
 	p, err := plan("in", g, Opts{Release: []string{"keep"}})
 	if err != nil || len(p.Refusals) != 0 || len(p.Errands) != 2 || len(p.Locked) != 0 {
 		t.Fatalf("plan = %+v, %v", p, err)
@@ -620,9 +677,17 @@ func TestCancelWithdrawsMemberErrandAndReleasesOne(t *testing.T) {
 	if _, err := Cancel("in", Opts{Why: "why", Release: []string{"keep"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 3 || !slices.Equal((*calls)[0].ids, []string{"tk"}) || (*calls)[0].reason != "withdrawn: in" || (*calls)[1].reason != "cancelled: in" ||
-		(*calls)[2].reason != "cancelled: why" || !slices.Equal((*calls)[2].ids, []string{"in"}) || slices.Contains((*calls)[1].ids, "keep") || !slices.Equal(*rel, []string{"keep"}) {
-		t.Errorf("calls = %v released %v", *calls, *rel)
+	if got := closedWith(f, "withdrawn: in"); !slices.Equal(got, []string{"tk"}) || closedIDs(f)[0] != "tk" {
+		t.Errorf("errands closed %v in order %v", got, closedIDs(f))
+	}
+	if got := closedWith(f, "cancelled: in"); slices.Contains(got, "keep") || !slices.Contains(got, "cp") {
+		t.Errorf("members closed %v", got)
+	}
+	if got := closedWith(f, "cancelled: why"); !slices.Equal(got, []string{"in"}) || closedIDs(f)[len(closedIDs(f))-1] != "in" {
+		t.Errorf("initiative closed %v in order %v", got, closedIDs(f))
+	}
+	if keep := f.Bead("keep"); keep.Parent != "" || keep.Status != "open" {
+		t.Errorf("released errand = parent %q status %q", keep.Parent, keep.Status)
 	}
 }
 
@@ -630,7 +695,7 @@ func TestCancelWithdrawsMemberErrandAndReleasesOne(t *testing.T) {
 // Checkpoint stays locked.
 func TestCancelErrandNotLockedUnderRequire(t *testing.T) {
 	g := append(fixture(), b("tk", contract.KindErrand, "in"))
-	graph(t, g...)
+	seeded(t, g...)
 	required = func() bool { return true }
 	p, err := plan("in", g, Opts{Release: []string{"tk"}})
 	if err != nil || len(p.Refusals) != 0 || !slices.Equal(p.Released, []string{"tk"}) {
@@ -649,8 +714,7 @@ func TestCancelErrandNotLockedUnderRequire(t *testing.T) {
 // A kept-outside Errand ordered after a member is not in the set: the cancel refuses.
 func TestCancelRefusesKeptOutsideErrand(t *testing.T) {
 	g := append(fixture(), b("out", contract.KindErrand, "", "b2"))
-	graph(t, g...)
-	stubRelease(t)
+	seeded(t, g...)
 	_, err := Cancel("in", Opts{Why: "why"})
 	var re *RefusedError
 	if !errors.As(err, &re) || re.Refusals[0].Kind != OrderedAfter || !slices.Equal(re.Refusals[0].Beads, []string{"out"}) {
@@ -660,13 +724,13 @@ func TestCancelRefusesKeptOutsideErrand(t *testing.T) {
 
 // A cancel with a blank or whitespace-only why is refused and closes nothing.
 func TestCancelRefusesBlankWhy(t *testing.T) {
-	calls := graph(t, fixture()...)
+	f := seeded(t, fixture()...)
 	for _, why := range []string{"", "  \t\n"} {
 		if _, err := Cancel("in", Opts{Why: why}); err == nil || !strings.Contains(err.Error(), "why") {
 			t.Errorf("Cancel why %q = %v, want a why error", why, err)
 		}
 	}
-	if len(*calls) != 0 {
-		t.Errorf("closed %v", *calls)
+	if len(closedIDs(f)) != 0 {
+		t.Errorf("closed %v", closedIDs(f))
 	}
 }

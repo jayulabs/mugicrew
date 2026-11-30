@@ -64,9 +64,9 @@ func TestLogsGolden(t *testing.T) {
 	}
 	text := strings.Join(got, "\n") + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/logs.golden", []byte(text), 0o644)
+		os.WriteFile(golden("logs.golden"), []byte(text), 0o644)
 	}
-	want, err := os.ReadFile("testdata/logs.golden")
+	want, err := os.ReadFile(golden("logs.golden"))
 	if err != nil {
 		t.Fatal(err)
 	}

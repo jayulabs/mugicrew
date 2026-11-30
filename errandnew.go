@@ -9,9 +9,6 @@ import (
 	"jayulabs.org/mugicrew/bd"
 )
 
-// newErrand is the bd leg of `errand new`; a var so tests fake it.
-var newErrand = bd.NewErrand
-
 // beadList is a repeatable string flag.
 type beadList []string
 
@@ -35,7 +32,7 @@ func runErrandNew(argv []string, w io.Writer) error {
 	if err := fs.Parse(argv); err != nil || fs.NArg() != 0 || *by == "" || *title == "" || *desc == "" {
 		return errors.New(usage)
 	}
-	id, line, err := newErrand(bd.ErrandFiling{Title: *title, Body: *desc, DraftedBy: *by, After: after, Before: before, Outside: *outside})
+	id, line, err := bd.NewErrand(bd.ErrandFiling{Serializer: bd.AcceptedRace("0459", "3: errand new placement"), Title: *title, Body: *desc, DraftedBy: *by, After: after, Before: before, Outside: *outside})
 	if err != nil {
 		return fmt.Errorf("errand new: %w", err)
 	}
@@ -49,16 +46,13 @@ func runRetiredTask([]string) error {
 	return errors.New("mugicrew task is retired: the kind is an Errand now; file one with mugicrew errand new --drafted-by <bead> --title T --description D")
 }
 
-// relabelLegacyTasks is the bd leg of `errand relabel`; a var so tests fake it.
-var relabelLegacyTasks = bd.RelabelLegacyTasks
-
 // runErrandRelabel is `mugicrew errand relabel`, the safe fix behind doctor's task
 // beads row (ADR 0355). It is internal: help does not list it.
 func runErrandRelabel(argv []string, w io.Writer) error {
 	if len(argv) != 0 {
 		return errors.New("usage: mugicrew errand relabel")
 	}
-	n, err := relabelLegacyTasks("")
+	n, err := bd.RelabelLegacyTasks()
 	if err != nil {
 		return fmt.Errorf("errand relabel: %w", err)
 	}

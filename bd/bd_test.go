@@ -14,6 +14,7 @@ import (
 
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 )
 
 // TestMain stubs the effort-ref read to none, so the drain checks stay hermetic
@@ -240,18 +241,47 @@ func TestReadyArgv(t *testing.T) {
 	}
 }
 
-// unmet ranks below not-built and above failing, and its note names the two fixes.
-func TestPausedUnmetRankAndNote(t *testing.T) {
+// unmet ranks below not-built and above failing.
+func TestPausedUnmetRank(t *testing.T) {
 	b := Bead{Labels: []string{"paused:failing", "paused:unmet", "paused:not-built"}}
 	if got, want := PausedCauses(b), []string{PausedNotBuilt, PausedUnmet, PausedFailing}; !slices.Equal(got, want) {
 		t.Errorf("PausedCauses = %q, want %q", got, want)
 	}
-	if n := PauseNote(b, PausedUnmet); !strings.Contains(n, "watched MR is closed or missing — reopen it and run-now, or withdraw the latch") {
-		t.Errorf("PauseNote = %q", n)
+}
+
+// The unmet pause line prints only the case the unmet:<case> label records, then the Watches value.
+func TestPausedUnmetNote(t *testing.T) {
+	const mrW, drW = "Watches: mr gitlab.com/grp/sub/proj!7\n\ntitle", "Watches: mr gitlab.com/grp/sub/proj!7 deployed:prod\nEnvironment: 12\n\ntitle"
+	mrWords := "watched MR is closed or missing — reopen it and run-now, or withdraw the latch"
+	envWords := "environment gone — withdraw and re-file"
+	lcWords := "landed commit unnameable — withdraw"
+	for _, tc := range []struct {
+		name, desc string
+		labels     []string
+		want       string
+		absent     []string
+	}{
+		{"mr", drW, []string{"paused:unmet", "unmet:mr"}, "unmet (" + mrWords + "): mr gitlab.com/grp/sub/proj!7 deployed:prod", []string{envWords, lcWords}},
+		{"environment", drW, []string{"paused:unmet", "unmet:environment"}, "unmet (" + envWords + "): mr gitlab.com/grp/sub/proj!7 deployed:prod", []string{mrWords, lcWords}},
+		{"landed-commit", drW, []string{"paused:unmet", "unmet:landed-commit"}, "unmet (" + lcWords + "): mr gitlab.com/grp/sub/proj!7 deployed:prod", []string{mrWords, envWords}},
+		{"no label, no condition", mrW, []string{"paused:unmet"}, "unmet (" + mrWords + "): mr gitlab.com/grp/sub/proj!7", []string{envWords, lcWords}},
+		{"no label, deploy-reach", drW, []string{"paused:unmet"}, "unmet (" + mrWords + "; " + envWords + "; " + lcWords + "): mr gitlab.com/grp/sub/proj!7 deployed:prod", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := PauseNote(Bead{Description: tc.desc, Labels: tc.labels}, PausedUnmet)
+			if n != tc.want {
+				t.Errorf("PauseNote = %q, want %q", n, tc.want)
+			}
+			for _, w := range tc.absent {
+				if strings.Contains(n, w) {
+					t.Errorf("PauseNote = %q has %q", n, w)
+				}
+			}
+		})
 	}
-	b.Description = "Watches: mr gitlab.com/grp/sub/proj!7\n\ntitle"
-	if n := PauseNote(b, PausedUnmet); !strings.HasSuffix(n, ": mr gitlab.com/grp/sub/proj!7") {
-		t.Errorf("PauseNote = %q, want it to name the MR", n)
+	// An unmet:* label without paused:unmet prints nothing: the line only renders for a pause cause.
+	if got := PausedCauses(Bead{Labels: []string{"unmet:mr"}}); got != nil {
+		t.Errorf("PausedCauses = %q, want none", got)
 	}
 }
 
@@ -440,7 +470,7 @@ func TestNewRollbackArgs(t *testing.T) {
 	}
 	want := [][]string{
 		{"create", "--type", "task", "--labels", "kind:rollback", "--no-inherit-labels",
-			"--title", "Roll back X", "--description", "broke prod", "--silent", "--deps", "related:ws-cp"},
+			"--deps", "related:ws-cp", "--title", "Roll back X", "--description", "broke prod", "--silent"},
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Errorf("argv = %v\nwant %v", calls, want)
@@ -892,23 +922,6 @@ func TestRefsAcrossReadsCheckpointTipsPerRepo(t *testing.T) {
 	}
 }
 
-// SetLineIfUnset appends the line when its key is absent and makes no write when
-// the body already carries the key.
-func TestSetLineIfUnset(t *testing.T) {
-	var got []string
-	update := func(id string, args []string) error { got = append(got, id+" "+strings.Join(args, "|")); return nil }
-	if _, err := SetLineIfUnset(update, "x", "title\n", "Anchor:", "Anchor: abc"); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"x --description|title\nAnchor: abc\n"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("absent: writes = %q, want %q", got, want)
-	}
-	got = nil
-	if _, err := SetLineIfUnset(update, "x", "title\nAnchor: old\n", "Anchor:", "Anchor: new"); err != nil || got != nil {
-		t.Errorf("present: err %v writes %q, want none", err, got)
-	}
-}
-
 // The Initiative constructor carries the ref in its one create.
 func TestNewInitiativeCarriesRef(t *testing.T) {
 	var got []string
@@ -967,23 +980,6 @@ func TestLatchOfIgnoresClosedAndOtherKinds(t *testing.T) {
 	}
 	if _, ok, _ := LatchOf("jira-latch-ABC-1"); ok {
 		t.Error("a kind:signal bead counted as the latch")
-	}
-}
-
-// A nested container's foreign-land hold names whose mainline holds it; a Workspace one doesn't.
-func TestHoldForeignNamesTheNestedContext(t *testing.T) {
-	o := SpawnBlockingErrand
-	t.Cleanup(func() { SpawnBlockingErrand = o })
-	var body string
-	SpawnBlockingErrand = func(_, _, _, b, _ string) (string, bool, error) { body = b; return "t", true, nil }
-	f := &git.ForeignLanding{Trailer: "Checkpoint: x", Ours: "a", Theirs: "b", Sha: "f00d"}
-	HoldForeign(Bead{ID: "cp", Labels: []string{"context:kid", "repo:kid"}}, f)
-	if !strings.HasPrefix(body, `Mainline of context kid holds "Checkpoint: x"`) {
-		t.Errorf("nested body = %q", body)
-	}
-	HoldForeign(Bead{ID: "cp"}, f)
-	if !strings.HasPrefix(body, `Mainline holds "Checkpoint: x"`) {
-		t.Errorf("workspace body = %q", body)
 	}
 }
 
@@ -1058,145 +1054,6 @@ func TestSearchClosedFiltersRemainingWordsAndFetchesByID(t *testing.T) {
 	}
 	if c := calls[1]; c[0] != "list" || !slices.Contains(c, "--all") || !slices.Contains(c, "mc-1") || slices.Contains(c, "--brief") {
 		t.Errorf("fetch call = %v", c)
-	}
-}
-
-// The default id set is one bd sql call over bd's own tables (flat UNION, no CTE).
-func TestDefaultIDsIsOneFlatUnionQuery(t *testing.T) {
-	orun := run
-	t.Cleanup(func() { run = orun })
-	var calls [][]string
-	run = func(args ...string) (string, error) { calls = append(calls, args); return "id\nmc-1\nmc-2.1", nil }
-	got, err := DefaultIDs()
-	if err != nil || !slices.Equal(got, []string{"mc-1", "mc-2.1"}) {
-		t.Fatalf("got %v, %v", got, err)
-	}
-	if len(calls) != 1 || calls[0][0] != "sql" || strings.Contains(calls[0][len(calls[0])-1], "with ") {
-		t.Errorf("calls = %v", calls)
-	}
-	for _, want := range []string{"depends_on_issue_id", "kind:landing", "'caused-by'", "kind:mr-watch", "kind:remnant"} {
-		if !strings.Contains(defaultIDsSQL, want) {
-			t.Errorf("sql lacks %q", want)
-		}
-	}
-}
-
-// fixtureIssue is one row of the default-set fixture store: the columns the
-// default-set rule reads, with closedAgo in hours.
-type fixtureIssue struct {
-	id, label, status, typ, reason, parent, causedBy string
-	closedAgo                                        int
-}
-
-// defaultSetFixture covers ADR 0232's default set and each of its edges.
-var defaultSetFixture = []fixtureIssue{
-	{id: "open-chart", label: "kind:chart", status: "open"},
-	{id: "open-chart.1", label: "kind:build", status: "closed", parent: "open-chart", closedAgo: 900},
-	{id: "open-cp", label: "kind:checkpoint", status: "open"},
-	{id: "open-cp.1", label: "kind:build", status: "closed", parent: "open-cp", closedAgo: 900},
-	{id: "open-cp.land", label: "kind:landing", status: "closed", reason: "landed: x", parent: "open-cp", closedAgo: 900},
-	{id: "open-init", label: "kind:initiative", status: "open"},
-	{id: "open-init.1", label: "kind:chart", status: "closed", parent: "open-init", closedAgo: 900},
-	{id: "open-errand", label: "kind:errand", status: "in_progress"},
-	{id: "old-closed", label: "kind:errand", status: "closed", closedAgo: 900},
-	{id: "closed-init", label: "kind:initiative", status: "closed", closedAgo: 900},
-	{id: "closed-init.1", label: "kind:build", status: "closed", parent: "closed-init", closedAgo: 900},
-	{id: "in-chart", label: "kind:chart", status: "closed", closedAgo: 23},
-	{id: "in-chart.1", label: "kind:build", status: "closed", parent: "in-chart", closedAgo: 900},
-	{id: "in-spec", label: "kind:spec", status: "closed", causedBy: "in-chart", closedAgo: 900},
-	{id: "out-chart", label: "kind:chart", status: "closed", closedAgo: 25},
-	{id: "out-chart.1", label: "kind:build", status: "closed", parent: "out-chart", closedAgo: 900},
-	{id: "out-spec", label: "kind:spec", status: "closed", causedBy: "out-chart", closedAgo: 900},
-	{id: "event-chart", label: "kind:chart", status: "closed", typ: "event", closedAgo: 1},
-	{id: "event-chart.1", label: "kind:build", status: "closed", parent: "event-chart", closedAgo: 900},
-	{id: "in-landing", label: "kind:landing", status: "closed", reason: "landed: y", parent: "old-cp", closedAgo: 23},
-	{id: "old-cp", label: "kind:checkpoint", status: "closed", closedAgo: 900},
-	{id: "out-landing", label: "kind:landing", status: "closed", reason: "landed: z", parent: "older-cp", closedAgo: 25},
-	{id: "older-cp", label: "kind:checkpoint", status: "closed", closedAgo: 900},
-	{id: "unlanded", label: "kind:landing", status: "closed", reason: "abandoned", parent: "unlanded-cp", closedAgo: 1},
-	{id: "unlanded-cp", label: "kind:checkpoint", status: "closed", closedAgo: 900},
-	{id: "swept-cp", label: "kind:checkpoint", status: "closed", closedAgo: 900},
-	{id: "swept-cp.w", label: "kind:mr-watch", status: "open", parent: "swept-cp"},
-	{id: "quiet-cp", label: "kind:checkpoint", status: "closed", closedAgo: 900},
-	{id: "quiet-cp.w", label: "kind:mr-watch", status: "closed", parent: "quiet-cp", closedAgo: 900},
-}
-
-// defaultSetOf is the default set computed client-side, from the rule in
-// docs/research/bd-read-paths-for-tui-default-and-on-demand-closed-sets.md §3.
-func defaultSetOf(rows []fixtureIssue) []string {
-	byID := map[string]fixtureIssue{}
-	for _, r := range rows {
-		byID[r.id] = r
-	}
-	// recent: a closed non-event Chart inside the 24 h window.
-	recent := func(r fixtureIssue) bool {
-		return r.status == "closed" && r.label == "kind:chart" && r.typ != "event" && r.closedAgo < 24
-	}
-	landed := func(r fixtureIssue) bool {
-		return r.status == "closed" && r.label == "kind:landing" && strings.HasPrefix(r.reason, "landed: ") && r.closedAgo < 24
-	}
-	set := map[string]bool{}
-	for _, r := range rows {
-		p, hasParent := byID[r.parent]
-		switch {
-		case r.status != "closed", // the open set
-			recent(r), landed(r),
-			r.label == "kind:initiative" && r.status == "closed",
-			hasParent && p.status != "closed" && slices.Contains([]string{"kind:chart", "kind:checkpoint", "kind:initiative"}, p.label),
-			hasParent && p.status == "closed" && p.label == "kind:initiative",
-			hasParent && recent(p),
-			r.label == "kind:mr-watch" && r.status != "closed", // the open Watch itself
-			r.causedBy != "" && recent(byID[r.causedBy]):
-			set[r.id] = true
-		}
-		if r.label == "kind:mr-watch" && r.status != "closed" && hasParent {
-			set[p.id] = true // a closed container that still owes replies
-		}
-		if landed(r) && hasParent && p.label == "kind:checkpoint" && p.status == "closed" {
-			set[p.id] = true
-		}
-	}
-	return slices.Sorted(maps.Keys(set))
-}
-
-// The default set's client-side computation keeps exactly the hand-listed ids:
-// each inside/outside-24h pair, the event Chart, the unlanded Landing and a
-// Landing's closed Checkpoint. No real Dolt runs under go test (bd's embedded
-// mode has no `bd sql`), so defaultIDsSQL itself is checked against this
-// reference only by hand on a live store (research note §3 measured 0 missing).
-func TestDefaultSetClientSideComputation(t *testing.T) {
-	want := []string{
-		"closed-init", "closed-init.1", "in-chart", "in-chart.1", "in-landing", "in-spec",
-		"old-cp", "open-chart", "open-chart.1", "open-cp", "open-cp.1", "open-cp.land",
-		"open-errand", "open-init", "open-init.1", "swept-cp", "swept-cp.w",
-	}
-	if got := defaultSetOf(defaultSetFixture); !slices.Equal(got, want) {
-		t.Errorf("default set\n got %v\nwant %v", got, want)
-	}
-}
-
-// A respin's lineage (closed Remnant, its landed Checkpoint, their Spec) is in the default set.
-func TestDefaultIDsSQLLoadsRespinLineage(t *testing.T) {
-	for _, want := range []string{
-		"d.type='caused-by' and c.status!='closed' and lc.label='kind:checkpoint' and r.status='closed' and lr.label='kind:remnant'",
-		"d2.type='related'",
-		"d3.type='caused-by'",
-	} {
-		if !strings.Contains(defaultIDsSQL, want) {
-			t.Errorf("sql lacks %q", want)
-		}
-	}
-}
-
-func TestKindsReadsLabelsTable(t *testing.T) {
-	old := run
-	t.Cleanup(func() { run = old })
-	run = func(args ...string) (string, error) {
-		return "issue_id,label\nmc-1,kind:build\nmc-1.2,kind:chart", nil
-	}
-	ks, err := Kinds()
-	if err != nil || ks["mc-1"] != contract.KindBuild || ks["mc-1.2"] != contract.KindChart || len(ks) != 2 {
-		t.Fatalf("Kinds = %v, %v", ks, err)
 	}
 }
 
@@ -1310,7 +1167,7 @@ func TestNewCheckup(t *testing.T) {
 	}
 	want := [][]string{
 		{"create", "--type", "task", "--labels", "kind:checkup,context:vendor,repo:vendor/x", "--no-inherit-labels",
-			"--title", "Repair Odd bead", "--description", "Target: ws-t (Odd bead)\n\nProblem: wrong edge", "--silent", "--deps", "related:ws-t"},
+			"--deps", "related:ws-t", "--title", "Repair Odd bead", "--description", "Target: ws-t (Odd bead)\n\nProblem: wrong edge", "--silent"},
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Errorf("argv = %v\nwant %v", calls, want)
@@ -1346,7 +1203,7 @@ func TestNewRetrospective(t *testing.T) {
 	}
 	want := [][]string{
 		{"create", "--type", "task", "--labels", "kind:discussion", "--no-inherit-labels",
-			"--title", "Retrospective Done spec", "--description", "A Robin retrospective on ws-t, started from the TUI.\nTarget: ws-t\nSpine: ws-t ws-x", "--silent", "--deps", "related:ws-t"},
+			"--deps", "related:ws-t", "--title", "Retrospective Done spec", "--description", "A Robin retrospective on ws-t, started from the TUI.\nTarget: ws-t\nSpine: ws-t ws-x", "--silent"},
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Errorf("argv = %v\nwant %v", calls, want)
@@ -1412,89 +1269,41 @@ func TestErrandChildrenPropagatesListError(t *testing.T) {
 	}
 }
 
-// The foreign-land Hold Errand body (Spec D8): lead, the Foreign: key line whole before
-// ## Steps, then the three steps with markers and the probe Check, and no Fix: line.
-func TestHoldForeignBodyCarriesSteps(t *testing.T) {
-	o := SpawnBlockingErrand
-	t.Cleanup(func() { SpawnBlockingErrand = o })
-	var body string
-	SpawnBlockingErrand = func(_, _, _, b, _ string) (string, bool, error) { body = b; return "t", true, nil }
-	f := &git.ForeignLanding{Trailer: "Checkpoint: x", Ours: "a", Theirs: "b", Sha: "f00d"}
-	HoldForeign(Bead{ID: "cp", Kind: "checkpoint"}, f)
-	lines := strings.Split(body, "\n")
-	idx := func(want string) int { return slices.Index(lines, want) }
-	key, steps := idx("Foreign: f00d"), idx("## Steps")
-	if !(key > 0 && steps > key && idx("Graph (theirs): b") > 0 && idx("Graph (ours): a") > 0) {
-		t.Fatalf("layout wrong (key %d steps %d) in %q", key, steps, body)
-	}
-	for _, want := range []string{
-		"1. Close the merge request",
-		"[irreversible]",
-		"Check: `mugicrew probe mr --branch checkpoint/cp` prints `none`.",
-		"Do: run `mugicrew loop stop`.",
-		"Ask: is the loop stopped?",
-		"Ask: will you run the rename, the branch re-cuts and the loop restart after this Errand closes?",
-		"`bd rename-prefix`",
-		"`mugicrew probe foreign`",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("body %q lacks %q", body, want)
+func TestNewLatchCreateArgvCarriesBlocksRefAndDraftedBy(t *testing.T) {
+	gittest.InScratchRepo(t)
+	file := func(draftedBy string, blocks ...string) []string {
+		var created []string
+		old := run
+		t.Cleanup(func() { run = old })
+		run = func(args ...string) (string, error) {
+			switch args[0] {
+			case "list":
+				return "[]", nil
+			case "create":
+				created = args
+				return "ws-new", nil
+			}
+			return "", errors.New("unexpected bd call " + strings.Join(args, " "))
 		}
+		id, found, err := NewLatch("t", "b", "jira-latch-ABC-1", draftedBy, blocks)
+		if err != nil || found || id != "ws-new" {
+			t.Fatalf("NewLatch = %q %v %v, want a fresh Latch", id, found, err)
+		}
+		return created
 	}
-	if strings.Contains(body, "Fix:") {
-		t.Errorf("body %q carries a Fix: line", body)
-	}
-}
-
-// A nested container's foreign-land body names its context on the probe foreign hint.
-func TestHoldForeignNestedHintsContext(t *testing.T) {
-	o := SpawnBlockingErrand
-	t.Cleanup(func() { SpawnBlockingErrand = o })
-	var body string
-	SpawnBlockingErrand = func(_, _, _, b, _ string) (string, bool, error) { body = b; return "t", true, nil }
-	f := &git.ForeignLanding{Trailer: "Checkpoint: x", Ours: "a", Theirs: "b", Sha: "f00d"}
-	HoldForeign(Bead{ID: "cp", Kind: "checkpoint", Labels: []string{"context:nest", "repo:nest"}}, f)
-	if !strings.Contains(body, "`mugicrew probe foreign --context nest`") {
-		t.Errorf("body %q lacks the --context hint", body)
-	}
-}
-
-func TestNewLatchArgsCarryBlocksRefAndDraftedBy(t *testing.T) {
-	args := newLatchArgs("t", "b", "jira-latch-ABC-1", "ws-me", []string{"ws-a", "ws-b"})
+	args := file("ws-me", "ws-a", "ws-b")
 	i := slices.Index(args, "--deps")
 	if i < 0 || args[i+1] != "blocks:ws-a,blocks:ws-b" {
 		t.Errorf("args = %v, want --deps blocks:ws-a,blocks:ws-b", args)
 	}
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"--external-ref jira-latch-ABC-1", "drafted-by:ws-me", "kind:latch", "--status deferred", "--no-inherit-labels"} {
+	for _, want := range []string{"--external-ref jira-latch-ABC-1", "drafted-by:ws-me", "kind:latch", "-s deferred", "--no-inherit-labels"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("args missing %q: %v", want, args)
 		}
 	}
-	if plain := strings.Join(newLatchArgs("t", "b", "r", "", []string{"ws-a"}), " "); strings.Contains(plain, "drafted-by") {
+	if plain := strings.Join(file("", "ws-a"), " "); strings.Contains(plain, "drafted-by") {
 		t.Errorf("no draftedBy still labelled: %s", plain)
-	}
-}
-
-// Spec D2: HoldForeign returns the refusal on the call that files the Errand and nil once it exists.
-func TestHoldForeignReturnsNilOnceAlreadyFiled(t *testing.T) {
-	o := SpawnBlockingErrand
-	t.Cleanup(func() { SpawnBlockingErrand = o })
-	created := true
-	SpawnBlockingErrand = func(_, _, _, _, raiser string) (string, bool, error) {
-		if raiser != "" {
-			t.Errorf("HoldForeign passed raiser %q, want none", raiser)
-		}
-		c := created
-		created = false
-		return "t", c, nil
-	}
-	f := &git.ForeignLanding{Trailer: "Checkpoint: x", Ours: "a", Theirs: "b", Sha: "f00d"}
-	if err := HoldForeign(Bead{ID: "cp"}, f); err != error(f) {
-		t.Fatalf("first call = %v, want the refusal", err)
-	}
-	if err := HoldForeign(Bead{ID: "cp"}, f); err != nil {
-		t.Fatalf("second call = %v, want nil", err)
 	}
 }
 
@@ -1543,5 +1352,59 @@ func TestBehindMainlineReportFrom(t *testing.T) {
 		if got := behindMainlineReportFrom(c.cs); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+// Under push the anchor pins the tip fetched from the remote's main (a second clone
+// advanced it) with no gitlab seam; with the remote gone it pins local main.
+func TestAnchorPushPinsFetchedTip(t *testing.T) {
+	g := func(dir string, a ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=t@e.com", "-c", "user.name=t"}, a...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", a, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	base := t.TempDir()
+	bare, ws, other := filepath.Join(base, "r.git"), filepath.Join(base, "ws"), filepath.Join(base, "other")
+	g(base, "init", "-q", "--bare", "-b", "main", bare)
+	g(base, "init", "-q", "-b", "main", ws)
+	g(ws, "commit", "--allow-empty", "-q", "-m", "init")
+	g(ws, "remote", "add", "origin", bare)
+	g(ws, "push", "-q", "origin", "main")
+	g(base, "clone", "-q", bare, other)
+	g(other, "commit", "--allow-empty", "-q", "-m", "ahead")
+	g(other, "push", "-q", "origin", "main")
+	want := g(other, "rev-parse", "HEAD")
+	t.Chdir(ws)
+
+	s, calls, body := anchorRig(git.LandStrategyPush, "b\n", git.ErrNotLanded)
+	sha, err := Anchor(s, "", "x", "Spec: x")
+	if err != nil || sha != want || *body != "b\nAnchor: "+want+"\n" || len(*calls) != 0 {
+		t.Fatalf("sha=%q err=%v body=%q calls=%v; want the fetched tip %s and no gitlab seam", sha, err, *body, *calls, want)
+	}
+
+	g(ws, "remote", "set-url", "origin", filepath.Join(base, "gone.git"))
+	s, _, body = anchorRig(git.LandStrategyPush, "b\n", git.ErrNotLanded)
+	if sha, err = Anchor(s, "", "x", "Spec: x"); err != nil || sha != want {
+		t.Fatalf("offline: sha=%q err=%v, want local main %s", sha, err, want)
+	}
+}
+
+// Under push a Surgery fetches before anything is created or cut; a refused fetch
+// files no Checkpoint and cuts no branch.
+func TestNewSurgeryFetchesBeforeTheCut(t *testing.T) {
+	calls, cuts := surgeryHarness(t, "")
+	ofetch := fetchBeforeCut
+	t.Cleanup(func() { fetchBeforeCut = ofetch })
+	fetchBeforeCut = func() error { return errors.New("main is ahead") }
+	if _, _, err := NewSurgery("Tweak", "p", "", false); err == nil || len(*calls) != 0 || len(*cuts) != 0 {
+		t.Errorf("err = %v, calls = %v, cuts = %v; want the fetch error and no write", err, *calls, *cuts)
+	}
+	fetched := false
+	fetchBeforeCut = func() error { fetched = len(*cuts) == 0; return nil }
+	if _, _, err := NewSurgery("Tweak", "p", "", false); err != nil || !fetched || len(*cuts) != 1 {
+		t.Errorf("err = %v, fetched before cut = %v, cuts = %v", err, fetched, *cuts)
 	}
 }

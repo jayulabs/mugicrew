@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/mdrender"
 )
 
@@ -80,53 +82,92 @@ func TestWheelEventScrollsDrawerOneLine(t *testing.T) {
 	}
 }
 
-// drawerWheelGate is how many times cheaper a wheel event over a long body must be with the
-// drawer memo warm than with it cold (the Spec measured about 3 ms against 10-20 ms).
-const drawerWheelGate = 1.5
-
-// TestDrawerWheelStaysUnderUncachedCost times a wheel event through Update and View on a
-// Model whose drawer is open on the 35 KB body, once with the memo warm and once with it
-// cleared before every event (the uncached cost: Markdown render plus the lipgloss wrap), so
-// a memo that misses on every frame fails here.
-func TestDrawerWheelStaysUnderUncachedCost(t *testing.T) {
-	if testing.Short() {
-		t.Skip("times a benchmark")
-	}
+// drawerWheelFixture is a Graph drawer open on a bead with DESCRIPTION, NOTES, DESIGN and
+// ACCEPTANCE bodies and n comments, every body long and distinct (the memo keys on text).
+func drawerWheelFixture(t *testing.T, n int) Model {
+	t.Helper()
 	forceANSI256(t)
 	s := listSurfaces()[0]
 	m := press(t, s.model(t, 40), runeKey("d"))
 	g := graphOf(m)
+	var cs []bd.Comment
+	for i := range n {
+		cs = append(cs, bd.Comment{Author: "franky", Text: fmt.Sprintf("comment %d\n\n%s", i, longBody())})
+	}
 	for i := range g.beads {
-		if g.beads[i].ID == g.sel {
-			g.beads[i].Description = longBody()
+		if b := &g.beads[i]; b.ID == g.sel {
+			b.Description = "description\n\n" + longBody()
+			b.Notes = "notes\n\n" + longBody()
+			b.Design = "design\n\n" + longBody()
+			b.AcceptanceCriteria = "acceptance\n\n" + longBody()
+			b.CommentCount = n
+			m.comments = map[commentKey]commentEntry{{b.ID, n}: {cs: cs}}
 		}
 	}
 	m.tabs[m.tab] = g
-	m = m.WithMouse(true)
-	m = wheel(t, m, 30, false)
-	event := func(cold bool) int64 {
-		return testing.Benchmark(func(b *testing.B) {
-			for i := 0; b.Loop(); i++ {
-				if cold {
-					mdMemo.mu.Lock()
-					mdMemo.es = nil
-					mdMemo.mu.Unlock()
-					wrapMemo.mu.Lock()
-					wrapMemo.es = nil
-					wrapMemo.mu.Unlock()
-				}
+	return m.WithMouse(true)
+}
+
+// resetMemos empties both drawer memos and zeroes their miss counters.
+func resetMemos() { resetDrawerMemos(true) }
+
+// resetDrawerMemos zeroes both drawer memos' miss counters, and empties them when clear.
+func resetDrawerMemos(clear bool) {
+	for _, c := range []*memo{&mdMemo, &wrapMemo} {
+		c.mu.Lock()
+		if clear {
+			c.es = nil
+		}
+		c.misses = 0
+		c.mu.Unlock()
+	}
+}
+
+func memoMisses(c *memo) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.misses
+}
+
+// TestDrawerWheelMissesNoMemoWhenWarm counts memo misses, not time: the first wheel event
+// after clearing both memos builds each body and the wrapped text once, and the next 50 events
+// build nothing, so a memo missing on every frame (or removed) fails here. One case is a
+// commented bead (five bodies); the other sits at the comment ceiling memoCap supports.
+func TestDrawerWheelMissesNoMemoWhenWarm(t *testing.T) {
+	const ceiling = 60
+	if memoCommentCeiling != ceiling {
+		t.Fatalf("memoCap %d holds %d comments beside the 4 sections, test names the ceiling %d", memoCap, memoCommentCeiling, ceiling)
+	}
+	for _, tc := range []struct {
+		name     string
+		comments int
+	}{{"one comment", 1}, {"at the comment ceiling", ceiling}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := drawerWheelFixture(t, tc.comments)
+			resetMemos()
+			event := func() {
 				m, _ = send(t, m, tea.MouseMsg{X: 5, Y: 30, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
-				if i%50 == 49 { // back up so the offset never pins at the end
-					m = wheel(t, m, 30, true)
-				}
 				_ = m.View()
 			}
-		}).NsPerOp()
-	}
-	warm, cold := event(false), event(true)
-	t.Logf("wheel event %.2f ms cached, %.2f ms uncached", float64(warm)/1e6, float64(cold)/1e6)
-	if float64(warm)*drawerWheelGate > float64(cold) {
-		t.Errorf("a cached wheel event costs %.2f ms against %.2f ms uncached; gate: ×%.1f cheaper", float64(warm)/1e6, float64(cold)/1e6, drawerWheelGate)
+			event()
+			bodies := 4 + tc.comments
+			if got := memoMisses(&mdMemo); got != bodies {
+				t.Errorf("first event: mdMemo missed %d times, want once per body (%d)", got, bodies)
+			}
+			if got := memoMisses(&wrapMemo); got != 1 {
+				t.Errorf("first event: wrapMemo missed %d times, want 1", got)
+			}
+			resetDrawerMemos(false)
+			for range 50 {
+				event()
+			}
+			if got := memoMisses(&mdMemo); got != 0 {
+				t.Errorf("50 warm events: mdMemo missed %d times, want 0", got)
+			}
+			if got := memoMisses(&wrapMemo); got != 0 {
+				t.Errorf("50 warm events: wrapMemo missed %d times, want 0", got)
+			}
+		})
 	}
 }
 

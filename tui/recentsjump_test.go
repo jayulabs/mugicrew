@@ -247,10 +247,11 @@ func TestRecentsJumpChartLandingLiveSelectsDefogRow(t *testing.T) {
 	}
 }
 
-func TestRecentsJumpChartLandingNotLiveScopesGraph(t *testing.T) {
+// An exited Landing is a Dead session: Defog's Actionable lists it (ADR 0439 §3), so the jump selects its row.
+func TestRecentsJumpChartLandingExitedSelectsDefogDeadRow(t *testing.T) {
 	m := chartLandingJump(t, false)
-	if want := "not on Defog → Graph (scoped to cl, esc clears)"; m.tab != tabGraph || m.status != want {
-		t.Errorf("tab %d status %q", m.tab, m.status)
+	if b := m.selection(); m.tab != tabDefog || b == nil || b.ID != "cl" || m.tabAt(tabDefog).(defogTab).sel != "act:cl" {
+		t.Errorf("tab %d selection %v sel %q", m.tab, b, m.tabAt(tabDefog).(defogTab).sel)
 	}
 }
 

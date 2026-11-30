@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
@@ -206,9 +207,7 @@ func TestAutoExitClockBar(t *testing.T) {
 		{"closed", "#[fg=green,reverse] ✓ mc-x closed — /exit to finish · F6 back to TUI "},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			origShow := showBead
-			t.Cleanup(func() { showBead = origShow })
-			showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Status: tc.status}, nil }
+			bdtest.New(t, bd.Bead{ID: "mc-x", Status: tc.status})
 			r := runClock(t, now,
 				optRead{now.Add(105 * time.Second), WaitTurn},
 				optRead{now.Add(104 * time.Second), WaitTurn},
@@ -229,11 +228,88 @@ func TestAutoExitClockUnarmedBar(t *testing.T) {
 	}
 }
 
+// graceRun runs the Auto-exit clock with the grace clock's reads given, in order,
+// at a fake now, and returns each settle write (@waiting=turn, @grace unset) it
+// made and the Auto-exit option reads' bars, until the reads run out.
+func graceRun(t *testing.T, now time.Time, autoDeadline time.Time, reads ...optRead) (settles int, bars []string) {
+	t.Helper()
+	origRead, origSettle, origNow, origPoll, origBar := readGrace, settleGrace, clockNow, autoExitPoll, setBar
+	origAuto := readAutoExit
+	t.Cleanup(func() {
+		readGrace, settleGrace, clockNow, autoExitPoll, setBar = origRead, origSettle, origNow, origPoll, origBar
+		readAutoExit = origAuto
+	})
+	clockNow, autoExitPoll = func() time.Time { return now }, time.Millisecond
+	setBar = func(_, _, right string) { bars = append(bars, right) }
+	readAutoExit = func(string, string) (time.Time, Waiting) { return autoDeadline, WaitTurn }
+	drained := make(chan struct{})
+	readGrace = func(sock, pane string) (time.Time, Waiting) {
+		if sock != "/s" || pane != "%3" {
+			t.Errorf("read %s %s, want the pane's /s %%3", sock, pane)
+		}
+		if len(reads) == 0 {
+			select {
+			case <-drained:
+			default:
+				close(drained)
+			}
+			return time.Time{}, NotWaiting
+		}
+		r := reads[0]
+		reads = reads[1:]
+		return r.deadline, r.waiting
+	}
+	settleGrace = func(string, string) { settles++ }
+	fire, done, ended := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	go func() { autoExitClock("/s", "%3", "mc-x", fire, done); close(ended) }()
+	<-drained
+	close(done)
+	<-ended
+	return settles, bars
+}
+
+// The grace clock (ADR 0447 §2): a passed deadline is read again and, still set
+// and no ask showing, sets turn and unsets it; an ask keeps the deadline and the
+// next poll that finds it gone settles; a deadline ahead, unset at the re-read or
+// no deadline writes nothing.
+func TestGraceClock(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	past, ahead := now.Add(-time.Second), now.Add(time.Minute)
+	for _, tc := range []struct {
+		name    string
+		reads   []optRead
+		settles int
+	}{
+		{"deadline ahead", []optRead{{ahead, NotWaiting}, {ahead, NotWaiting}}, 0},
+		{"passed, bit unset", []optRead{{past, NotWaiting}, {past, NotWaiting}}, 1},
+		{"passed, bit ask", []optRead{{past, WaitAsk}, {past, WaitAsk}}, 0},
+		{"ask, then gone", []optRead{{past, WaitAsk}, {past, WaitAsk}, {past, NotWaiting}, {past, NotWaiting}}, 1},
+		{"unset at the re-read", []optRead{{past, NotWaiting}, {time.Time{}, NotWaiting}}, 0},
+		{"no deadline", []optRead{{}, {}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := graceRun(t, now, time.Time{}, tc.reads...); got != tc.settles {
+				t.Errorf("settles = %d, want %d", got, tc.settles)
+			}
+		})
+	}
+}
+
+// A grace deadline leaves an armed Auto-exit countdown and its bar alone.
+func TestGraceClockLeavesAutoExit(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	settles, bars := graceRun(t, now, now.Add(105*time.Second), optRead{now.Add(-time.Second), NotWaiting}, optRead{now.Add(-time.Second), NotWaiting})
+	if settles != 1 || len(bars) == 0 || bars[0] != "auto-exit in 1:45 · F1 to cancel" {
+		t.Errorf("settles %d, bars %q; want 1 and the countdown still written", settles, bars)
+	}
+}
+
 // A fired Auto-exit is an ordinary rc-0 exit (Spec D3): the agent the
 // clock interrupts exits 0 and hitl-run runs the same clean close as a /exit.
 func TestHitlRunAutoExitCleanClose(t *testing.T) {
 	eventlogtest.Capture(t)
-	calls := stubDrafts(t, nil)
+	calls, g := stubDrafts(t, nil, "g")
+	g.Seed(bdtest.Draft("g", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
 	origRun, origRead, origUnset, origPoll, origBar := runAgent, readAutoExit, unsetAutoExit, autoExitPoll, setBar
 	t.Cleanup(func() {
 		runAgent, readAutoExit, unsetAutoExit, autoExitPoll, setBar = origRun, origRead, origUnset, origPoll, origBar
@@ -254,8 +330,11 @@ func TestHitlRunAutoExitCleanClose(t *testing.T) {
 	if rc := HitlRun([]string{"--bead=g", argvArg(t, "claude")}, meter(t)); rc != 0 {
 		t.Fatalf("rc = %d, want 0", rc)
 	}
-	if want := []string{"closing /s,1,0 %3", "return /s,1,0 %3", "publish g"}; !slices.Equal(*calls, want) {
+	if want := []string{"closing /s,1,0 %3", "return /s,1,0 %3"}; !slices.Equal(*calls, want) {
 		t.Errorf("close = %q, want %q", *calls, want)
+	}
+	if d := g.Bead("d1"); d.Status != "open" {
+		t.Errorf("Draft d1 is %s, want published by the clean close", d.Status)
 	}
 }
 

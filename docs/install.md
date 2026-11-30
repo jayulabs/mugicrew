@@ -133,7 +133,9 @@ glab auth login --hostname gitlab.com --git-protocol https --stdin < <token-file
 glab config set user <gitlab-username> --host gitlab.com
 ```
 
-The token's scope is `api` alone.
+The token's scope is `api` alone. A fine-grained token needs `read_environment`
+and `read_repository_merge_base` as well to file or check a deploy-reach Latch
+(`mugicrew latch mr --until deployed:<env>`); the classic `api` scope covers both.
 
 mugicrew needs nothing beyond glab's login and user: it injects glab's helper into
 every git call to the Forge (ADR 0300,
@@ -146,6 +148,47 @@ git config --global credential.https://gitlab.com.helper '!glab auth git-credent
 ```
 
 Credentials cover one account per machine.
+
+## Push
+
+Only when the Workspace sets `land_strategy = "push"`: mugicrew lands by a plain
+`git push` to the remote's main (ADR 0456,
+mugicrew-push-is-a-third-land-strategy…). It needs no Forge, only a git remote
+you can write to. mugicrew runs git with prompts disabled and injects no
+credential helper, so the credential is yours to give git.
+
+1. **Give git an unattended credential.** Either use an ssh remote with a key
+   that needs no passphrase prompt (an agent or an unencrypted key), or an https
+   remote with a credential helper that already holds the login
+   (`git config --global credential.helper ...`). Which helper is your choice;
+   mugicrew ships none under `push`.
+2. **Check it with prompts disabled.** This is what doctor's push group runs
+   (`git ls-remote <remote> refs/heads/main`):
+
+   ```bash
+   GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= git ls-remote origin refs/heads/main
+   ```
+
+   It prints a sha and exits 0 when git can reach the remote unattended. Any
+   prompt, hang or `fatal:` is a credential git cannot give a loop. For ssh,
+   add `GIT_SSH_COMMAND='ssh -o BatchMode=yes'` to prove it. This proves reach
+   and read, not write permission: a remote that refuses the push (a hook, a
+   protected branch) shows later as a Landing held on `Push refused: <remote>`.
+3. **One by-hand push when main is ahead.** Under `push` local `main` is never
+   ahead of the remote. On a Device whose `main` already is, `mugicrew loop`
+   refuses to start and doctor's push group FAILs, naming the push. Run it
+   yourself, once:
+
+   ```bash
+   git push origin main
+   ```
+
+   mugicrew never does this: it only pushes a commit it just composed. A
+   `main` diverged from the remote's needs a human to reconcile it first.
+
+Run `mugicrew doctor`: its push group lists a remote for the Workspace and each
+declared repo, the credential probe per remote, and any Landing waiting on a
+remote that gives no answer. See [landing](landing.md#the-push-strategy).
 
 ## Jira
 
@@ -176,6 +219,9 @@ machine's Dolt sql-server; this keeps an off-machine copy.
 
 A push of the graph's `main` to a Dolt remote named `backup`, run hourly by
 `mugicrew backup push` (ADR 0367, a-bead-graph-backs-up-off-machine-by-dolt-push…).
+The push goes through a local backup relay, a copy of the graph's `main` that the verb
+builds under the git common dir's `mugicrew/` (`backup-relay/`) and rebuilds when it is
+missing, so the push authenticates outside the bd sql-server. Deleting the relay is safe.
 It is not `bd backup`, not `bd sync`, and not a backup of git branches or refs.
 The local `bd backup` is left alone and doctor ignores it.
 
@@ -200,11 +246,14 @@ ENV
 ```
 
 `DOLT_REMOTE_USER` is mugicrew's convention: Dolt never reads it, and the push
-passes it as `--user` only when it is set. The bd-spawned sql-server inherits the
-credential from its environment at start, so start or restart it from a shell
-that has the file sourced (this Workspace's devShell sources it when present).
-Any export that reaches the server's env at start works. `mugicrew backup push`
-never starts the server: a server without the credential fails the push.
+passes it as `--user` only when it is set.
+
+`mugicrew backup push` reads the file itself on every push; nothing executes it, so no
+shell sourcing or devShell setup is involved. Accepted syntax: `KEY=VALUE`
+lines, an optional `export ` prefix, `#` comments, blank lines, and matching single or
+double quotes around a value. The file wins as a whole: when it exists, only its values
+are used. A missing file falls back to the verb's own environment; an unreadable or
+unparseable file fails the push. Keep it mode 0600 (doctor warns on anything wider).
 
 ### Seeding a remotesapi destination
 
@@ -235,19 +284,24 @@ remotesapi. Use the `dolt` client, not `bd sql`, which times out at about 10 s.
 
 ### First push
 
-Every destination needs one push by hand before `mugicrew backup push` can work: the
-verb reads `remotes/backup/main`, which does not exist until something has been pushed.
-A freshly created remotesapi database also shares no ancestor with your graph, so that
-first push needs `--force`. Only a human forces; the recurring push never does.
+Every destination needs one push before doctor's freshness check has a pushed mark to
+count from. Run it by hand:
 
 ```bash
-dolt --host 127.0.0.1 --port "$(cat .beads/dolt-server.port)" --no-tls -u root -p '' \
-  --use-db <db> sql -q "CALL DOLT_PUSH('--force','--user','$DOLT_REMOTE_USER','backup','main')"
+mugicrew backup push
 ```
 
-For `file://`, make the same first push but omit both `'--force',` and
-`'--user','$DOLT_REMOTE_USER',`: an empty `file://` directory takes a plain push. Every
-later push is `mugicrew backup push`.
+A freshly created remotesapi database shares no ancestor with your graph, so that first
+push needs `mugicrew backup push --force`. Use `--force` only for that case or a
+deliberate overwrite, and only as a human: the loop and the schedulers below never force.
+
+### Rotation
+
+1. Change the password at the destination.
+2. Replace `~/.config/mugicrew/backup.env` in one `mv` of a new 0600 file.
+3. Run `mugicrew backup push`.
+
+A push landing between steps 1 and 2 fails once; the next succeeds. No restart is needed.
 
 ### Recurrence
 
@@ -260,7 +314,6 @@ scheduler. The lock makes the triggers safe together.
 [Service]
 Type=oneshot
 WorkingDirectory=<your clone>
-EnvironmentFile=%h/.config/mugicrew/backup.env
 ExecStart=<absolute path to mugicrew> backup push
 Environment=PATH=<dirs holding mugicrew, bd and dolt>:/usr/bin:/bin
 
@@ -277,9 +330,9 @@ A systemd user unit or cron job runs with a minimal PATH, so use an absolute
 `dolt` (which does the push) all resolve.
 
 Enable with `systemctl --user enable --now mugicrew-backup.timer`. Or a cron line (put a `PATH=…` line above it in the crontab):
-`0 * * * * cd <your clone> && . ~/.config/mugicrew/backup.env && mugicrew backup push`
-(export the variables, or `set -a` first). Either way, the sql-server must have
-the credential in its own env (ADR 0370, an-off-machine-backup-recurs-hourly…).
+`0 * * * * cd <your clone> && mugicrew backup push`
+Neither recipe passes `--force`, and neither sources the file: the verb reads it
+(ADR 0370, an-off-machine-backup-recurs-hourly…). `dolt` must still be on the unit's `PATH`.
 
 ### Where failures show
 
@@ -297,11 +350,12 @@ Resolve by hand; doctor does not probe the destination.
 - `database not found`: the destination database does not exist. Seed it (above)
   and check the URL's database name.
 - `no common ancestor`: the destination database is empty or unrelated. Do the
-  one-time first push with `--force`.
+  one-time first push with `mugicrew backup push --force`.
 - Non-fast-forward rejection: the backup has diverged (for example, a second
   machine pushed to it). Inspect it first (`dolt clone` it, or read
   `dolt_log`). Then either switch to a fresh database, or run one deliberate
-  `--force` push if you know the graph is the truth.
+  `mugicrew backup push --force` if you know the graph is the truth.
+- Reclaiming disk: the backup relay can be deleted at any time; the next push rebuilds it.
 
 ### Restore drill
 
@@ -333,11 +387,13 @@ Run it once right after the first push, then periodically. It is untracked.
    inside the repo, or `BEADS_DIR` still points at the real graph. `cd` into
    `$scratch`, re-run the guard, and do not continue to step 3 until it passes.
 
-3. Clone the copy into the scratch graph and copy its project id into
+3. Load the credential in the scratch shell (the devShell no longer exports it), then
+   clone the copy into the scratch graph and copy its project id into
    `metadata.json` (else bd refuses with a project identity mismatch). Use
    `--user "$DOLT_REMOTE_USER"` for a remotesapi:
 
    ```bash
+   set -a; . ~/.config/mugicrew/backup.env; set +a
    bd init --server -p drill --non-interactive   # creates $BEADS_DIR and its server
    bd dolt stop
    dolt clone [--user "$DOLT_REMOTE_USER"] <backup url> $scratch/clone

@@ -39,7 +39,7 @@ var chartDest, _ = route.Route(bd.Bead{ID: "chart1", Kind: contract.KindChart})
 func TestMain(m *testing.M) {
 	eventlogtest.Discard()
 	git.SetGraphID("testgraphroot") // Compose, Anchor and revert read the Graph id; never ask a live bd
-	backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ ...any) (bool, bool) {
+	backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ bd.Serializer, _ ...any) (bool, bool) {
 		teardown()
 		return false, false
 	}
@@ -301,6 +301,9 @@ func TestLandStepCutsDetachedTree(t *testing.T) {
 	graph(t, "closed", bd.Bead{ID: "cp1"}, bd.Bead{ID: "c1"}, bd.Bead{ID: "c2"})
 	origNW, origND, origRe := git.NewWorktree, git.NewDetachedWorktree, reconcileInWorktree
 	defer func() { git.NewWorktree, git.NewDetachedWorktree, reconcileInWorktree = origNW, origND, origRe }()
+	origLanded := session.ChartLandedSha
+	defer func() { session.ChartLandedSha = origLanded }()
+	session.ChartLandedSha = func(bd.Bead) (string, bool, error) { return "", false, nil }
 	var cuts []string
 	git.NewWorktree = func(b string) (string, func(), error) {
 		cuts = append(cuts, "checkout "+b)
@@ -1367,7 +1370,7 @@ func TestEffortRouteCutsEffortTreeAndRunsBackstop(t *testing.T) {
 				return "/wt", func() { torn = true }, nil
 			}
 			reconcileInWorktree = func(_, _, _ string, _ io.Writer) error { return c.re }
-			backstop = func(b bd.Bead, wt string, failed bool, teardown func(), _ io.Writer, _ ...any) (bool, bool) {
+			backstop = func(b bd.Bead, wt string, failed bool, teardown func(), _ io.Writer, _ bd.Serializer, _ ...any) (bool, bool) {
 				ran = fmt.Sprintf("%s failed=%v", b.ID, failed)
 				return c.stranded, c.stranded
 			}
@@ -1399,7 +1402,7 @@ func TestKeptEffortBranchKeepsBeadOpen(t *testing.T) {
 			reconcileInWorktree = func(_, id, effortID string, _ io.Writer) error {
 				return writeIntent(intentPath(effortID), intent{Edges: []bd.Edge{{From: "cp", To: "pv", Type: "blocks"}}, Close: &bd.Closing{ID: id, Reason: "pivoted: pv"}})
 			}
-			backstop = func(bd.Bead, string, bool, func(), io.Writer, ...any) (bool, bool) { return false, kept }
+			backstop = func(bd.Bead, string, bool, func(), io.Writer, bd.Serializer, ...any) (bool, bool) { return false, kept }
 			f := bdtest.New(t, bdtest.Claimed(bd.Bead{ID: "b1", Kind: contract.KindBuild, Parent: "cp"}), bd.Bead{ID: "cp", Status: "open"}, bd.Bead{ID: "pv", Status: "open"})
 			if _, err := Dispatch(nil, &fakeCrew{}, bd.Bead{ID: "b1", Kind: contract.KindBuild, Parent: "cp"}, io.Discard, NewEffortID(), nil); err != nil {
 				t.Fatal(err)
@@ -1429,6 +1432,24 @@ func TestAbandonNamesEffortBranch(t *testing.T) {
 	Abandon([]Inflight{{ID: "e2", Bead: bd.Bead{ID: "cp", Kind: contract.KindCheckpoint}}}, func(string, string) error { return nil })
 	if len(*evs) != 1 || (*evs)[0].Attrs["branch"] != "" {
 		t.Fatalf("events = %+v, want one effort.abandoned with no branch", *evs)
+	}
+}
+
+// A pause that outlasts AbandonTimeout never holds Abandon: effort.abandoned reports
+// paused=false with the timeout as its error (ADR 0082 §3).
+func TestAbandonTimesOutAHungPause(t *testing.T) {
+	o := AbandonTimeout
+	t.Cleanup(func() { AbandonTimeout = o })
+	AbandonTimeout = 20 * time.Millisecond
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	evs := eventlogtest.Capture(t)
+	Abandon([]Inflight{{ID: "e1", Bead: bd.Bead{ID: "b1", Kind: contract.KindBuild, Parent: "cp"}}}, func(string, string) error { <-hang; return nil })
+	if len(*evs) != 1 || (*evs)[0].Name != "effort.abandoned" {
+		t.Fatalf("events = %+v, want one effort.abandoned", *evs)
+	}
+	if a := (*evs)[0].Attrs; a["paused"] != false || a["error"] != "pause timed out after 20ms" {
+		t.Fatalf("effort.abandoned attrs = %v; want paused=false error=%q", a, "pause timed out after 20ms")
 	}
 }
 
@@ -1629,7 +1650,7 @@ func TestPreSpawnPauseReRead(t *testing.T) {
 					}
 					return nil
 				}
-				backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ ...any) (bool, bool) {
+				backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ bd.Serializer, _ ...any) (bool, bool) {
 					teardown()
 					return false, false
 				}
@@ -1722,7 +1743,7 @@ func TestClaimHoldSpansDispatcherWindows(t *testing.T) {
 			}
 			git.NewWorktree = func(string) (string, func(), error) { probe("cut"); return "/wt", func() {}, nil }
 			reconcileInWorktree = func(_, _, _ string, _ io.Writer) error { return nil }
-			backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ ...any) (bool, bool) {
+			backstop = func(_ bd.Bead, _ string, _ bool, teardown func(), _ io.Writer, _ bd.Serializer, _ ...any) (bool, bool) {
 				probe("backstop")
 				teardown()
 				return false, false

@@ -9,6 +9,7 @@ import (
 
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/promptguard"
 )
 
 func TestLayoutRendering(t *testing.T) {
@@ -76,7 +77,7 @@ func withContexts(t *testing.T, es []Entry) {
 func TestLaunchCarriesLayoutPlainAndRetrospective(t *testing.T) {
 	withContexts(t, []Entry{{Name: "kid", Path: "kid", Repo: true}})
 	for _, body := range []string{"plain topic", "why\nTarget: mc-a\nSpine: mc-a mc-b"} {
-		h, err := launchBody(contract.KindDiscussion, body, nil)
+		h, err := launchBody(t, contract.KindDiscussion, body, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +89,7 @@ func TestLaunchCarriesLayoutPlainAndRetrospective(t *testing.T) {
 
 func TestLaunchLayoutPercentLiteral(t *testing.T) {
 	withContexts(t, []Entry{{Name: "p", Path: "a%sb"}})
-	h, err := launchBody(contract.KindDiscussion, "plain", nil)
+	h, err := launchBody(t, contract.KindDiscussion, "plain", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,26 +100,28 @@ func TestLaunchLayoutPercentLiteral(t *testing.T) {
 
 func TestLaunchNoContextsIsTodaysPrompt(t *testing.T) {
 	withContexts(t, nil)
-	h, err := launchBody(contract.KindDiscussion, "plain", nil)
+	h, err := launchBody(t, contract.KindDiscussion, "plain", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, rest, _ := strings.Cut(h.inv.Prompt, "\n\n---\n\n"); rest != discussionPrompt("ws-disc")+"\n\n"+contract.ClosingLine() {
+	if _, rest, _ := strings.Cut(h.inv.Prompt, "\n\n---\n\n"); rest != discussionPrompt("ws-disc", true)+"\n\n"+contract.ClosingLine() {
 		t.Error("no Contexts must give exactly the plain discussion prompt")
 	}
 }
 
-func TestRetrospectiveWithManyContextsUnderBudget(t *testing.T) {
+func TestRetrospectiveWithManyContextsUnderArgumentLimit(t *testing.T) {
 	var es []Entry
+	// The layout section grows with the Workspace, so a Retrospective for many
+	// Contexts is held to the real argument limit, not the static prompt budget.
 	for i := range 20 {
 		es = append(es, Entry{Name: "ctx" + string(rune('a'+i)), Path: strings.Repeat("nested/", 4) + "repo" + string(rune('a'+i)), Repo: true})
 	}
 	withContexts(t, es)
-	h, err := launchBody(contract.KindDiscussion, "why\nTarget: mc-a\nSpine: mc-a mc-b", nil)
+	h, err := launchBody(t, contract.KindDiscussion, "why\nTarget: mc-a\nSpine: mc-a mc-b", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(h.inv.Prompt); n > 16<<10 {
-		t.Errorf("prompt is %d bytes, over the 16 KiB HITL budget", n)
+	if n := len(h.inv.Prompt); n > promptguard.ArgumentLimit {
+		t.Errorf("prompt is %d bytes, over the argument limit", n)
 	}
 }

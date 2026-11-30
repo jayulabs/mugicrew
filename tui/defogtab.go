@@ -108,6 +108,9 @@ func (r dRow) bk() string {
 
 // leaf is whether enter routes the row as an open HITL leaf.
 func (r dRow) leaf() bool {
+	if r.b != nil && bd.AwaitingUndraft(*r.b) { // a waiting fallback Approval's next step is the un-draft, not a session
+		return false
+	}
 	return r.kind == dLeaf || r.kind == dAct || r.kind == dLive && isHITL(r.b) && !r.b.Container
 }
 
@@ -130,11 +133,26 @@ const (
 	sAsk
 	sDone
 	sExited
+	sGone    // an in_progress HITL bead whose session is gone: see gone
 	sUndraft // an Approval waiting on the human's un-draft of its GitLab Draft MR
 )
 
-// leafState: launching > done > ask > turn > live > held launch > awaiting un-draft > exited > blocked > paused (own
-// or inherited) > ready.
+// gone is whether b's session is gone: an in_progress HITL leaf or Initiative head with
+// no session, not launching or held after a launch, claimed by this device's actor or by
+// nobody, and not a restsClaimed kind (ADR 0439 §1). The one rule for it; every tab reads
+// it through leafState or directly (an Initiative's cut session).
+func (g graphData) gone(b *bd.Bead) bool { return goneBy(b, g.sessions, g.isHeld) }
+
+// goneBy is gone over an explicit session map and held-launch test, for callers that
+// carry those apart from a graphData (Ideate's listing).
+func goneBy(b *bd.Bead, sessions map[string]session.Info, held func(string) bool) bool {
+	return b.Status == "in_progress" && isHITL(b) && (!b.Container || b.Kind == contract.KindInitiative) &&
+		!sessions[b.ID].Has() && !(held != nil && held(b.ID)) &&
+		!bd.ClaimedElsewhere(b.Assignee) && !restsClaimed(b.Kind)
+}
+
+// leafState: launching > done > ask > turn > live > held launch > awaiting un-draft > exited / gone > blocked > paused
+// (own or inherited) > ready.
 func (g graphData) leafState(b *bd.Bead) lstate {
 	s := g.sessions[b.ID]
 	up := s.State == session.Alive
@@ -156,6 +174,8 @@ func (g graphData) leafState(b *bd.Bead) lstate {
 		return sUndraft
 	case s.State == session.Exited:
 		return sExited
+	case g.gone(b): // dead wins over blocked and paused
+		return sGone
 	case g.blocked(b):
 		return sBlocked
 	case bd.Paused(*b) || g.inheritedPause(b) != "":
@@ -241,14 +261,14 @@ func (g graphData) ownPausedReady(b *bd.Bead) bool {
 	return b.Status == "open" && bd.Paused(*b) && !g.blocked(b) && !g.running(b) && g.sessions[b.ID].State != session.Exited
 }
 
-// defogAct is the human's queue: the HITL leaves under listed Charts, banded; own-paused ready AFK children and Charts join the paused band.
+// defogAct is the human's queue: the HITL leaves and un-draft-waiting Approvals under listed Charts, banded; own-paused ready AFK children and Charts join the paused band.
 func (g graphData) defogAct() []dRow {
-	wait, front, paused := g.defogBands()
-	return slices.Concat(wait, front, paused)
+	wait, dead, front, paused := g.defogBands()
+	return slices.Concat(wait, dead, front, paused)
 }
 
-// defogBands is defogAct's three bands: waiting on the human, ready, then own-paused.
-func (g graphData) defogBands() (wait, front, paused []dRow) {
+// defogBands is defogAct's bands: waiting on the human, dead sessions, ready, then own-paused. The amber count is wait alone.
+func (g graphData) defogBands() (wait, dead, front, paused []dRow) {
 	var rows, afkPaused []dRow
 	for _, c := range defogCharts(g.beads) {
 		hitl, afk, _ := g.chartKids(c)
@@ -256,12 +276,14 @@ func (g graphData) defogBands() (wait, front, paused []dRow) {
 			rows = append(rows, dRow{kind: dAct, key: "act:" + l.ID, b: l, chart: c, depth: 1})
 		}
 		for _, a := range afk { // own-paused ready AFK children join only the paused band (Spec mc-llx8 FR 3, 9)
-			if g.ownPausedReady(a) {
+			if a.Kind == contract.KindApproval && bd.AwaitingUndraft(*a) && !a.Container { // an un-draft waiter is the human's, HITL or not
+				rows = append(rows, dRow{kind: dAct, key: "act:" + a.ID, b: a, chart: c, depth: 1})
+			} else if g.ownPausedReady(a) {
 				afkPaused = append(afkPaused, dRow{kind: dACA, key: "act:" + a.ID, b: a, chart: c, afk: true, depth: 1})
 			}
 		}
 	}
-	wait, front, paused = band(g, rows, func(r dRow) *bd.Bead { return r.b })
+	wait, dead, front, paused = band(g, rows, func(r dRow) *bd.Bead { return r.b })
 	paused = append(paused, afkPaused...)
 	// An own-paused open unblocked listed Chart joins the paused band (Spec mc-qgtw FR 8): not
 	// Live or launching, and an inherited-only pause stays out.
@@ -270,18 +292,27 @@ func (g graphData) defogBands() (wait, front, paused []dRow) {
 			paused = append(paused, dRow{kind: dACW, key: "act:" + c.ID, b: c, chart: c, depth: 1})
 		}
 	}
-	for _, b := range g.homePaused(tabDefog, idSet(slices.Concat(wait, front, paused), func(r dRow) *bd.Bead { return r.b })) {
+	row := func(b *bd.Bead) dRow {
 		c := g.beadByID(b.Parent)
 		switch {
 		case b.Kind == contract.KindChart:
-			paused = append(paused, dRow{kind: dACW, key: "act:" + b.ID, b: b, chart: b, depth: 1})
+			return dRow{kind: dACW, key: "act:" + b.ID, b: b, chart: b, depth: 1}
 		case c.Kind != contract.KindChart:
-			paused = append(paused, dRow{kind: dACA, key: "act:" + b.ID, b: b, depth: 1})
+			return dRow{kind: dACA, key: "act:" + b.ID, b: b, depth: 1}
 		case isHITL(b) && !b.Container:
-			paused = append(paused, dRow{kind: dAct, key: "act:" + b.ID, b: b, chart: c, depth: 1})
-		default:
-			paused = append(paused, dRow{kind: dACA, key: "act:" + b.ID, b: b, chart: c, afk: true, depth: 1})
+			return dRow{kind: dAct, key: "act:" + b.ID, b: b, chart: c, depth: 1}
 		}
+		return dRow{kind: dACA, key: "act:" + b.ID, b: b, chart: c, afk: true, depth: 1}
+	}
+	seen := func() map[string]bool {
+		return idSet(slices.Concat(wait, dead, front, paused), func(r dRow) *bd.Bead { return r.b })
+	}
+	for _, b := range g.homeDead(tabDefog, seen()) { // before the paused sweep: dead is never also paused
+		dead = append(dead, row(b))
+	}
+	slices.SortStableFunc(dead, func(a, b dRow) int { return g.rowCmp(*a.b, *b.b) })
+	for _, b := range g.homePaused(tabDefog, seen()) {
+		paused = append(paused, row(b))
 	}
 	slices.SortStableFunc(paused, func(a, b dRow) int { return g.rowCmp(*a.b, *b.b) })
 	return
@@ -293,6 +324,21 @@ func (g graphData) homePaused(tab int, seen map[string]bool) (out []*bd.Bead) {
 	for i := range g.beads {
 		b := &g.beads[i]
 		if !b.Event && !seen[b.ID] && g.ownPausedReady(b) && homeTab(*b, g.beads) == tab {
+			out = append(out, b)
+		}
+	}
+	return
+}
+
+// homeDead is the dead-band beads (ADR 0439 §3): every unclosed, non-event bead whose home
+// tab is tab, whose session is exited or gone, and not in seen (bead ids).
+func (g graphData) homeDead(tab int, seen map[string]bool) (out []*bd.Bead) {
+	for i := range g.beads {
+		b := &g.beads[i]
+		if b.Status == "closed" || b.Event || seen[b.ID] || homeTab(*b, g.beads) != tab {
+			continue
+		}
+		if st := g.leafState(b); st == sExited || st == sGone {
 			out = append(out, b)
 		}
 	}
@@ -428,19 +474,24 @@ func (g graphData) finishedCharts() []*bd.Bead {
 }
 
 // chartOutcome is a closed Chart's outcome word and what decided it (ADR 0204 §4), first
-// match: landed (a Spec is caused by it; sha from its landed: Landing, "" if none), handed
+// match: respun (a respin retired it), landed (a Spec is caused by it; sha from its landed: Landing, "" if none), handed
 // back:, rejected, superseded (a duplicate: or superseded: reason, or bd supersede's empty
 // one), else closed; the prefixes are ADR 0399 (mugicrew-every-spine-close-names-its-outcome…).
 func (g graphData) chartOutcome(c *bd.Bead) (word, sha, why string) {
+	landedSHA := func() (sha string) {
+		for _, l := range g.beads {
+			if l.Parent == c.ID && l.Kind == contract.KindLanding && l.Status == "closed" && strings.HasPrefix(l.CloseReason, "landed: ") {
+				return strings.TrimPrefix(l.CloseReason, "landed: ")
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(c.CloseReason, "respun: ") { // a Remnant's respin retired it (ADR 0434)
+		return "respun", landedSHA(), "closed: " + closeReason(c)
+	}
 	for _, b := range g.beads {
 		if b.Kind == contract.KindSpec && b.CausedBy == c.ID {
-			for _, l := range g.beads {
-				if l.Parent == c.ID && l.Kind == contract.KindLanding && l.Status == "closed" && strings.HasPrefix(l.CloseReason, "landed: ") {
-					sha = strings.TrimPrefix(l.CloseReason, "landed: ")
-					break
-				}
-			}
-			return "landed", sha, "Spec " + b.ID + " is caused by the Chart"
+			return "landed", landedSHA(), "Spec " + b.ID + " is caused by the Chart"
 		}
 	}
 	why = "closed: " + closeReason(c)
@@ -519,9 +570,9 @@ func defogTree(beads []bd.Bead, flip map[string]bool) (groups []dRow, nGroups in
 	return groups, len(ids), charts(members[""], 1), len(members[""])
 }
 
-// defogBadge is the Defog ●N: the waiting band's length. Folds don't matter.
+// defogBadge is the Defog ●N: the alive waiting band's length (dead rows stay out). Folds don't matter.
 func (g graphData) defogBadge() int {
-	wait, _, _ := g.defogBands()
+	wait, _, _, _ := g.defogBands()
 	return len(wait)
 }
 
@@ -858,6 +909,7 @@ func (t defogTab) expanded() map[string]bool {
 // line is a row's left part and its right-edge suffix; gut is its blocker gutter,
 // blockers the selection's open blockers.
 func (t defogTab) line(r dRow, tagW int, gut, trail string, blockers map[string]bool) (string, string) {
+	t.g.actRow = strings.HasPrefix(r.key, "act:")
 	ind := strings.Repeat("  ", r.depth)
 	const blank = "  " // the caret slot of a row that cannot fold
 	fold := "▾ "
@@ -917,7 +969,19 @@ func (t defogTab) line(r dRow, tagW int, gut, trail string, blockers map[string]
 	if (r.kind == dAct || r.kind == dLive || r.kind == dACA) && r.chart != nil {
 		s += sep() + dimSt.Render("in → "+chartName(r.chart.Title))
 	}
-	return s, suffix()
+	sfx := suffix()
+	if t.g.chartRemnant(r.b) { // a Chart's Remnant: the holds, the respin wait and the strand counts, as on Execute
+		if r.kind != dAct {
+			if h := t.g.heldHint(r.b); h != "" {
+				s += sep() + dimSt.Render(h)
+			}
+		}
+		if w := t.g.respinWaitText(r.b); w != "" {
+			s += sep() + warnSt.Faint(true).Render(w)
+		}
+		sfx = dimSt.Render(t.g.strandSummary(r.b)) + sfx
+	}
+	return s, sfx
 }
 
 // gapped is the Defog rows as drawRows takes them: each line's row number as text ("" for a

@@ -28,11 +28,11 @@ import (
 // never repairs.
 func List(w io.Writer) error {
 	ids := map[string]bool{} // candidate → it is one by more than its tree
-	in, err := inProgress()
+	in, err := bd.InProgress()
 	if err != nil {
 		return err
 	}
-	ps, err := pausedList()
+	ps, err := bd.PausedList()
 	if err != nil {
 		return err
 	}
@@ -211,11 +211,9 @@ func Leftovers(inv Inventory, orphan bool) string {
 
 // List's reads, vars so its tests run with no bd and no git.
 var (
-	inProgress = bd.InProgress
-	orphans    = liveness.OrphansIn
-	pausedList = bd.PausedList
-	worktrees  = git.Worktrees
-	rebasing   = git.Rebasing
+	orphans   = liveness.OrphansIn
+	worktrees = git.Worktrees
+	rebasing  = git.Rebasing
 	// nestedHosts is each detached host tree a declared child holds an effort/<id> in
 	// (Spec D8), host path to branch; nil, with no git call, when no repo is declared.
 	nestedHosts = func() (map[string]string, error) {

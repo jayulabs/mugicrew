@@ -6,6 +6,15 @@ Grilling under way: %[1]s (read it with: bd show %[1]s)
 
 %[2]s
 
+## An adopted bead
+
+If this bead's body has an Adopted: line, the work is already done: its effort
+branch effort/%[1]s is the finished work of the bead the line names, adopted when
+the Chart was respun. Do NOT interview again and do not build a new throwaway.
+Check the branch with git log --oneline against the chart branch and read this
+bead's notes, then run the Record, integrate and close step with the existing
+work: integrate, append your Decisions-so-far line on the Chart, and close.
+
 Read crew doc defog-session.md and run its skeleton over this bead, in order,
 skipping its Claim step: the TUI claimed this bead when it launched you.
 

@@ -2,6 +2,7 @@
 
 Status: Accepted
 Amended by ADR 0314 (§1, §5: a P3 or P4 Initiative is Actionable only while its cut session waits on the human).
+Amended by ADR 0439 (§1: an Initiative whose cut session is exited or gone joins the waiting band, drained or not, at any priority).
 
 Date: 2026-10-14
 

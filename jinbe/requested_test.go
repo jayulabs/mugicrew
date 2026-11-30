@@ -7,123 +7,112 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/nami"
 )
 
-// requestedRig is a container's children as the graph holds them, with the
-// Conflict filing and supersede edges recorded (ADR 0261).
+// requestedRig is a container's children as a seeded bdtest graph holds them; the Conflict
+// filing, the close, the supersede edge and the moved blocks edges are read back from it
+// (ADR 0261).
 type requestedRig struct {
-	kids       []bd.Bead
-	filed      []bd.Successor
-	closed     map[string]string
-	supersedes [][2]string
-	deps       []bd.Bead // the beads blocked on ws-req
-	edges      [][2]string
+	g         *bdtest.Fake
+	container string
+	kind      contract.Kind
 }
 
-func rigRequested(t *testing.T, kind contract.Kind, status string) *requestedRig {
+// rigRequested seeds container (claimed) with a Landing and one requested-rebase request of
+// kind in status, plus the dependents blocked on the request.
+func rigRequested(t *testing.T, container bd.Bead, kind contract.Kind, status string, deps ...bd.Bead) *requestedRig {
 	t.Helper()
-	r := &requestedRig{closed: map[string]string{}}
-	r.kids = []bd.Bead{{ID: "ws-req", Kind: kind, Status: status, Description: "variant: " + nami.ConflictRequested}}
-	oKids, oClose, oSpawn, oSup, oOn, oAdd := childrenOfKind, closeBead, spawnChild, supersede, blockedOn, addBlocks
-	t.Cleanup(func() {
-		childrenOfKind, closeBead, spawnChild, supersede, blockedOn, addBlocks = oKids, oClose, oSpawn, oSup, oOn, oAdd
-	})
-	blockedOn = func(string) ([]bd.Bead, error) { return r.deps, nil }
-	addBlocks = func(blocked, blocker string) error {
-		e := [2]string{blocked, blocker}
-		if !slices.Contains(r.edges, e) {
-			r.edges = append(r.edges, e)
-		}
-		return nil
+	req := bd.Bead{ID: "ws-req", Kind: kind, Status: status, Parent: container.ID, Description: "variant: " + nami.ConflictRequested}
+	if status == "in_progress" {
+		req.Assignee = "someone-else"
 	}
-	childrenOfKind = func(_ string, k contract.Kind) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, b := range r.kids {
-			if b.Kind == k {
-				out = append(out, b)
-			}
-		}
-		return out, nil
+	beads := []bd.Bead{req, bdtest.Claimed(bd.Bead{ID: "ws-land", Kind: contract.KindLanding, Status: "in_progress", Parent: container.ID})}
+	for _, d := range deps {
+		d.BlockedBy = []string{"ws-req"}
+		beads = append(beads, d)
 	}
-	closeBead = func(id, reason string) error {
-		r.closed[id] = reason
-		for i := range r.kids {
-			if r.kids[i].ID == id {
-				r.kids[i].Status, r.kids[i].CloseReason, r.kids[i].Closed = "closed", reason, time.Now()
-			}
-		}
-		return nil
+	return &requestedRig{g: bdtest.New(t, append([]bd.Bead{container}, beads...)...), container: container.ID, kind: kind}
+}
+
+// conflicts are the container's children of the rig's kind other than the request.
+func (r *requestedRig) conflicts() []bd.Bead {
+	all, _ := r.g.List(bd.Query{All: true, Parent: r.container})
+	return slices.DeleteFunc(all, func(b bd.Bead) bool { return b.Kind != r.kind || b.ID == "ws-req" })
+}
+
+// supersedes are the beads the request supersedes.
+func (r *requestedRig) supersedes() []string {
+	rows, _ := r.g.Edges("ws-req", bd.Down, "supersedes")
+	var out []string
+	for _, e := range rows {
+		out = append(out, e.ID)
 	}
-	spawnChild = func(_ string, s bd.Successor) (string, bool, error) {
-		for _, k := range r.kids {
-			if k.Kind == s.Kind && k.Open() {
-				return k.ID, false, nil
-			}
+	return out
+}
+
+// blocked are the beads, other than the request's own, blocked on id.
+func (r *requestedRig) blocked(id string) []string {
+	all, _ := r.g.List(bd.Query{All: true})
+	var out []string
+	for _, b := range all {
+		if slices.Contains(b.BlockedBy, id) {
+			out = append(out, b.ID)
 		}
-		r.filed = append(r.filed, s)
-		r.kids = append(r.kids, bd.Bead{ID: "ws-conf", Kind: s.Kind, Status: "open", Description: s.Description, Created: time.Now().Add(time.Second)})
-		return "ws-conf", true, nil
 	}
-	supersede = func(old, n string) error {
-		for _, e := range r.supersedes {
-			if e == [2]string{old, n} {
-				return nil
-			}
-		}
-		r.supersedes = append(r.supersedes, [2]string{old, n})
-		return nil
-	}
-	return r
+	return out
 }
 
 func TestFileConflictSupersedesUnclaimedRequestedRebase(t *testing.T) {
 	head := func(string) (string, error) { return "tip", nil }
-	cp := openCheckpoint()
 	chart := bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open", Title: "A chart"}
 	for _, c := range []struct {
 		bead bd.Bead
 		kind contract.Kind
-	}{{cp, contract.KindConflict}, {chart, contract.KindChartConflict}} {
-		r := rigRequested(t, c.kind, "open")
-		for i := 0; i < 2; i++ { // the re-run converges
-			if err := fileConflict(c.bead, "newbase", nil, head, "ws-land"); err != nil {
-				t.Fatal(err)
+	}{{openCheckpoint(), contract.KindConflict}, {chart, contract.KindChartConflict}} {
+		t.Run(string(c.kind), func(t *testing.T) {
+			r := rigRequested(t, c.bead, c.kind, "open")
+			for i := 0; i < 2; i++ { // the re-run converges
+				if err := fileConflict(c.bead, "newbase", nil, head, "ws-land"); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if len(r.filed) != 1 {
-			t.Fatalf("%s: filed %d conflicts, want 1", c.kind, len(r.filed))
-		}
-		if got := r.closed["ws-req"]; got != "superseded: "+r.filed[0].Title {
-			t.Errorf("%s: request closed %q", c.kind, got)
-		}
-		if len(r.supersedes) != 1 || r.supersedes[0] != [2]string{"ws-req", "ws-conf"} {
-			t.Errorf("%s: supersede edges %v", c.kind, r.supersedes)
-		}
+			confs := r.conflicts()
+			if len(confs) != 1 {
+				t.Fatalf("filed %d conflicts, want 1", len(confs))
+			}
+			if req := r.g.Bead("ws-req"); req.Status != "closed" || req.CloseReason != "superseded: "+confs[0].Title {
+				t.Errorf("request %s %q", req.Status, req.CloseReason)
+			}
+			if got := r.supersedes(); !slices.Equal(got, []string{confs[0].ID}) {
+				t.Errorf("supersede edges %v, want the filed Conflict", got)
+			}
+		})
 	}
 }
 
 func TestFileConflictRecoversMissingSupersedeEdge(t *testing.T) {
-	r := rigRequested(t, contract.KindConflict, "closed")
+	r := rigRequested(t, openCheckpoint(), contract.KindConflict, "closed")
 	title := "Checkpoint ws-cp conflicts with main"
-	r.kids[0].CloseReason, r.kids[0].Closed = "superseded: "+title, time.Now()
-	r.kids = append(r.kids, bd.Bead{ID: "ws-conf", Kind: contract.KindConflict, Status: "open", Created: time.Now().Add(time.Second)})
+	r.g.Mutate("ws-req", func(b *bd.Bead) { b.CloseReason, b.Closed = "superseded: "+title, time.Now() })
+	r.g.Seed(bd.Bead{ID: "ws-conf", Kind: contract.KindConflict, Status: "open", Parent: "ws-cp", Created: time.Now().Add(time.Second)})
 	if err := fileConflict(openCheckpoint(), "b", nil, func(string) (string, error) { return "tip", nil }, "ws-land"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.supersedes) != 1 || r.supersedes[0] != [2]string{"ws-req", "ws-conf"} {
-		t.Errorf("supersede edges %v, want the missing edge added", r.supersedes)
+	if got := r.supersedes(); !slices.Equal(got, []string{"ws-conf"}) {
+		t.Errorf("supersede edges %v, want the missing edge added", got)
 	}
 }
 
 func TestFileConflictLeavesClaimedRequestedRebase(t *testing.T) {
-	r := rigRequested(t, contract.KindConflict, "in_progress")
+	r := rigRequested(t, openCheckpoint(), contract.KindConflict, "in_progress")
 	if err := fileConflict(openCheckpoint(), "newbase", nil, func(string) (string, error) { return "tip", nil }, "ws-land"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.closed) != 0 || len(r.filed) != 0 || len(r.supersedes) != 0 {
-		t.Errorf("closed %v filed %d edges %v, want the claimed request untouched", r.closed, len(r.filed), r.supersedes)
+	if req := r.g.Bead("ws-req"); req.Status != "in_progress" || len(r.conflicts()) != 0 || len(r.supersedes()) != 0 {
+		t.Errorf("request %s conflicts %v edges %v, want the claimed request untouched", req.Status, r.conflicts(), r.supersedes())
 	}
 }
 
@@ -138,27 +127,31 @@ func TestFileConflictIsBornDiscoveredFromItsLanding(t *testing.T) {
 		bead    bd.Bead
 		clashes []string
 		landing string
-		want    string
+		want    []string
 	}{
-		{"checkpoint rebase", openCheckpoint(), nil, "ws-land", "ws-land"},
-		{"checkpoint clash", openCheckpoint(), []string{"c"}, "ws-land", "ws-land"},
-		{"chart rebase", chart, nil, "ws-land", "ws-land"},
-		{"chart clash", chart, []string{"c"}, "ws-land", "ws-land"},
-		{"pre-review probe", openCheckpoint(), nil, "", ""},
+		{"checkpoint rebase", openCheckpoint(), nil, "ws-land", []string{"ws-land"}},
+		{"checkpoint clash", openCheckpoint(), []string{"c"}, "ws-land", []string{"ws-land"}},
+		{"chart rebase", chart, nil, "ws-land", []string{"ws-land"}},
+		{"chart clash", chart, []string{"c"}, "ws-land", []string{"ws-land"}},
+		{"pre-review probe", openCheckpoint(), nil, "", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			r := rigRequested(t, contract.KindConflict, "closed")
-			r.kids = nil
-			oCaused := causedBy
-			t.Cleanup(func() { causedBy = oCaused })
-			causedBy = func(string, contract.Kind) (string, bool, error) { return "", false, nil }
+			kind := contract.KindConflict
+			if c.bead.Kind == contract.KindChart {
+				kind = contract.KindChartConflict
+			}
+			r := rigRequested(t, c.bead, kind, "closed")
+			if c.landing == "" {
+				r.g.Seed(bdtest.Claimed(c.bead)) // the pre-review probe runs under the Checkpoint's claim
+			}
 			if err := fileConflict(c.bead, "base", c.clashes, head, c.landing); err != nil {
 				t.Fatal(err)
 			}
-			if len(r.filed) != 1 || r.filed[0].DiscoveredFrom != c.want {
-				t.Fatalf("filed %+v, want one with DiscoveredFrom %q", r.filed, c.want)
+			confs := r.conflicts()
+			if len(confs) != 1 || !slices.Equal(confs[0].DiscoveredFrom, c.want) {
+				t.Fatalf("filed %+v, want one discovered-from %v", confs, c.want)
 			}
-			if probe := strings.HasPrefix(r.filed[0].Description, "Found before review:"); probe != (c.landing == "") {
+			if probe := strings.HasPrefix(confs[0].Description, "Found before review:"); probe != (c.landing == "") {
 				t.Errorf("Found before review lead = %v for landing %q", probe, c.landing)
 			}
 		})
@@ -166,51 +159,52 @@ func TestFileConflictIsBornDiscoveredFromItsLanding(t *testing.T) {
 }
 
 func TestRequestedRebaseSupersedeKeepsDiscoveredFromOnTheRealConflict(t *testing.T) {
-	r := rigRequested(t, contract.KindConflict, "open")
+	r := rigRequested(t, openCheckpoint(), contract.KindConflict, "open")
 	if err := fileConflict(openCheckpoint(), "b", nil, func(string) (string, error) { return "tip", nil }, "ws-land"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.filed) != 1 || r.filed[0].DiscoveredFrom != "ws-land" || len(r.supersedes) != 1 {
-		t.Errorf("filed %+v supersedes %v, want the real one discovered-from ws-land and superseding the request", r.filed, r.supersedes)
+	confs := r.conflicts()
+	if len(confs) != 1 || !slices.Equal(confs[0].DiscoveredFrom, []string{"ws-land"}) || !slices.Equal(r.supersedes(), []string{confs[0].ID}) {
+		t.Errorf("filed %+v supersedes %v, want the real one discovered-from ws-land and superseding the request", confs, r.supersedes())
 	}
 }
 
 func TestFileConflictHandsOpenDependentsToTheConflict(t *testing.T) {
 	head := func(string) (string, error) { return "tip", nil }
 	deps := []bd.Bead{{ID: "ws-b1", Status: "open"}, {ID: "ws-b2", Status: "closed"}, {ID: "ws-b3", Status: "in_progress"}}
-	want := [][2]string{{"ws-b1", "ws-conf"}, {"ws-b3", "ws-conf"}}
+	check := func(t *testing.T, r *requestedRig, conf string) {
+		t.Helper()
+		if got := r.blocked(conf); !slices.Equal(got, []string{"ws-b1", "ws-b3"}) {
+			t.Errorf("blocked on %s = %v, want the open dependents only (closed ones are not edged)", conf, got)
+		}
+	}
 
-	r := rigRequested(t, contract.KindConflict, "open")
-	r.deps = deps
+	r := rigRequested(t, openCheckpoint(), contract.KindConflict, "open", deps...)
 	for i := 0; i < 2; i++ {
 		if err := fileConflict(openCheckpoint(), "b", nil, head, "ws-land"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(r.edges, want) {
-		t.Errorf("edges %v, want %v (closed dependents are not edged)", r.edges, want)
-	}
+	check(t, r, r.conflicts()[0].ID)
 
 	// crash after the close: the request is closed, no Conflict filed yet
-	r = rigRequested(t, contract.KindConflict, "closed")
-	r.deps = deps
-	r.kids[0].CloseReason, r.kids[0].Closed = "superseded: Checkpoint ws-cp conflicts with main", time.Now()
+	r = rigRequested(t, openCheckpoint(), contract.KindConflict, "closed", deps...)
+	r.g.Mutate("ws-req", func(b *bd.Bead) {
+		b.CloseReason, b.Closed = "superseded: Checkpoint ws-cp conflicts with main", time.Now()
+	})
 	if err := fileConflict(openCheckpoint(), "b", nil, head, "ws-land"); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.edges, want) {
-		t.Errorf("after close crash: edges %v, want %v", r.edges, want)
-	}
+	check(t, r, r.conflicts()[0].ID)
 
 	// crash after the file: Conflict open, edges and supersede missing
-	r = rigRequested(t, contract.KindConflict, "closed")
-	r.deps = deps
-	r.kids[0].CloseReason, r.kids[0].Closed = "superseded: Checkpoint ws-cp conflicts with main", time.Now()
-	r.kids = append(r.kids, bd.Bead{ID: "ws-conf", Kind: contract.KindConflict, Status: "open", Created: time.Now().Add(time.Second)})
+	r = rigRequested(t, openCheckpoint(), contract.KindConflict, "closed", deps...)
+	r.g.Mutate("ws-req", func(b *bd.Bead) {
+		b.CloseReason, b.Closed = "superseded: Checkpoint ws-cp conflicts with main", time.Now()
+	})
+	r.g.Seed(bd.Bead{ID: "ws-conf", Kind: contract.KindConflict, Status: "open", Parent: "ws-cp", Created: time.Now().Add(time.Second)})
 	if err := fileConflict(openCheckpoint(), "b", nil, head, "ws-land"); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.edges, want) {
-		t.Errorf("after file crash: edges %v, want %v", r.edges, want)
-	}
+	check(t, r, "ws-conf")
 }

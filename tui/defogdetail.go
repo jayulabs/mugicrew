@@ -21,7 +21,7 @@ func (t defogTab) detailVP() viewport.Model {
 
 var leafWords = map[lstate]string{
 	sReady: "ready", sBlocked: "blocked", sPaused: "paused", sLaunching: "launching",
-	sLive: "live", sTurn: "your turn", sAsk: "needs approval", sDone: "done — /exit", sExited: "exited",
+	sLive: "live", sTurn: "your turn", sAsk: "needs approval", sDone: "done — /exit", sExited: "exited", sGone: "session gone",
 	sUndraft: "awaiting un-draft",
 }
 
@@ -175,7 +175,7 @@ func (t defogTab) rowText(r dRow) string {
 	}
 	switch {
 	case b.Status == "closed": // no state field: the close line lives in beadBody
-	case r.leaf():
+	case r.leaf() || bd.AwaitingUndraft(*b): // a waiting Approval is no session leaf, yet its state is the wait
 		field(&h, "state", leafWords[g.leafState(b)])
 	default:
 		field(&h, "liveness", livenessLine(g.liveOf(b), b))
@@ -193,9 +193,13 @@ func (t defogTab) rowText(r dRow) string {
 	if anc := g.inheritedPause(b); anc != "" {
 		field(&h, "paused", "manual via "+anc)
 	}
+	isRemnant := g.chartRemnant(b)
+	if isRemnant { // the stranded lists, one fact a line, in place of the body paragraph
+		remnantFields(&h, b, g.respinWaitText(b))
+	}
 	field(&h, "enter", t.enterField(r))
 	parts := []string{strings.TrimRight(h.String(), "\n")}
-	if body := g.beadBody(b, true); body != "" {
+	if body := g.beadBody(b, true); body != "" && !isRemnant {
 		parts = append(parts, body)
 	}
 	return strings.Join(parts, "\n\n")

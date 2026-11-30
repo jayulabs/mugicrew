@@ -5,8 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contexts"
@@ -21,16 +23,15 @@ var (
 	probeGetPipeline  = forge.GetPipeline
 	probeMainPipeline = forge.MainPipeline
 
-	probeShow           = bd.Show
-	probeRollbackTarget = bd.RollbackTarget
-	probeRepoOf         = contexts.RepoOf
-	probeRepos          = contexts.Repos
-	probeFetch          = git.Repo.FetchTracking
-	probeForgeRemote    = git.Repo.ForgeRemote
-	probeLandedOn       = git.Repo.LandedBaseOn
-	probeForeignScan    = git.Repo.ForeignScan
-	probeMainline       = git.Repo.Mainline
-	probeRepoProject    = func(r git.Repo) (forge.Project, error) { return git.SameHostProject(r, git.Repo.ForgeProject) }
+	probeRepoOf      = contexts.RepoOf
+	probeRepos       = contexts.Repos
+	probeFetch       = git.Repo.FetchTracking
+	probeFetchPush   = git.Repo.FetchTrackingPush
+	probeForgeRemote = git.Repo.ForgeRemote
+	probeLandedOn    = git.Repo.LandedBaseOn
+	probeForeignScan = git.Repo.ForeignScan
+	probeMainline    = git.Repo.Mainline
+	probeRepoProject = func(r git.Repo) (forge.Project, error) { return git.SameHostProject(r, git.Repo.ForgeProject) }
 )
 
 const probeUsage = "usage: mugicrew probe mr (<ref> | --branch <b>) | pipeline <ref> (<id> | --main) | landed <id> | foreign [--context <c>]"
@@ -127,7 +128,7 @@ func probeBranchProject(branch string, ws forge.Project) (forge.Project, error) 
 	if id == "" {
 		return ws, nil
 	}
-	b, err := probeShow(id)
+	b, err := bd.Show(id)
 	if err != nil {
 		return forge.Project{}, fmt.Errorf("probe mr --branch %s: %w", branch, err)
 	}
@@ -179,13 +180,30 @@ func probePipeline(argv []string) (string, error) {
 	return pl.Status, nil
 }
 
+// probeWarn is where probe's fallback warning goes; a var so a test captures it.
+var probeWarn io.Writer = os.Stderr
+
 // probeMainRef is the mainline ref landed and foreign read in repo r: under gitlab the
 // Forge's main fetched into its remote-tracking ref (never a fast-forward of local
-// main, so a re-run is a no-op); under local, local main with no fetch.
+// main, so a re-run is a no-op); under push the same through the helper-free fetch,
+// falling back to local main with a stderr warning when the remote gives no answer;
+// under local, local main with no fetch.
 func probeMainRef(r git.Repo) (string, error) {
 	name, err := git.LandStrategyName()
 	if err != nil {
 		return "", fmt.Errorf("probe: %w", err)
+	}
+	if name == git.LandStrategyPush {
+		ref, err := probeFetchPush(r, probeForgeRemote(r))
+		var na *git.RemoteNoAnswer
+		if errors.As(err, &na) {
+			fmt.Fprintf(probeWarn, "probe: remote %s gave no answer; reading local main: %s\n", na.Remote, strings.TrimSpace(na.Stderr))
+			return probeMainline(r), nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("probe: fetch the remote's main: %w", err)
+		}
+		return ref, nil
 	}
 	if name != git.LandStrategyGitlab {
 		return probeMainline(r), nil
@@ -201,7 +219,7 @@ func probeLanded(argv []string) (string, error) {
 	if len(argv) != 1 {
 		return "", errors.New(probeUsage)
 	}
-	b, err := probeShow(argv[0])
+	b, err := bd.Show(argv[0])
 	if err != nil {
 		return "", fmt.Errorf("probe landed %s: %w", argv[0], err)
 	}
@@ -211,7 +229,7 @@ func probeLanded(argv []string) (string, error) {
 	case contract.KindChart, contract.KindCheckpoint:
 		trailer = git.TrailerFor(string(b.Kind), b.ID)
 	case contract.KindRollback:
-		target, ok, err := probeRollbackTarget(b.ID)
+		target, ok, err := bd.RollbackTarget(b.ID)
 		if err != nil {
 			return "", fmt.Errorf("probe landed %s: %w", b.ID, err)
 		}
@@ -220,7 +238,7 @@ func probeLanded(argv []string) (string, error) {
 		}
 		trailer = git.RevertsTrailer(string(contract.KindCheckpoint), target)
 		// a Rollback's repo is its target's unless it carries its own stamp (Jinbe's decidingBead)
-		if cp, err := probeShow(target); err == nil && bd.RepoStampOf(b) == "" {
+		if cp, err := bd.Show(target); err == nil && bd.RepoStampOf(b) == "" {
 			repoBead = cp
 		}
 	default:

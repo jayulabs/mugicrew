@@ -137,7 +137,7 @@ func cleanup(inv Inventory, target string, set []bd.Bead) (removed, kept []Item)
 		if len(b.Drafts) == 0 {
 			continue
 		}
-		err := dropDrafts(beads[b.ID], "target", target)
+		err := dropDrafts(beads[b.ID], bd.AcceptedRace("0462", "3: withdraw cleanup"), "target", target)
 		if err == nil {
 			removed = append(removed, Item{Kind: ItemDrafts, Bead: b.ID, Path: strings.Join(b.Drafts, ", ")})
 		} else {

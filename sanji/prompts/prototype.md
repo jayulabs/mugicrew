@@ -15,6 +15,14 @@ ADR/GLOSSARY commits happen there and reach chart/<chart-id> when you run
 mugicrew integrate. Commit them as git commit -m "docs(%[1]s): <subject>". The throwaway does NOT: it is never integrated onto your effort branch
 or chart/<chart-id>, only pushed to the side ref below.
 
+## An adopted bead
+
+If this bead's body has an Adopted: line, the work is already done: effort/%[1]s
+is the finished work of the bead the line names, adopted when the Chart was
+respun, and the side ref was copied to this Chart. Build no new throwaway and run
+no new interview: check the branch against chart/<chart-id> and read this bead's
+notes, then integrate, append your Decisions-so-far line on the Chart, and close.
+
 ## Push the throwaway to the side ref
 
 This is throwaway code: it is pushed to a LOCAL side ref for lineage and is NEVER

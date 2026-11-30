@@ -59,7 +59,7 @@ func TestSwapDrainsAndRestartsOntoStartupPath(t *testing.T) {
 	l, b, started, release, _ := blockingLoop(t)
 	bin, swap, _, _ := swapStubs(t, l)
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	<-started
 	swap(2)
 	var s State
@@ -81,12 +81,13 @@ func TestSwapDrainsAndRestartsOntoStartupPath(t *testing.T) {
 // release ends it.
 func TestSwapWaitsForFileAndStrictVersion(t *testing.T) {
 	captureEvents(t)
-	l, _, _, _, _ := blockingLoop(t)
-	idle(l)
+	l, _, _, _, g := blockingLoop(t)
+	idle(g, l)
+	polled := firstPoll(t, g)
 	_, swap, missing, version := swapStubs(t, l)
 	sig := make(chan os.Signal, 2)
-	res, _ := runFull(l, sig)
-	time.Sleep(30 * time.Millisecond) // Run has recorded the identity
+	res, _ := runFull(t, l, sig)
+	<-polled // Run has recorded the identity
 	missing(true)
 	select {
 	case got := <-res:
@@ -102,13 +103,8 @@ func TestSwapWaitsForFileAndStrictVersion(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	version.Store("1.3.0")
-	select {
-	case got := <-res:
-		if got.err != nil || got.r == nil || got.r.Rev != "1.3.0" {
-			t.Fatalf("Run = %+v, %v; want Restart at 1.3.0", got.r, got.err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no restart once the strict release answered")
+	if got := <-res; got.err != nil || got.r == nil || got.r.Rev != "1.3.0" {
+		t.Fatalf("Run = %+v, %v; want Restart at 1.3.0", got.r, got.err)
 	}
 }
 
@@ -118,7 +114,7 @@ func TestStopDuringSwapDrainWinsAndCancelReverts(t *testing.T) {
 	l, b, started, release, _ := blockingLoop(t)
 	bin, swap, _, _ := swapStubs(t, l)
 	sig := make(chan os.Signal, 2)
-	res, states := runFull(l, sig)
+	res, states := runFull(t, l, sig)
 	<-started
 	swap(2)
 	for s := range states {
@@ -145,7 +141,7 @@ func TestStopDuringSwapDrainWinsAndCancelReverts(t *testing.T) {
 
 // A loop without a SwapPath (from source, pinned) never compares anything.
 func TestNoSwapPathNeverSwaps(t *testing.T) {
-	l := idle(&Loop{})
+	l := &Loop{}
 	l.swapKnown = true
 	l.checkSwap() // Swapped("", zero) would be true on a missing file
 	if l.restart != nil {

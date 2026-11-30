@@ -8,9 +8,6 @@ import (
 	"jayulabs.org/mugicrew/bd"
 )
 
-// listComments is the comments read, a seam so tests never exec bd.
-var listComments = bd.Comments
-
 // commentKey is a bead's comments at one snapshot count: a new comment bumps the
 // count, which misses the cache and refetches.
 type commentKey struct {
@@ -71,7 +68,7 @@ func (m Model) syncComments() (Model, tea.Cmd) {
 	m.comments[k] = commentEntry{loading: true}
 	// ponytail: no pruning; one entry per (bead viewed, count) a session, a few KB.
 	return m, func() tea.Msg {
-		cs, err := listComments(k.id)
+		cs, err := bd.Comments(k.id)
 		return commentsMsg{k.id, k.n, cs, err}
 	}
 }

@@ -73,11 +73,25 @@ func tmuxName(beadID string) string { return strings.NewReplacer(".", "_", ":", 
 
 // tmuxCmd is `tmux -S sock args...` with TMUX and TMUX_PANE dropped from its
 // environment, so it nests inside the user's own tmux instead of being refused
-// (ADR 0042 §4).
+// (ADR 0042 §4), and with launcherOnlyEnv dropped too, so a tmux server this
+// command starts never captures them.
 func tmuxCmd(sock string, args ...string) *exec.Cmd {
 	cmd := exec.Command("tmux", append([]string{"-S", sock}, args...)...)
-	cmd.Env = noTMUX(os.Environ())
+	cmd.Env = withoutLauncherOnly(noTMUX(os.Environ()))
 	return cmd
+}
+
+// launcherOnlyEnv are the variables that never cross into tmux from a launcher:
+// a process descended from an AFK effort carries them, but neither a pane's agent
+// nor a tmux server mugicrew starts may.
+var launcherOnlyEnv = []string{eventlog.EffortEnv, eventlog.PublishEnv}
+
+// withoutLauncherOnly is a copy of env without any launcherOnlyEnv entry.
+func withoutLauncherOnly(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(launcherOnlyEnv, k)
+	})
 }
 
 // noTMUX is a copy of env without TMUX and TMUX_PANE.
@@ -91,19 +105,29 @@ func noTMUX(env []string) []string {
 // note): the only -e a launch or resume passes.
 const envFileVar = "MUGICREW_ENV_FILE"
 
-// writeEnvFile writes the launcher's env, minus TMUX and TMUX_PANE, to a fresh
-// 0600 file under $XDG_RUNTIME_DIR (else os.TempDir()) and returns its path. The
-// tmux server would hand a pane the env it captured at its own start, and a tmux
-// client command is too small to carry the env inline, so the
-// pane's hitl-run reads it from here. KEY=VAL entries are NUL-separated, like
-// /proc/self/environ, so a newline in a value survives. extra (an AgentCommand's
-// profile Env) follows the launcher's env, so applying the file in order lets it
-// win (ADR 0125): a credential rides here, never in argv.
+// writeEnvFile writes the launcher's env, minus TMUX, TMUX_PANE and
+// launcherOnlyEnv, to a fresh 0600 file under $XDG_RUNTIME_DIR (else
+// os.TempDir()) and returns its path. The tmux server would hand a pane the env
+// it captured at its own start, and a tmux client command is too small to carry
+// the env inline, so the pane's hitl-run reads it from here. KEY=VAL entries are
+// NUL-separated, like /proc/self/environ, so a newline in a value survives.
+// extra (an AgentCommand's profile Env) follows the launcher's env, so applying
+// the file in order lets it win (ADR 0125): a credential rides here, never in
+// argv.
 // ponytail: a pane that dies before hitl-run applies the file (a broken exe)
 // leaves it behind; $XDG_RUNTIME_DIR is per-user and cleared at logout. Sweep
 // stale mugicrew-env-* files on Start if the os.TempDir() fallback matters.
 func writeEnvFile(extra map[string]string) (string, error) {
-	env := noTMUX(os.Environ())
+	return writeEnvFileWithout(extra)
+}
+
+// writeEnvFileWithout is writeEnvFile with every inherited entry of the named
+// variables dropped before extra is added, so extra is their only source.
+func writeEnvFileWithout(extra map[string]string, drop ...string) (string, error) {
+	env := slices.DeleteFunc(withoutLauncherOnly(noTMUX(os.Environ())), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(drop, k)
+	})
 	for k, v := range extra {
 		env = append(env, k+"="+v)
 	}
@@ -554,7 +578,7 @@ func Start(b bd.Bead, ac contract.AgentCommand) error {
 	// A fresh launch means no session: gone reads as never launched (ADR 0038 §1),
 	// so any Drafts are a dead session's, and the new one's idempotency guards must
 	// not adopt them (ADR 0059 §6) — a repo-root leaf is never an orphan to drop.
-	if err := DropDrafts(b); err != nil {
+	if err := DropDrafts(b, bd.UnderClaim(b.ID)); err != nil {
 		removeFiles(env, argv)
 		teardown()
 		return err
@@ -583,13 +607,15 @@ func respawnArgs(sess, cwd string, pane []string, b bd.Bead) []string {
 }
 
 // unmarkArgs is the ;-led set-option argv unsetting session sess's waiting bit,
-// Closing mark and Auto-exit deadline, so a fresh or resumed pane starts not
-// waiting (ADR 0099 §6) and disarmed (ADR 0111), and a resume after a failed
+// Closing mark, Auto-exit deadline and grace deadline, so a fresh or resumed pane
+// starts not waiting (ADR 0099 §6), disarmed (ADR 0111) and with no deadline
+// from a previous life (ADR 0447 §3), and a resume after a failed
 // close doesn't read Closing (ADR 0108 §2).
 func unmarkArgs(sess string) []string {
 	return []string{";", "set-option", "-u", "-t", exact(sess) + ":", "@waiting",
 		";", "set-option", "-u", "-t", exact(sess) + ":", "@closing",
-		";", "set-option", "-u", "-t", exact(sess) + ":", "@autofinish"}
+		";", "set-option", "-u", "-t", exact(sess) + ":", "@autofinish",
+		";", "set-option", "-u", "-t", exact(sess) + ":", "@grace"}
 }
 
 // resumePane is a paneArgs wrapper command started in resume mode, so hitl-run
@@ -647,26 +673,21 @@ func Resume(b bd.Bead, s Info, h contract.Harness) error {
 	return nil
 }
 
-// deleteDrafts is bd.DeleteDrafts, a var so Start and Drop are testable without
-// a live bd.
-var deleteDrafts = func(creator string) ([]string, []bd.BranchOutcome, error) {
-	return bd.DeleteDrafts(creator, bd.UnderClaim(creator))
-}
-
 // DropDrafts deletes the Drafts of b's dropped or gone session (ADR 0059 §6),
 // so a relaunch's idempotency guards don't adopt the dead session's work,
 // recording draft.deleted with b's common attrs and the ids, or draft.failed,
 // then each deleted container Draft's branch outcome.
-// None records nothing.
-func DropDrafts(b bd.Bead) error { return DropDraftsWith(b) }
+// None records nothing. s is the caller's one Serializer for the delete and the
+// raise_merges clear: a claim on b for a live session, an accepted race over a closed set.
+func DropDrafts(b bd.Bead, s bd.Serializer) error { return DropDraftsWith(b, s) }
 
 // DropDraftsWith is DropDrafts with extra attrs on every event it records (withdraw
 // and cancel cleanup add the verb's target, Spec mc-5rttm D6).
-func DropDraftsWith(b bd.Bead, extra ...any) error {
+func DropDraftsWith(b bd.Bead, s bd.Serializer, extra ...any) error {
 	attrs := append(eventlog.BeadAttrs(b), extra...)
-	ids, branches, err := deleteDrafts(b.ID)
+	ids, branches, err := bd.DeleteDrafts(b.ID, s)
 	if err == nil { // always: b may be a copy older than the reconcile that wrote the merges
-		err = clearMetadata(b.ID, luffy.RaiseMergesMeta) // a drop forgets a raise's merges (ADR 0096 §6)
+		err = bd.ClearMetadataUnder(b.ID, luffy.RaiseMergesMeta, s) // a drop forgets a raise's merges (ADR 0096 §6)
 	}
 	err = eventlog.RecordDrafts("draft.deleted", b.ID, ids, err, attrs...)
 	eventlog.RecordBranches(branches, attrs...)
@@ -719,7 +740,7 @@ func Drop(b bd.Bead, s Info) error {
 	if err := killSession(sock, []string{"kill-session", "-t", exact(tmuxName(b.ID))}); err != nil {
 		return err
 	}
-	err = DropDrafts(b) // both run: the session is gone, so a retried drop can't kill again
+	err = DropDrafts(b, bd.UnderClaim(b.ID)) // both run: the session is gone, so a retried drop can't kill again
 	if s.Worktree == "" {
 		return err
 	}
@@ -919,7 +940,9 @@ func launchTUI(sock, cwd, exe string, args ...string) error {
 	if nested {
 		extra = map[string]string{NestedEnv: "1"}
 	}
-	env, err := writeEnvFile(extra)
+	// The launcher is the only authority on the nested flag (ADR 0321): an
+	// inherited one never reaches the pane.
+	env, err := writeEnvFileWithout(extra, NestedEnv)
 	if err != nil {
 		return err
 	}

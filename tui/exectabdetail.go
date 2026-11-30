@@ -227,25 +227,7 @@ func (t execTab) rowText(r eRow) string {
 	}
 	isRemnant := b.Kind == contract.KindRemnant
 	if isRemnant { // the stranded lists, one fact a line, in place of the body paragraph
-		rb := bd.ParseRemnantBody(b.Description)
-		if tip := rb.LandedTip(); tip != "" {
-			field("landed tip", tip)
-		}
-		if l, ok := strings.CutPrefix(rb.StrandedLine(), "Stranded: "); ok {
-			field("stranded", l)
-		}
-		for _, e := range rb.Kept() {
-			field("kept", e.Value)
-		}
-		for _, c := range rb.Children() {
-			field("child", c.Value)
-		}
-		for _, e := range rb.Errands() {
-			field("errand", e)
-		}
-		if w := g.respinWaitText(b); w != "" {
-			field("respin", w)
-		}
+		remnantFields(&h, b, g.respinWaitText(b))
 	}
 	field("enter", t.enterField(r))
 	out := []string{strings.TrimRight(h.String(), "\n")}

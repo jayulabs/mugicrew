@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// edge/bead build lineageSQL rows without bd.
+// edge/bead build lineageRows rows without bd.
 func edge(from, to, typ string) []string { return []string{"e", from, to, typ} }
 func bead(id, kind, created string) []string {
 	return []string{"b", id, kind, created}
@@ -165,5 +165,32 @@ func TestLineageSpineReroutedSignal(t *testing.T) {
 		if got := spineIDs(t, l, from); !slices.Equal(got, want) {
 			t.Errorf("Spine(%s) = %v, want %v", from, got, want)
 		}
+	}
+}
+
+func TestLineageSpineThroughChartRemnant(t *testing.T) {
+	l := NewLineage([][]string{
+		bead("sg", "kind:signal", "2026-10-01"), bead("ch1", "kind:chart", "2026-10-02"),
+		bead("rm", "kind:remnant", "2026-10-03"), bead("ch2", "kind:chart", "2026-10-04"),
+		edge("ch1", "sg", "caused-by"), edge("rm", "ch1", "parent-child"), edge("ch2", "rm", "caused-by"),
+		edge("ch1", "ch2", "supersedes"),
+	})
+	want := []string{"sg:signal", "ch1:chart", "ch2:chart"}
+	for _, from := range []string{"sg", "ch1", "ch2"} {
+		if got := spineIDs(t, l, from); !slices.Equal(got, want) {
+			t.Errorf("Spine(%s) = %v, want %v", from, got, want)
+		}
+	}
+}
+
+// The Remnant hop alone, with no supersedes edge to fall back on, still reaches the Signal.
+func TestLineageSpineRootHopsAChartRemnantToItsParent(t *testing.T) {
+	l := NewLineage([][]string{
+		bead("sg", "kind:signal", "2026-10-01"), bead("ch1", "kind:chart", "2026-10-02"),
+		bead("rm", "kind:remnant", "2026-10-03"), bead("ch2", "kind:chart", "2026-10-04"),
+		edge("ch1", "sg", "caused-by"), edge("rm", "ch1", "parent-child"), edge("ch2", "rm", "caused-by"),
+	})
+	if got := spineIDs(t, l, "ch2"); len(got) == 0 || got[0] != "sg:signal" {
+		t.Errorf("Spine(ch2) = %v, want it rooted at the Signal", got)
 	}
 }

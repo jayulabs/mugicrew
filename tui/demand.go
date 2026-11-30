@@ -12,13 +12,6 @@ import (
 	"jayulabs.org/mugicrew/bd"
 )
 
-var (
-	listWithAncestors = bd.ListWithAncestors
-	listSubtree       = bd.ListSubtree // a bead's group head and whole subtree in two bd calls
-	listChildren      = bd.ListChildren
-	listDependents    = bd.DependentIDs
-)
-
 // demandMsg is a fetch's result. A reveal fetch carries the generation that started it
 // and what to do once the beads are in; a Goto fetch has neither.
 type demandMsg struct {
@@ -54,7 +47,7 @@ func (m Model) fetchReveal(id string, scope bool, then func(Model, string) (Mode
 	}
 	m.setStatus("fetching " + id + "…")
 	return m, func() tea.Msg {
-		beads, err := listWithAncestors(id)
+		beads, err := bd.ListWithAncestors(id)
 		return demandMsg{gen: gen, beads: beads, err: err, id: id, then: then, undo: undo}
 	}
 }
@@ -107,7 +100,7 @@ func (m Model) gotoFetch() tea.Cmd {
 	}
 	gen := m.gotoGen
 	return func() tea.Msg {
-		deps, err := listDependents(id)
+		deps, err := bd.DependentIDs(id)
 		for _, d := range deps {
 			if !loaded[d] && !slices.Contains(need, d) {
 				need = append(need, d)
@@ -115,11 +108,11 @@ func (m Model) gotoFetch() tea.Cmd {
 		}
 		var got []bd.Bead
 		if err == nil {
-			got, err = listByID(need)
+			got, err = bd.ListByID(need)
 		}
 		if err == nil && kids {
 			var ch []bd.Bead
-			ch, err = listChildren(id)
+			ch, err = bd.ListChildren(id)
 			got = append(got, ch...)
 		}
 		return demandMsg{forGoto: true, gen: gen, beads: got, err: err}

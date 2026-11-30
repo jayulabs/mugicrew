@@ -65,9 +65,31 @@ func AutoExitSetting(root string) AutoExit {
 	return AutoExit{D: l.v, Source: l.source, Unusable: l.unusable, Shared: l.shared, SharedSet: l.sharedSet}
 }
 
+// BackgroundGrace is the resolved background_grace period and where it came
+// from, from one read. It is config-only (ADR 0447 §5): no Settings row.
+type BackgroundGrace struct {
+	D        time.Duration // the period in force; 0 is off
+	Source   string        // "local" | "config.toml" | "default"
+	Unusable string        // the first layer skipped as unusable; "" if none
+}
+
+// DefaultBackgroundGrace is the built-in background_grace period (ADR 0447 §5).
+const DefaultBackgroundGrace = 5 * time.Minute
+
+// BackgroundGraceSetting layers background_grace exactly as AutoExitSetting
+// layers auto_exit (ADR 0112 §1-3): local, then checked-in, then
+// DefaultBackgroundGrace, re-read on every call. A layer's value is a Go
+// duration string; 0 is off. A missing key falls through silently; a bare
+// integer, a negative value or bad syntax warns config.unusable and falls
+// through.
+func BackgroundGraceSetting(root string) BackgroundGrace {
+	l := resolve(root, readBackgroundGrace, DefaultBackgroundGrace)
+	return BackgroundGrace{D: l.v, Source: l.source, Unusable: l.unusable}
+}
+
 // LandStrategy is the resolved land_strategy and where it came from, from one read.
 type LandStrategy struct {
-	Name     string // "local" | "gitlab"
+	Name     string // "local" | "push" | "gitlab"
 	Source   string // "local" | "config.toml" | "default"
 	Unusable string // the first layer skipped as unusable; "" if none
 	// UnusableValue is that layer's rejected land_strategy as written (%v), for errors.
@@ -81,7 +103,7 @@ const DefaultLandStrategy = git.LandStrategyLocal
 
 // LandStrategySetting layers land_strategy the way AutoExitSetting layers auto_exit:
 // local, then checked-in, then DefaultLandStrategy, re-read on every call. Any
-// value other than "local" or "gitlab" warns config.unusable and falls through.
+// value other than "local", "push" or "gitlab" warns config.unusable and falls through.
 func LandStrategySetting(root string) LandStrategy {
 	l := resolve(root, readLandStrategy, DefaultLandStrategy)
 	ls := LandStrategy{Name: l.v, Source: l.source, Unusable: l.unusable, Shared: l.shared, SharedSet: l.sharedSet}
@@ -118,7 +140,7 @@ func init() {
 func LandStrategyAt(root string) (string, error) {
 	s := LandStrategySetting(root)
 	if s.Unusable != "" {
-		return "", fmt.Errorf("land_strategy %q in %s is unusable (want local or gitlab)", s.UnusableValue, s.Unusable)
+		return "", fmt.Errorf("land_strategy %q in %s is unusable (want local, push or gitlab)", s.UnusableValue, s.Unusable)
 	}
 	return s.Name, nil
 }
@@ -408,6 +430,25 @@ func readAutoExit(path string) (time.Duration, cfglayer.State) {
 	d, err := time.ParseDuration(*cfg.AutoExit)
 	if err != nil || d < 0 {
 		slog.Warn("config.unusable", "path", path, "auto_exit", *cfg.AutoExit)
+		return 0, cfglayer.Unusable
+	}
+	return d, cfglayer.Set
+}
+
+// readBackgroundGrace decodes background_grace from one config file; path "" is missing.
+func readBackgroundGrace(path string) (time.Duration, cfglayer.State) {
+	var cfg struct {
+		BackgroundGrace *string `toml:"background_grace"`
+	}
+	if state := cfglayer.Decode(path, &cfg); state != cfglayer.Set {
+		return 0, state
+	}
+	if cfg.BackgroundGrace == nil {
+		return 0, cfglayer.Missing
+	}
+	d, err := time.ParseDuration(*cfg.BackgroundGrace)
+	if err != nil || d < 0 {
+		slog.Warn("config.unusable", "path", path, "background_grace", *cfg.BackgroundGrace)
 		return 0, cfglayer.Unusable
 	}
 	return d, cfglayer.Set

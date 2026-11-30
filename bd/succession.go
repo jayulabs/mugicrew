@@ -36,7 +36,7 @@ type Successor struct {
 	Context        string     // successor container only: the context: label to carry; "" adds none
 	Repo           string     // successor container only: the repo:<dir> stamp to copy; "" adds none
 	ExternalRef    string     // bd external_ref the bead carries (an unparented create or a successor spawn); "" adds none
-	Metadata       string     // bd metadata, a JSON object, set at create; "" adds none (CreateDraft only: a spawn's CreateSpec has no Metadata)
+	Metadata       string     // bd metadata, a JSON object, set at create; "" adds none
 	PrioritySource string     // successor spawn only: the bead whose own priority is stamped at birth in place of the caused-by predecessor (a pivot's obsoleted Checkpoint, ADR 0419); "" stamps the predecessor
 	Serializer     Serializer // a spawn's exclusion, copied onto its CreateSpec (ADR 0413); nil is a plain insert
 }
@@ -222,13 +222,18 @@ const (
 	PushedBackReason = "pushed back:"
 )
 
+// researchDir is the directory a research doc lands in, at the Workspace root or
+// under a focused context's directory. ResearchedReason's pointer names it.
+const researchDir = "docs/research/"
+
 // The outcome words of a completed defog bead's close (ADR 0399): a grilling's
-// answered:, a research's Wrote docs/research/ pointer, a prototype's prototyped:.
-// WithdrawnReason is the human's drop of one defog bead. The readers of closed
-// defog children count only the first three as decisions.
+// answered:, a research's Wrote <path>: pointer (IsResearchedReason), a
+// prototype's prototyped:. WithdrawnReason is the human's drop of one defog
+// bead. The readers of closed defog children count only the first three as
+// decisions.
 const (
 	AnsweredReason   = "answered:"
-	ResearchedReason = "Wrote docs/research/"
+	ResearchedReason = "Wrote "
 	PrototypedReason = "prototyped:"
 	WithdrawnReason  = "withdrawn"
 )
@@ -371,16 +376,25 @@ func spawnLabels(s Successor) []string {
 	return labels
 }
 
-// errSpawnMetadata refuses a Spawn…IfAbsent whose Successor sets Metadata: a CreateSpec
-// has none, so it would be lost silently. CreateDraft carries it.
-var errSpawnMetadata = errors.New("a spawn cannot carry Successor.Metadata; use CreateDraft")
+// spawnMeta is s.Metadata (a JSON object) as a CreateSpec's Meta; "" is nil.
+func spawnMeta(s Successor) (Meta, error) {
+	if s.Metadata == "" {
+		return nil, nil
+	}
+	var m Meta
+	if err := json.Unmarshal([]byte(s.Metadata), &m); err != nil {
+		return nil, fmt.Errorf("successor metadata %q: %w", s.Metadata, err)
+	}
+	return m, nil
+}
 
 // successorSpec is successorCreateArgs' create as a CreateSpec: the same type, labels, parent,
 // deps (caused-by pred first, then extra), title and Draft status, with s.Serializer.
 // The two derivations are held together by TestSpecArgsParity.
 func successorSpec(predID string, s Successor, extra ...Edge) (CreateSpec, error) {
-	if s.Metadata != "" {
-		return CreateSpec{}, errSpawnMetadata
+	meta, err := spawnMeta(s)
+	if err != nil {
+		return CreateSpec{}, err
 	}
 	title := s.Title
 	var deps []Edge
@@ -390,13 +404,14 @@ func successorSpec(predID string, s Successor, extra ...Edge) (CreateSpec, error
 	}
 	return CreateSpec{Type: spawnType(s), Title: title, Description: s.Description, Parent: s.Parent,
 		Labels: spawnLabels(s), Deps: append(deps, extra...), ExternalRef: s.ExternalRef,
-		Deferred: s.DraftedBy != "", NoInherit: true, Serializer: s.Serializer}, nil
+		Deferred: s.DraftedBy != "", NoInherit: true, Metadata: meta, Serializer: s.Serializer}, nil
 }
 
 // childSpec is childCreateArgs' create as a CreateSpec.
 func childSpec(parentID string, s Successor) (CreateSpec, error) {
-	if s.Metadata != "" {
-		return CreateSpec{}, errSpawnMetadata
+	meta, err := spawnMeta(s)
+	if err != nil {
+		return CreateSpec{}, err
 	}
 	var deps []Edge
 	if s.CausedBy != "" {
@@ -407,7 +422,7 @@ func childSpec(parentID string, s Successor) (CreateSpec, error) {
 	}
 	return CreateSpec{Type: spawnType(s), Title: stripTitle(s.Title, "parent", parentID), Description: s.Description,
 		Parent: parentID, Labels: spawnLabels(s), Deps: deps, Deferred: s.DraftedBy != "", NoInherit: true,
-		Serializer: s.Serializer}, nil
+		Metadata: meta, Serializer: s.Serializer}, nil
 }
 
 // spawnType is the bd type of a spawn: epic for a container, else task (ADR 0002).
@@ -455,6 +470,35 @@ func ContextOf(b Bead) string {
 // headless Spec has no such predecessor and returns ("", false, nil).
 func CausedBy(id string, want contract.Kind) (predID string, found bool, err error) {
 	return kindAlong(id, Down, "caused-by", want)
+}
+
+// CausedByAcrossRespin is CausedBy that crosses a respin Chart: a Chart with no wanted
+// caused-by edge of its own but a caused-by Chart Remnant continues from that Remnant's
+// landed Chart, repeated, so the original Signal is found from the respin (ADR 0434).
+// Pivot escalation and the Jira key walk read through it.
+func CausedByAcrossRespin(id string, want contract.Kind) (string, bool, error) {
+	return causedByAcrossRespin(id, want, CausedBy, func(rem string) (string, bool, error) {
+		return kindAlong(rem, Down, "parent-child", contract.KindChart)
+	})
+}
+
+// causedByAcrossRespin is its walk over injected reads. seen ends a malformed cycle as
+// not found.
+func causedByAcrossRespin(id string, want contract.Kind, causedBy func(string, contract.Kind) (string, bool, error), chartOf func(string) (string, bool, error)) (string, bool, error) {
+	for seen := map[string]bool{}; !seen[id]; {
+		seen[id] = true
+		if pred, ok, err := causedBy(id, want); err != nil || ok {
+			return pred, ok, err
+		}
+		rem, ok, err := causedBy(id, contract.KindRemnant)
+		if err != nil || !ok {
+			return "", false, err
+		}
+		if id, ok, err = chartOf(rem); err != nil || !ok {
+			return "", false, err
+		}
+	}
+	return "", false, nil
 }
 
 // RollbackTarget is the Checkpoint a Rollback is related to — the landed
@@ -583,50 +627,79 @@ func stampedPriority(predID string, s Successor) (*int, error) {
 // guards one per kind; a reroute files several pivots and Critiques), with extraDeps
 // ("type:target") beside the caused-by edge. The Parent, DraftedBy and Metadata of s
 // apply as in a spawn.
+// It is one Core.Create under s.Serializer.
 func CreateDraft(predID string, s Successor, extraDeps ...string) (string, error) {
-	return run(successorCreateArgs(predID, s, extraDeps...)...)
+	return createSuccessor(predID, s, extraDeps)
+}
+
+// createSuccessor is one Core.Create of successorSpec(predID, s) with the "type:target" extraDeps as Edges.
+func createSuccessor(predID string, s Successor, extraDeps []string) (string, error) {
+	extra, err := parseDeps(extraDeps)
+	if err != nil {
+		return "", err
+	}
+	spec, err := successorSpec(predID, s, extra...)
+	if err != nil {
+		return "", err
+	}
+	return core.Create(spec)
+}
+
+// parseDeps reads "type:target" create deps as forward Edges. Only the typed edges a Draft
+// carries are accepted; blocks and blocked-by forms are refused here.
+func parseDeps(deps []string) ([]Edge, error) {
+	var out []Edge
+	for _, d := range deps {
+		typ, to, ok := strings.Cut(d, ":")
+		if !ok || typ == "" || to == "" || typ == "blocks" || typ == "blocked-by" {
+			return nil, fmt.Errorf("create dep %q: want <type>:<target> with a non-blocking type", d)
+		}
+		out = append(out, Edge{Type: typ, To: to})
+	}
+	return out, nil
 }
 
 // CreateRaiseDraft creates a Draft by creator that is not its successor: no caused-by
 // edge, only the given "type:target" deps (an Errand's raise is discovered-from the Errand,
 // ADR 0326 §5). The Parent, DraftedBy and Metadata of s apply as in CreateDraft.
 func CreateRaiseDraft(s Successor, deps ...string) (string, error) {
-	return run(successorCreateArgs("", s, deps...)...)
+	return createSuccessor("", s, deps)
 }
 
-// SetMetadata merges key → value (any JSON value) into id's bd metadata, keeping its
-// other keys: bd's --set-metadata stores only strings, and --metadata replaces the object.
-func SetMetadata(id, key string, value any) error {
+// SetMetadataUnder reads id through Show, sets key → value (any JSON value) and writes the
+// whole object back through SetField under s, keeping the other keys.
+func SetMetadataUnder(id, key string, value any, s Serializer) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return updateMetadata(id, func(meta Meta) bool {
+	return updateMetadata(id, s, func(meta Meta) bool {
 		meta[key] = raw
 		return true
 	})
 }
 
-// ClearMetadata removes key from id's bd metadata, keeping its other keys. An
+// ClearMetadataUnder removes key from id's metadata under s, keeping its other keys. An
 // absent key writes nothing.
-func ClearMetadata(id, key string) error {
-	return updateMetadata(id, func(meta Meta) bool {
-		if _, ok := meta[key]; !ok {
-			return false
-		}
-		delete(meta, key)
-		return true
-	})
-}
-
-// updateMetadata reads id's metadata, lets change edit it, and writes the whole object
-// back when change reports it did.
-func updateMetadata(id string, change func(Meta) bool) error {
+func ClearMetadataUnder(id, key string, s Serializer) error {
 	b, err := Show(id)
 	if err != nil {
 		return err
 	}
-	meta := b.Metadata
+	if _, ok := b.Metadata[key]; !ok {
+		return nil
+	}
+	return core.UnsetMetadata(id, key, s)
+}
+
+// updateMetadata reads id's metadata, lets change edit it, and writes the whole object
+// back through the core under s when change reports it did.
+func updateMetadata(id string, s Serializer, change func(Meta) bool) error {
+	b, err := Show(id)
+	if err != nil {
+		return err
+	}
+	meta := maps.Clone(b.Metadata) // never edit the map Show handed back in place
 	if meta == nil {
 		meta = Meta{}
 	}
@@ -637,8 +710,7 @@ func updateMetadata(id string, change func(Meta) bool) error {
 	if err != nil {
 		return err
 	}
-	_, err = run("update", id, "--metadata", string(blob))
-	return err
+	return core.SetField(id, Metadata, string(blob), s)
 }
 
 // CarrySkip names a dependent a Carry left out and why: closed | hierarchy |
@@ -814,6 +886,12 @@ func SpawnChildIfAbsent(parentID string, s Successor) (id string, created bool, 
 	if err != nil {
 		return "", false, err
 	}
+	var parked []string // a blocked sweep chart-conflict waits behind the members, it is not "open"
+	if s.Kind == contract.KindChartConflict {
+		if kids, parked, err = setAsideBlockedSweeps(kids); err != nil {
+			return "", false, err
+		}
+	}
 	if existing, ok := openChildOfKind(kids, s.Kind); ok {
 		return existing, false, nil
 	}
@@ -825,7 +903,35 @@ func SpawnChildIfAbsent(parentID string, s Successor) (id string, created bool, 
 	if err != nil {
 		return "", false, err
 	}
+	// at most one unblocked chart-conflict per Chart: the sweep waits on the new one too
+	for _, sweep := range parked {
+		if err := core.AddEdge(sweep, id, "blocks"); err != nil {
+			return id, true, err
+		}
+	}
 	return id, true, nil
+}
+
+// ConflictSweepVariant is the "variant:" value of a respin Chart's sweep chart-conflict.
+const ConflictSweepVariant = "sweep"
+
+// setAsideBlockedSweeps splits the open sweep chart-conflicts that still have an open
+// blocker out of kids, returning the rest and the set-aside ids.
+func setAsideBlockedSweeps(kids []Bead) (rest []Bead, parked []string, err error) {
+	for _, k := range kids {
+		if k.Kind == contract.KindChartConflict && k.Open() && strings.Contains(k.Description, "variant: "+ConflictSweepVariant) {
+			open, err := OpenBlockers(k.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(open) > 0 {
+				parked = append(parked, k.ID)
+				continue
+			}
+		}
+		rest = append(rest, k)
+	}
+	return rest, parked, nil
 }
 
 // SpawnBlockingErrandIfAbsent files a Brook-owned HITL Errand that blocks containerID
@@ -836,26 +942,48 @@ func SpawnChildIfAbsent(parentID string, s Successor) (id string, created bool, 
 // A non-empty raiser is the Landing whose failure files it: the create's --deps adds
 // discovered-from:<raiser> beside blocks:<container>, in the same write (ADR 0401).
 func SpawnBlockingErrandIfAbsent(containerID, key, title, body, raiser string) (id string, created bool, err error) {
+	return SpawnBlockingErrandUnder(containerID, key, title, body, raiser, nil)
+}
+
+// OpenErrandWithKey is the id of an open blocking Errand of containerID whose body carries
+// key, and whether there is one: the guard read of every hold Errand.
+func OpenErrandWithKey(containerID, key string) (string, bool, error) {
 	open, err := OpenBlockersOfKind(containerID, contract.KindErrand)
 	if err != nil {
 		return "", false, err
 	}
 	for _, t := range open {
 		if strings.Contains(t.Description, key) {
-			return t.ID, false, nil
+			return t.ID, true, nil
 		}
+	}
+	return "", false, nil
+}
+
+// SpawnBlockingErrandUnder is SpawnBlockingErrandIfAbsent with the create's Serializer: the
+// holders of the other hold Errand keys pass their claim, and HoldForeign passes the land
+// token its lock hands it, so the read-then-create is serialized. The
+// Errand is one Create with an incoming blocks Dep from the container, so it is never born
+// without blocking it (ADR 0413 amendment). A nil s is the plain unserialized form.
+func SpawnBlockingErrandUnder(containerID, key, title, body, raiser string, s Serializer) (id string, created bool, err error) {
+	if id, found, err := OpenErrandWithKey(containerID, key); err != nil || found {
+		return id, false, err
 	}
 	parent, line, err := errandPlacement(ErrandFiling{Before: []string{containerID}})
 	if err != nil {
 		return "", false, err
 	}
-	// --deps is atomic with the create: no orphan Errand that blocks nothing
-	s := Successor{Kind: contract.KindErrand, Parent: parent, Title: stripTitle(title, "kind", string(contract.KindErrand)), Description: withFactLine(body, line)}
-	deps := []string{"blocks:" + containerID}
-	if raiser != "" {
-		deps = append(deps, "discovered-from:"+raiser)
+	// the incoming blocks Dep is atomic with the create: no orphan Errand that blocks nothing
+	succ := Successor{Kind: contract.KindErrand, Parent: parent, Title: stripTitle(title, "kind", string(contract.KindErrand)), Description: withFactLine(body, line), Serializer: s}
+	spec, err := successorSpec("", succ)
+	if err != nil {
+		return "", false, err
 	}
-	id, err = run(successorCreateArgs("", s, deps...)...)
+	spec.Incoming = []Edge{{From: containerID, Type: "blocks"}}
+	if raiser != "" {
+		spec.Deps = append(spec.Deps, Edge{Type: "discovered-from", To: raiser})
+	}
+	id, err = core.Create(spec)
 	if err != nil {
 		return "", false, err
 	}
@@ -864,8 +992,7 @@ func SpawnBlockingErrandIfAbsent(containerID, key, title, body, raiser string) (
 	if prev, ok, err := latestClosedWithKey(containerID, key); err != nil {
 		return id, true, err
 	} else if ok {
-		_, err = run("dep", "add", id, prev, "-t", "related")
-		return id, true, err
+		return id, true, core.AddEdge(id, prev, "related")
 	}
 	return id, true, nil
 }
@@ -940,7 +1067,11 @@ func SpawnSurveyIfAbsent(chartID, title, drafter string) (id string, created boo
 // kind the container may already hold (a chart-conflict's grilling Draft beside
 // the Chart's own defog grillings); the caller owns idempotency.
 func SpawnChild(parentID string, s Successor) (string, error) {
-	return run(childCreateArgs(parentID, s)...)
+	spec, err := childSpec(parentID, s)
+	if err != nil {
+		return "", err
+	}
+	return core.Create(spec)
 }
 
 // parseBeads maps a `bd --json` array blob (ready/list/children/show all return
@@ -1084,30 +1215,18 @@ func Close(id, reason string) error { return core.Close([]string{id}, reason, fa
 
 // AddBlocker makes blocked wait on blocker through a plain blocks edge; bd refuses a cycle.
 func AddBlocker(blocked, blocker string) error {
-	_, err := run("dep", "add", blocked, blocker, "-t", "blocks")
-	return err
+	return core.AddEdge(blocked, blocker, "blocks")
 }
 
 // RemoveBlocker drops the blocks edge that makes blocked wait on blocker; it never touches blocker.
 func RemoveBlocker(blocked, blocker string) error {
-	_, err := run("dep", "remove", blocked, blocker)
-	return err
+	return core.RemoveEdge(blocked, blocker)
 }
 
 // Ready lists the open, unblocked frontier (`bd ready`, spec §6.1). The loop
 // fences these to the registry itself; this returns them all with their kind
 // and labels so the fence stays in Go (registry is the source of truth).
 func Ready() ([]Bead, error) { return core.Ready() }
-
-// ReadyAll is Ready without bd's default cap (`bd ready -n 0`): the exact frontier, which
-// the TUI's row hint widens itself rather than deriving it from its snapshot.
-func ReadyAll() ([]Bead, error) {
-	out, err := run("ready", "--json", "-n", "0")
-	if err != nil {
-		return nil, err
-	}
-	return parseBeads([]byte(out))
-}
 
 // OpenList lists every Open bead with its parent and blocks edges — the bead
 // list the loop's frontier re-admit reads (Spec D6), since bd ready hides
@@ -1398,11 +1517,15 @@ func bareActor() string {
 	if env := os.Getenv("BEADS_ACTOR"); env != "" {
 		return env
 	}
-	if name, _ := git.UserName(); name != "" {
+	if name, _ := gitUserName(); name != "" {
 		return name
 	}
 	return os.Getenv("USER")
 }
+
+// gitUserName is the git user-name read of the degraded-actor fallback, a var so a
+// test pins it instead of reading the host's git config.
+var gitUserName = git.UserName
 
 // PinActor makes this process's bd actor name, for a test outside the package; it
 // returns the restore.
@@ -1561,4 +1684,25 @@ func EndedSkips(pred string) ([]CarrySkip, error) {
 		}
 	}
 	return skipped, nil
+}
+
+// IsResearchedReason reports whether reason is a research close: its first line is
+// "Wrote <path>: <summary>", where <path> is docs/research/<slug>.md or ends in
+// /docs/research/<slug>.md, and <slug> is one non-empty path segment ending in .md.
+func IsResearchedReason(reason string) bool {
+	line, _, _ := strings.Cut(reason, "\n")
+	rest, ok := strings.CutPrefix(line, ResearchedReason)
+	if !ok {
+		return false
+	}
+	path, _, ok := strings.Cut(rest, ": ")
+	if !ok {
+		return false
+	}
+	i := strings.LastIndex(path, researchDir)
+	if i < 0 || (i > 0 && path[i-1] != '/') {
+		return false
+	}
+	slug := path[i+len(researchDir):]
+	return strings.HasSuffix(slug, ".md") && len(slug) > len(".md") && !strings.Contains(slug, "/")
 }

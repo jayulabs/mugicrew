@@ -51,6 +51,11 @@ const RaiseMergesMeta = "raise_merges"
 // --merge-into targets on the Signal's metadata, writing nothing to the targets. Every
 // refusal runs before any write. It never closes the Signal or gates the host: the
 // clean-exit publish does. It carries the Signal's dependents (carryReroute).
+//
+// Every Draft create and raise_merges write runs under bd.UnderClaim(<the Signal>), the
+// claim the triage launch holds. A hand-run invocation from a human shell holds no claim
+// and is outside that contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1);
+// no refusal or claim is added.
 func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []RaiseMerge) error {
 	const leg = "reconcile --checkpoint"
 	if sig.Kind != contract.KindSignal {
@@ -59,7 +64,7 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 	if !sig.Open() {
 		return fmt.Errorf("%s: signal %s is not open; refusing to reroute it", leg, sig.ID)
 	}
-	if ini, err := initiativeOf(sig); err != nil {
+	if ini, err := bd.InitiativeOf(sig); err != nil {
 		return err
 	} else if ini != "" {
 		return fmt.Errorf("%s: signal %s is a member of Initiative %s; refusing to reroute it: triage it ACCEPT, FAST LANE, REJECT or DUPLICATE", leg, sig.ID, ini)
@@ -94,6 +99,7 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 	}
 	notifyHost(host)
 
+	claim := bd.UnderClaim(sig.ID)
 	meta, err := json.Marshal(map[string]string{RaiseCheckpointMeta: host.ID})
 	if err != nil {
 		return err
@@ -101,9 +107,9 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 	// before any Draft, so a crash cannot lose them; always written, so a re-run with
 	// no --merge-into replaces any leftover merges instead of publishing them
 	if len(merges) > 0 {
-		err = setMetadata(sig.ID, RaiseMergesMeta, merges)
+		err = bd.SetMetadataUnder(sig.ID, RaiseMergesMeta, merges, claim)
 	} else {
-		err = clearMetadata(sig.ID, RaiseMergesMeta)
+		err = bd.ClearMetadataUnder(sig.ID, RaiseMergesMeta, claim)
 	}
 	if err != nil {
 		return eventlog.Record("triage.reroute", "triage.failed", err, eventlog.BeadAttrs(sig)...)
@@ -113,7 +119,7 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 	for i, it := range items {
 		switch {
 		case it.Pivot:
-			id, err := createDraft(sig.ID, bd.Successor{Kind: contract.KindPivot, Title: contract.DraftTitle(it.Body, sig.Title), Description: it.Body, DraftedBy: sig.ID, Metadata: string(meta)})
+			id, err := bd.CreateDraft(sig.ID, bd.Successor{Kind: contract.KindPivot, Title: contract.DraftTitle(it.Body, sig.Title), Description: it.Body, DraftedBy: sig.ID, Metadata: string(meta), Serializer: claim})
 			if err != nil {
 				return eventlog.Record("triage.reroute", "triage.failed", err, eventlog.BeadAttrs(sig)...)
 			}
@@ -131,7 +137,7 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 					deps = append(deps, "discovered-from:"+merges[m].Pivot)
 				}
 			}
-			id, err := createDraft(sig.ID, bd.Successor{Kind: contract.KindCritique, Title: contract.DraftTitle(it.Body, sig.Title), Description: it.Body, DraftedBy: sig.ID, Parent: host.ID}, deps...)
+			id, err := bd.CreateDraft(sig.ID, bd.Successor{Kind: contract.KindCritique, Title: contract.DraftTitle(it.Body, sig.Title), Description: it.Body, DraftedBy: sig.ID, Parent: host.ID, Serializer: claim}, deps...)
 			if err != nil {
 				return eventlog.Record("triage.reroute", "triage.failed", err, eventlog.BeadAttrs(sig)...)
 			}
@@ -164,7 +170,7 @@ func carryReroute(sig bd.Bead, host, succ string) error {
 	if !sig.Open() || succ == "" {
 		return nil
 	}
-	moved, skipped, err := carryTargets(sig.ID, host, succ)
+	moved, skipped, err := bd.CarryTargets(sig.ID, host, succ)
 	return eventlog.RecordCarry(sig, host, moved, skipped, err)
 }
 
@@ -279,9 +285,9 @@ func HostLanded(host bd.Bead, trailer string) (bool, error) {
 	return err == nil, err
 }
 
-// liveHostReads are HostReads over this package's seams.
+// liveHostReads are HostReads bound directly to bd's reads.
 func liveHostReads() HostReads {
-	return NewHostReads(show, specOf, childrenOfKind, HostLanded)
+	return NewHostReads(bd.Show, bd.SpecOf, bd.ChildrenOfKind, HostLanded)
 }
 
 // CheckHost is the host's refusals (Spec FR 17–19), run at reconcile and again at
@@ -326,12 +332,12 @@ func checkMerges(host string, merges []RaiseMerge) error {
 	if len(merges) == 0 {
 		return nil
 	}
-	gated, err := hostPivots(host)
+	gated, err := bd.OpenPivots(host)
 	if err != nil {
 		return err
 	}
 	for _, m := range merges {
-		t, err := show(m.Pivot)
+		t, err := bd.Show(m.Pivot)
 		if err != nil {
 			return err
 		}
@@ -354,7 +360,7 @@ func notifyHost(host bd.Bead) {
 // hostNotes is notifyHost's lines: "warning: …" for an open MR, "note: …" for each
 // open Surgery.
 func hostNotes(host bd.Bead) (notes []string) {
-	if watches, err := childrenOfKind(host.ID, contract.KindMRWatch); err == nil {
+	if watches, err := bd.ChildrenOfKind(host.ID, contract.KindMRWatch); err == nil {
 		for _, w := range watches {
 			if w.Open() {
 				notes = append(notes, fmt.Sprintf("warning: %s has an open MR %s; it stays mergeable at its old pin until the next Landing", host.ID, mrURL(w)))
@@ -362,7 +368,7 @@ func hostNotes(host bd.Bead) (notes []string) {
 			}
 		}
 	}
-	if surgeries, err := surgeriesOf(host.ID); err == nil {
+	if surgeries, err := bd.SurgeriesOf(host.ID); err == nil {
 		for _, s := range surgeries {
 			if s.Open() {
 				notes = append(notes, fmt.Sprintf("note: %s has an open Surgery %s (%s); you may fix the defect by hand there", host.ID, s.ID, s.Title))
@@ -375,7 +381,7 @@ func hostNotes(host bd.Bead) (notes []string) {
 // rerouteDrafts is the Signal's reroute Drafts: its pivot and Critique Drafts that are
 // caused-by it.
 func rerouteDrafts(sigID string) ([]bd.Bead, error) {
-	drafts, err := draftsOf(sigID)
+	drafts, err := bd.Drafts(sigID)
 	if err != nil {
 		return nil, err
 	}
@@ -543,14 +549,3 @@ var mrURL = func(w bd.Bead) string {
 // notify writes a warning or note under leg's prefix to stderr, where the agent and the human
 // both read it.
 var notify = func(leg, format string, a ...any) { fmt.Fprintf(os.Stderr, leg+": "+format+"\n", a...) }
-
-// Seams over the reads and writes the reroute leg adds to luffy.go's.
-var (
-	childrenOfKind   = bd.ChildrenOfKind
-	hostPivots       = bd.OpenPivots
-	draftsOf         = bd.Drafts
-	createDraft      = bd.CreateDraft
-	createRaiseDraft = bd.CreateRaiseDraft
-	setMetadata      = bd.SetMetadata
-	clearMetadata    = bd.ClearMetadata
-)

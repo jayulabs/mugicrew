@@ -31,21 +31,8 @@ var (
 	keyUnblock = key.NewBinding(key.WithKeys("U"), key.WithHelp("U", "unblock"))
 )
 
-// The write seams, vars so tests file nothing against a live bd.
-var (
-	newSignal        = bd.NewSignal
-	newInitiative    = bd.NewInitiative
-	initiativesByRef = bd.InitiativesByRef
-	newSurgery       = bd.NewSurgery
-	newSurgeryOn     = bd.NewSurgeryOn
-	updateBead       = bd.Update
-	closeBead        = bd.Close
-	adoptChain       = bd.AdoptChain
-	releaseChain     = bd.ReleaseChain
-	addBlocker       = bd.AddBlocker
-	removeBlocker    = bd.RemoveBlocker
-	requestRebase    = func(id string) (rebase.Outcome, error) { return rebase.Request(rebase.Real, id) }
-)
+// The rebase request seam, a var so tests file nothing.
+var requestRebase = func(id string) (rebase.Outcome, error) { return rebase.Request(rebase.Real, id) }
 
 // rejectDefault is the close reason a blank z reason writes.
 const rejectDefault = bd.RejectedReason
@@ -254,7 +241,7 @@ func (m Model) graphKey(k tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 		}
 		id, from := b.ID, b.Parent
 		next, cmd := m.startAct(id, "releasing", func() writeDoneMsg {
-			err := releaseChain(id)
+			err := bd.ReleaseChainUnder(id, bd.AcceptedRace("0438", "2: release"))
 			return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
 				return m.doneOrErr("release", "released "+id+" from "+from, err)
 			}}
@@ -338,7 +325,7 @@ func addBlockerFrom(ids []string) func(Model, dialog) (Model, tea.Cmd) {
 			return m, nil
 		}
 		next, cmd := m.startAct(d.id, "blocking", func() writeDoneMsg {
-			err := addBlocker(d.id, picked)
+			err := bd.AddBlocker(d.id, picked)
 			return writeDoneMsg{d.id, func(m Model) (tea.Model, tea.Cmd) {
 				return m.doneOrErr("add blocker", d.id+" now waits on "+picked, err)
 			}}
@@ -361,7 +348,7 @@ func removeBlockerFrom(ids []string) func(Model, dialog) (Model, tea.Cmd) {
 			return m, nil
 		}
 		next, cmd := m.startAct(d.id, "unblocking", func() writeDoneMsg {
-			err := removeBlocker(d.id, picked)
+			err := bd.RemoveBlocker(d.id, picked)
 			return writeDoneMsg{d.id, func(m Model) (tea.Model, tea.Cmd) {
 				return m.doneOrErr("unblock", d.id+" no longer waits on "+picked, err)
 			}}
@@ -409,7 +396,7 @@ func enterResume(why string) string { return strings.Replace(why, "l to resume",
 // names the orphan; a launch failure leaves the Surgery idle.
 func (m Model) fileSurgery(pend, title string, d dialog, join, ini string) (tea.Model, tea.Cmd) {
 	return m.startWrite(pend, "filing", func() writeDoneMsg {
-		if err := refuseLegacy(); err != nil { // before filing: a refusal leaves no unlaunched bead
+		if err := bd.RefuseLegacyTasks(""); err != nil { // before filing: a refusal leaves no unlaunched bead
 			return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
 				m.setStatus("create: " + err.Error())
 				return m, nil
@@ -419,10 +406,10 @@ func (m Model) fileSurgery(pend, title string, d dialog, join, ini string) (tea.
 		var err error
 		cp, filed := join, ""
 		if join == "" {
-			id, cp, err = newSurgery(title, "", ini, m.initiatives.Required)
+			id, cp, err = bd.NewSurgeryUnder(title, "", ini, m.initiatives.Required, bd.AcceptedRace("0438", "2: surgery fresh checkpoint"))
 			filed = cp // a fresh Checkpoint is an orphan if the Surgery failed
 		} else {
-			id, err = newSurgeryOn(join, title, "")
+			id, err = bd.NewSurgeryOnUnder(join, title, "", bd.AcceptedRace("0438", "2: surgery joins checkpoint"))
 		}
 		return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
 			var jr bd.JoinRefusal
@@ -451,7 +438,7 @@ func reject(m Model, d dialog) (Model, tea.Cmd) {
 	}
 	reason := rejectReason(d.inputs[0].text)
 	next, cmd := m.startAct(b.ID, "rejecting", func() writeDoneMsg {
-		err := closeBead(b.ID, reason)
+		err := bd.Close(b.ID, reason)
 		return writeDoneMsg{b.ID, func(m Model) (tea.Model, tea.Cmd) {
 			return m.doneOrErr("reject", "rejected "+b.ID, err)
 		}}
@@ -472,23 +459,9 @@ func adoptInto(m Model, d dialog, ini string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	next, cmd := m.startAct(d.id, "adopting", func() writeDoneMsg {
-		err := adoptChain(d.id, ini)
+		err := bd.AdoptChainUnder(d.id, ini, bd.AcceptedRace("0438", "2: adopt"))
 		return writeDoneMsg{d.id, func(m Model) (tea.Model, tea.Cmd) {
 			return m.doneOrErr("adopt", "adopted "+d.id+" into "+ini, err)
-		}}
-	})
-	return into(next, cmd)
-}
-
-// bdUpdate runs `bd update <id> args` under the guard; a failure reopens d.
-func bdUpdate(m Model, d dialog, args []string, ok string) (Model, tea.Cmd) {
-	next, cmd := m.startAct(d.id, "updating", func() writeDoneMsg {
-		err := updateBead(d.id, args)
-		return writeDoneMsg{d.id, func(m Model) (tea.Model, tea.Cmd) {
-			if err != nil {
-				return m.retry(d, "edit", err)
-			}
-			return m.doneOrErr("edit", ok, nil)
 		}}
 	})
 	return into(next, cmd)

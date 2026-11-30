@@ -10,18 +10,8 @@ import (
 	"jayulabs.org/mugicrew/luffy"
 )
 
-// Seams over the reads a raise's publish plan makes, so it is testable without a
-// live bd or repo.
-var (
-	specOf           = bd.SpecOf
-	childrenOfKind   = bd.ChildrenOfKind
-	gateEdges        = bd.GateEdges
-	hasEdge          = bd.HasEdge
-	commentsOf       = bd.Comments
-	addComment       = bd.AddComment
-	clearMetadata    = bd.ClearMetadata
-	landedOnMainline = luffy.HostLanded
-)
+// landedOnMainline is a seam over the host landed check, so it is testable without a repo.
+var landedOnMainline = luffy.HostLanded
 
 // raiseSession is a Signal's or Errand's publish plan when it has raise Drafts (pivot or
 // Critique Drafts); recorded merges alone are a leftover and are ignored unless their
@@ -33,7 +23,7 @@ var (
 // it is not already closed, so a re-publish converges; an Errand is never closed (ADR 0326
 // §6). ok is false when the creator has no raise Draft.
 func raiseSession(creator bd.Bead) (plan publishPlan, ok bool, err error) {
-	drafts, err := listDrafts(creator.ID)
+	drafts, err := bd.Drafts(creator.ID)
 	if err != nil {
 		return plan, false, err
 	}
@@ -68,7 +58,7 @@ func raiseSession(creator bd.Bead) (plan publishPlan, ok bool, err error) {
 		if len(ids) == 0 {
 			continue
 		}
-		edges, err := gateEdges(h, spec, ids)
+		edges, err := bd.GateEdges(h, spec, ids)
 		if err != nil {
 			return publishPlan{}, false, err
 		}
@@ -78,7 +68,7 @@ func raiseSession(creator bd.Bead) (plan publishPlan, ok bool, err error) {
 	closing := creator.Kind == contract.KindSignal && creator.Status != "closed"
 	for _, m := range merges {
 		ids = append(ids, m.Pivot)
-		have, err := hasEdge(m.Pivot, creator.ID, lineage(creator))
+		have, err := bd.HasEdge(m.Pivot, creator.ID, lineage(creator))
 		if err != nil {
 			return publishPlan{}, false, err
 		}
@@ -114,7 +104,7 @@ func mergesOnlyPlan(creator bd.Bead, merges []luffy.RaiseMerge) (publishPlan, bo
 		return publishPlan{}, false, nil
 	}
 	for _, m := range merges {
-		have, err := hasEdge(m.Pivot, creator.ID, lineage(creator))
+		have, err := bd.HasEdge(m.Pivot, creator.ID, lineage(creator))
 		if err != nil {
 			return publishPlan{}, false, err
 		}
@@ -128,7 +118,7 @@ func mergesOnlyPlan(creator bd.Bead, merges []luffy.RaiseMerge) (publishPlan, bo
 // recheckHost repeats reconcile's refusals on a raise's Checkpoint through
 // luffy.CheckHost (Spec FR 38, ADR 0324 §6). Any hit fails the publish.
 func recheckHost(id string) (host bd.Bead, spec string, err error) {
-	return luffy.CheckHost(id, luffy.NewHostReads(showBead, specOf, childrenOfKind, landedOnMainline))
+	return luffy.CheckHost(id, luffy.NewHostReads(bd.Show, bd.SpecOf, bd.ChildrenOfKind, landedOnMainline))
 }
 
 // postMerges posts each merge's evidence as a comment on its pivot once the batch has
@@ -141,14 +131,14 @@ func postMerges(creator bd.Bead, merges []luffy.RaiseMerge) error {
 		marker = "Raised by Errand " + creator.ID
 	}
 	for _, m := range merges {
-		cs, err := commentsOf(m.Pivot)
+		cs, err := bd.Comments(m.Pivot)
 		if err != nil {
 			return err
 		}
 		if slices.ContainsFunc(cs, func(c bd.Comment) bool { return firstLine(c.Text) == marker }) {
 			continue
 		}
-		if err := addComment(m.Pivot, marker+"\n\n"+m.Evidence); err != nil {
+		if err := bd.AddComment(m.Pivot, marker+"\n\n"+m.Evidence); err != nil {
 			return err
 		}
 	}

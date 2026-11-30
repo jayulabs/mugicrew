@@ -62,7 +62,7 @@ func runInit(args []string, in io.Reader, w io.Writer) int {
 	}
 
 	// only checks that a graph resolves; the dir is unused
-	_, gerr := graphDir(root)
+	_, gerr := bd.GraphDir(root)
 	fresh := gerr != nil
 	if !fresh && *prefix != "" { // a half-moved store resolves too: bd init would be skipped silently
 		if got, err := initBD(root, "config", "get", "issue_prefix"); err != nil || got != *prefix {
@@ -86,7 +86,7 @@ func runInit(args []string, in io.Reader, w io.Writer) int {
 			fmt.Fprintln(w, "mugicrew init:", err)
 			return 1
 		}
-		if _, err := graphDir(root); err != nil {
+		if _, err := bd.GraphDir(root); err != nil {
 			fmt.Fprintln(w, "mugicrew init: bd init ran but no Bead Graph resolves:", err)
 			return 1
 		}

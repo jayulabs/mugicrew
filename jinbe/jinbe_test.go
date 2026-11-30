@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/looplock"
 	"jayulabs.org/mugicrew/nami"
 	"jayulabs.org/mugicrew/promptguard"
@@ -28,46 +30,41 @@ type stubCtx struct{}
 
 func (stubCtx) Harness() contract.Harness { return nil }
 
-// closeAfterMR stubs closeBead to record the close and flag any bead closed before the MR.
-// Call it after stubJinbeSeams, which installs the default closeBead.
-func (r *jinbeSeamRec) closeAfterMR(t *testing.T) {
-	closeBead = func(id, reason string) error {
-		if len(r.mrsClosed) != 1 {
-			t.Errorf("%s closed before the MR", id)
-		}
-		r.closed = append(r.closed, id)
-		return nil
+// closedBeforeMR asserts no bead was closed when the MR was: forgeCloseMR reads the graph's
+// closed count at the moment it runs, so the order is read off the graph, not a call list.
+func (r *jinbeSeamRec) closedBeforeMR(t *testing.T) {
+	t.Helper()
+	if len(r.closedAtMR) != 1 || r.closedAtMR[0] != 0 {
+		t.Errorf("beads closed when the MR was closed = %v, want the MR first: none", r.closedAtMR)
 	}
-	forceClose = func(id, reason string) error { return closeBead(id, reason) }
 }
 
 // jinbeSeamRec captures the bd/git legs so the tests can assert the approvedAtHead
 // gate, the land-trailer idempotency roll-forward, and the conflict-raise path
 // without live bd/git. Mirrors usoppSeamRec.
 type jinbeSeamRec struct {
-	trailerLanded  bool                // landedBase(checkpointTrailer) succeeds → already landed
-	foreign        *git.ForeignLanding // non-nil → landedBase refuses a foreign land
-	landedErr      error               // non-nil → landedBase fails with it (not a miss)
-	errandBody     string
-	errands        []string       // blocking Errand keys bd.SpawnBlockingErrand was asked for, deduped
-	raisers        []string       // the raiser each new blocking Errand was filed with, parallel to errands
-	approvalBody   string         // one closed Approval's body; "" → no closed Approval (single-approval shorthand)
-	approvalBodies []string       // >1 closed Approval bodies in creation order; wins over approvalBody
-	rewritten      bool           // the landed Tip: is not an ancestor of head
-	head           string         // the checkpoint branch tip approvedAtHead compares the pin to
-	landErr        error          // non-nil → git.Land failure (a *git.RebaseConflict raises a bead)
-	landed         []string       // branches landBranch was called for
-	strategyErr    error          // non-nil → landStrategy fails (an unusable land_strategy)
-	landings       []bd.Bead      // the container's Landings landingsOf returns
-	reasons        []string       // close reasons, parallel to closed
-	spawned        []bd.Successor // members spawned (Landing, Conflict or Review)
-	closed         []string       // checkpoints closed
-	kids           []bd.Bead      // the Checkpoint's children ReviewDue reads; a spawn adds an open one
-	efforts        *git.EffortSet // ids holding effort/<id>
-	pivots         []bd.Bead      // the Checkpoint's open pivots
-	blockers       []bd.Bead      // the Checkpoint's open incoming blockers (the land hold)
+	claimCheckpoint bool                // the rig seeds ws-cp Claimed: only Checkpoint-handler tests, never a Landing, MR Watch or Rollback leg's
+	trailerLanded   bool                // landedBase(checkpointTrailer) succeeds → already landed
+	foreign         *git.ForeignLanding // non-nil → landedBase refuses a foreign land
+	landedErr       error               // non-nil → landedBase fails with it (not a miss)
+	approvalBody    string              // one closed Approval's body; "" → no closed Approval (single-approval shorthand)
+	approvalBodies  []string            // >1 closed Approval bodies in creation order; wins over approvalBody
+	rewritten       bool                // the landed Tip: is not an ancestor of head
+	head            string              // the checkpoint branch tip approvedAtHead compares the pin to
+	landErr         error               // non-nil → git.Land failure (a *git.RebaseConflict raises a bead)
+	landed          []string            // branches landBranch was called for
+	strategyErr     error               // non-nil → landStrategy fails (an unusable land_strategy)
+	landings        []bd.Bead           // the container's Landings landingsOf returns
+	kids            []bd.Bead           // the Checkpoint's children ReviewDue reads; a spawn adds an open one
+	efforts         *git.EffortSet      // ids holding effort/<id>
+	pivots          []bd.Bead           // the Checkpoint's open pivots
+	blockers        []bd.Bead           // the Checkpoint's open incoming blockers (the land hold)
 
 	gated           bool               // land_strategy resolves to local (the gate applies to a Checkpoint)
+	push            bool               // with gated: land_strategy resolves to push, not local
+	pushFetches     int                // fetchPush calls
+	pushFetchErr    error              // non-nil → fetchPush fails
+	pushLands       int                // landBranch calls carrying the push strategy
 	composeErr      error              // non-nil → composeLanding fails
 	gateErr         error              // non-nil → gateBuild fails
 	landErrs        []error            // gated: sameBaseLand outcomes per attempt, then success
@@ -84,7 +81,6 @@ type jinbeSeamRec struct {
 	fetchErr        error              // non-nil → fetchForge fails
 	fetchLands      bool               // a successful fetch brings the trailer onto main
 	landsOnFetch    int                // the Nth fetch (1-based) brings the trailer onto main
-	bodies          []string           // Landing bodies written by updateBody
 	mr              *forge.MR          // forgeMR's snapshot
 	mrErr           error              // non-nil → forgeMR fails
 	mrReads         int                // forgeMR calls
@@ -96,22 +92,15 @@ type jinbeSeamRec struct {
 	retryErr        error // non-nil → forgeRetry fails
 	jobsErr         error // non-nil → forgeJobs fails
 	targetSHA       string
-	sourceSHA       string   // forgeSource: the merged-results commit's second parent
-	landedTip       string   // the Tip: of the landed squash; "" → none
-	signals         []string // offshoot Signal bodies spawnSignal filed
-	abandons        []string // "<origin> <title>\n<body>" of each distinct Signal fileAbandoned created
-	abandonErr      error    // non-nil → fileAbandoned fails
+	sourceSHA       string // forgeSource: the merged-results commit's second parent
+	landedTip       string // the Tip: of the landed squash; "" → none
 
 	discussions     []forge.Discussion // forgeDiscussions' answer
 	discussionsErr  error
-	discussionsRead bool           // forgeDiscussions was called
-	discussionGETs  int            // forgeDiscussions calls
-	threadKids      []bd.Bead      // the container's children of the asked kind, any status (Forge Reviews)
-	reviewSpawned   []bd.Successor // Forge Reviews spawnChild was asked for
-	spawnReviewErr  error
-	spawnWatchErr   error    // non-nil → spawning an MR Watch fails
-	bodyErr         error    // non-nil → updateBody fails
-	sends           []string // "reply <disc> <body>" / "resolve <disc>", in order
+	discussionsRead bool      // forgeDiscussions was called
+	discussionGETs  int       // forgeDiscussions calls
+	threadKids      []bd.Bead // the container's children of the asked kind, any status (Forge Reviews)
+	sends           []string  // "reply <disc> <body>" / "resolve <disc>", in order
 	replyErr        error
 	resolveErr      error
 	integrateSHA    string        // newestByTrailer's answer
@@ -129,11 +118,9 @@ type jinbeSeamRec struct {
 	clashErr  error
 	clashRead int // postLandClashes calls
 
-	landedEmpty  bool   // commitEmpty's answer: the landed commit is an empty trailer commit
-	mergeSha     string // mergeShaOf's answer
-	mergeWhy     string // mergeShaOf's reason when mergeSha is ""
-	mergeLookups int    // mergeShaOf calls
-	clashMerge   string // the merge sha postLandClashes was last passed
+	landedEmpty bool   // commitEmpty's answer: the landed commit is an empty trailer commit
+	mergeSha    string // the merge sha the container's Hold Errand records; "" seeds none (stubRenumber)
+	clashMerge  string // the merge sha postLandClashes was last passed
 
 	openMR     *forge.MR // forgeFindOpenMR's answer: the MR open on the branch, nil when none
 	findErr    error     // non-nil → forgeFindOpenMR fails
@@ -141,41 +128,56 @@ type jinbeSeamRec struct {
 	mrsClosed  []int     // forgeCloseMR iids
 
 	rem *remRec // the Remnant leg's recorder (stubRemnantSeams)
+
+	rg         *bdtest.Fake // the rig's bdtest graph (stubJinbeBdSeams)
+	closedAtMR []int        // the graph's closed-bead count each time forgeCloseMR ran
 }
 
+// stubJinbeSeams fakes jinbe's git, forge and session seams over a bdtest graph the rig seeds
+// from r (rig_test.go), its writes recorded back onto r. A test with its own graph takes
+// seedJinbe, stubJinbeSeamsOver or stubJinbeGitSeams.
 func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 	t.Helper()
-	oClose, oSpawn, oClosedChildren, oLand, oLandedBase, oApproved, oDue, oHead, oDrained, oBlockers := closeBead, spawnChild, closedChildrenOfKind, landBranch, landedBase, approvedAtHead, reviewDue, branchHead, membersDrained, openBlockers
+	stubJinbeGitSeams(t, r)
+	stubJinbeBdSeams(t, r)
+}
+
+// seedJinbe installs a bdtest graph seeded with the dispatched bead, claimed, plus any others,
+// and stubs only the git, forge and session half of the rig.
+func seedJinbe(t *testing.T, r *jinbeSeamRec, dispatched bd.Bead, rest ...bd.Bead) *bdtest.Fake {
+	t.Helper()
+	g := bdtest.New(t, append([]bd.Bead{bdtest.Claimed(dispatched)}, rest...)...)
+	stubJinbeGitSeams(t, r)
+	return g
+}
+
+// stubJinbeGitSeams fakes jinbe's git, forge, session, clock and config seams. It is usable on
+// its own beside a seeded bdtest graph.
+func stubJinbeGitSeams(t *testing.T, r *jinbeSeamRec) {
+	t.Helper()
+	oLand, oLandedBase, oApproved, oHead := landBranch, landedBase, approvedAtHead, branchHead
 	oProbe, oProbeBase := probeConflict, probeBase
 	t.Cleanup(func() { probeConflict, probeBase = oProbe, oProbeBase })
-	oClash, oCausedBy, oSubtree := postLandClashes, causedBy, subtreeIDs
-	subtreeIDs = func(string) ([]string, error) { return nil, nil }
-	t.Cleanup(func() { subtreeIDs = oSubtree })
-	causedBy = func(string, contract.Kind) (string, bool, error) { return "", false, nil }
-	t.Cleanup(func() { causedBy = oCausedBy })
-	oJira := jiraKey
-	jiraKey = func(bd.Bead) (string, error) { return "", nil }
-	t.Cleanup(func() { jiraKey = oJira })
+	oClash := postLandClashes
 	t.Cleanup(func() { postLandClashes = oClash })
 	postLandClashes = func(_, merge string) ([]git.PostLandClash, error) {
 		r.clashRead++
 		r.clashMerge = merge
 		return r.clashes, r.clashErr
 	}
-	oEmpty, oMerge := commitEmpty, mergeShaOf
-	t.Cleanup(func() { commitEmpty, mergeShaOf = oEmpty, oMerge })
+	oEmpty := commitEmpty
+	t.Cleanup(func() { commitEmpty = oEmpty })
 	commitEmpty = func(string) (bool, error) { return r.landedEmpty, nil }
-	mergeShaOf = func(string) (string, string, error) { r.mergeLookups++; return r.mergeSha, r.mergeWhy, nil }
 	probeBase = func(repo git.Repo) (string, error) { r.probeRepos = append(r.probeRepos, repo); return "basesha", nil }
 	probeConflict = func(git.Repo, string, string) error { r.probeCalls++; return r.probeErr }
-	oStrategy, oLandings, oShow := landStrategy, landingsOf, showBead
+	oStrategy := landStrategy
 	oMR := forgeMR
-	oDisc, oKids, oThread, oClock := forgeDiscussions, childrenOfKind, spawnChild, clock
+	oDisc, oClock := forgeDiscussions, clock
 	oReply, oResolve, oUser, oNewest := forgeReply, forgeResolve, forgeUser, newestByTrailer
 	graphName.name = ""
 	t.Cleanup(func() {
 		skippedAt.Clear()
-		forgeDiscussions, childrenOfKind, spawnChild, clock = oDisc, oKids, oThread, oClock
+		forgeDiscussions, clock = oDisc, oClock
 		forgeReply, forgeResolve, forgeUser, newestByTrailer = oReply, oResolve, oUser, oNewest
 	})
 	forgeReply = func(p forge.Project, _ int, d, body string) error {
@@ -200,7 +202,6 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		r.trailerRefs = append(r.trailerRefs, ref)
 		return r.integrateSHA, nil
 	}
-	stubRemnantSeams(t, r)
 	oBranch := hasBranch
 	t.Cleanup(func() { hasBranch = oBranch })
 	hasBranch = func(git.Repo, string) bool { return !r.branchGone }
@@ -211,10 +212,15 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		r.discussionGETs++
 		return r.discussions, r.discussionsErr
 	}
-	childrenOfKind = func(_ string, k contract.Kind) ([]bd.Bead, error) {
-		return slices.DeleteFunc(slices.Clone(r.threadKids), func(b bd.Bead) bool { return b.Kind != k }), nil
-	}
 	clock = func() time.Time { return testNow }
+	oEfforts := effortRefs
+	t.Cleanup(func() { effortRefs = oEfforts })
+	effortRefs = func() (*git.EffortSet, error) { // the drain and review gates read only the set the test hands
+		if r.efforts != nil {
+			return r.efforts, nil
+		}
+		return git.NewEffortSet(), nil
+	}
 	oFind, oCloseMR, oNote := forgeFindOpenMR, forgeCloseMR, forgeNote
 	t.Cleanup(func() { forgeFindOpenMR, forgeCloseMR, forgeNote = oFind, oCloseMR, oNote })
 	forgeNote = func(p forge.Project, iid int, body string) error {
@@ -230,12 +236,15 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		r.projects = append(r.projects, p)
 		if r.closeMRErr == nil {
 			r.mrsClosed = append(r.mrsClosed, iid)
+			if r.rg != nil {
+				r.closedAtMR = append(r.closedAtMR, len(r.closed()))
+			}
 		}
 		return r.closeMRErr
 	}
-	oRetry, oJobs, oTrace, oTarget, oUpdate := forgeRetry, forgeJobs, forgeTrace, forgeTarget, updateBody
+	oRetry, oJobs, oTrace, oTarget := forgeRetry, forgeJobs, forgeTrace, forgeTarget
 	t.Cleanup(func() {
-		forgeMR, forgeRetry, forgeJobs, forgeTrace, forgeTarget, updateBody = oMR, oRetry, oJobs, oTrace, oTarget, oUpdate
+		forgeMR, forgeRetry, forgeJobs, forgeTrace, forgeTarget = oMR, oRetry, oJobs, oTrace, oTarget
 	})
 	forgeRetry = func(p forge.Project, id int) error {
 		r.projects = append(r.projects, p)
@@ -276,24 +285,18 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		return r.mr, r.mrErr
 	}
 	t.Cleanup(func() {
-		closeBead, spawnChild, closedChildrenOfKind, landBranch, landedBase, approvedAtHead, reviewDue, branchHead, membersDrained, openBlockers = oClose, oSpawn, oClosedChildren, oLand, oLandedBase, oApproved, oDue, oHead, oDrained, oBlockers
-		landStrategy, landingsOf, showBead = oStrategy, oLandings, oShow
+		landBranch, landedBase, approvedAtHead, branchHead = oLand, oLandedBase, oApproved, oHead
+		landStrategy = oStrategy
 	})
-	oCompose, oGate, oSB, oCrit, oAttr := composeLanding, gateBuild, sameBaseLand, openCritiques, gateSpec
+	oCompose, oGate, oSB, oAttr := composeLanding, gateBuild, sameBaseLand, gateSpec
 	t.Cleanup(func() {
-		composeLanding, gateBuild, sameBaseLand, openCritiques, gateSpec = oCompose, oGate, oSB, oCrit, oAttr
+		composeLanding, gateBuild, sameBaseLand, gateSpec = oCompose, oGate, oSB, oAttr
 	})
 	gateSpec = func() cfglayer.GateSpec { return cfglayer.GateSpec{Kind: cfglayer.GateNix, Value: "mugicrew"} }
-	openCritiques = func(string) ([]bd.Bead, error) {
-		var out []bd.Bead
-		for _, k := range r.kids {
-			if k.Kind == contract.KindCritique && k.Open() {
-				out = append(out, k)
-			}
-		}
-		return out, nil
-	}
 	landStrategy = func() (string, git.LandStrategy, error) {
+		if r.gated && r.push {
+			return "push", nil, r.strategyErr
+		}
 		if r.gated {
 			return "local", git.LandLocal, r.strategyErr
 		}
@@ -323,51 +326,21 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 			return composed, nil
 		}
 	}
-	landingsOf = func(string) ([]bd.Bead, error) { return r.landings, nil }
-	showBead = func(string) (bd.Bead, error) { return openCheckpoint(), nil }
-	openBlockers = func(string) ([]bd.Bead, error) { return r.blockers, nil }
-	oPivots := openPivots
-	t.Cleanup(func() { openPivots = oPivots })
-	openPivots = func(string) ([]bd.Bead, error) { return r.pivots, nil }
-	membersDrained = func(string) (bool, error) { return bd.MembersDrainedOver(r.kids, r.efforts), nil }
-	reviewDue = func(id string, approved func(string, string) bool) (bool, error) {
-		atHead := func(body string) bool { return approved(body, "checkpoint/"+id) }
-		return bd.ReviewDueOver(r.kids, r.efforts, r.pivots, atHead), nil
+	oPush, oPushLand := fetchPush, pushLand
+	t.Cleanup(func() { fetchPush, pushLand = oPush, oPushLand })
+	fetchPush = func(git.Repo) (string, error) {
+		r.pushFetches++
+		return "pushtip", r.pushFetchErr
 	}
-	closeBead = func(id, reason string) error {
-		r.closed, r.reasons = append(r.closed, id), append(r.reasons, reason)
-		return nil
-	}
-	spawnChild = func(_ string, s bd.Successor) (string, bool, error) {
-		if s.Kind == contract.KindMRWatch && r.spawnWatchErr != nil {
-			return "", false, r.spawnWatchErr
-		}
-		if s.Kind == contract.KindForgeReview {
-			if r.spawnReviewErr != nil {
-				return "", false, r.spawnReviewErr
+	pushLand = func(composed, _, _ string) git.LandStrategy {
+		return func(string, string) (string, error) {
+			i := r.pushLands
+			r.pushLands++
+			if i < len(r.landErrs) && r.landErrs[i] != nil {
+				return "", r.landErrs[i]
 			}
-			r.reviewSpawned = append(r.reviewSpawned, s)
-			return "ws-fr", true, nil
+			return composed, nil
 		}
-		for _, k := range r.kids { // SpawnChildIfAbsent's open-child guard
-			if k.Kind == s.Kind && k.Open() {
-				return k.ID, false, nil
-			}
-		}
-		r.spawned = append(r.spawned, s)
-		r.kids = append(r.kids, bd.Bead{ID: fmt.Sprintf("ws-kid%d", len(r.kids)), Kind: s.Kind, Status: "open", Description: s.Description})
-		return "ws-conf", true, nil
-	}
-	closedChildrenOfKind = func(_ string, _ contract.Kind) ([]bd.Bead, error) {
-		bodies := r.approvalBodies
-		if bodies == nil && r.approvalBody != "" {
-			bodies = []string{r.approvalBody}
-		}
-		var out []bd.Bead
-		for i, body := range bodies {
-			out = append(out, bd.Bead{ID: fmt.Sprintf("ws-appr%d", i), Kind: contract.KindApproval, Status: "closed", CloseReason: bd.ApprovedReason, Description: body})
-		}
-		return out, nil
 	}
 	landBranch = func(branch, trailer string, st git.LandStrategy) (string, error) {
 		r.landed = append(r.landed, branch)
@@ -375,15 +348,6 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 			return st(branch, trailer)
 		}
 		return "landsha", r.landErr
-	}
-	oBody := updateBody
-	t.Cleanup(func() { updateBody = oBody })
-	updateBody = func(_ string, args []string) error {
-		if r.bodyErr != nil {
-			return r.bodyErr
-		}
-		r.bodies = append(r.bodies, args[1])
-		return nil
 	}
 	oProj := projectOf
 	t.Cleanup(func() { projectOf = oProj })
@@ -415,40 +379,9 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		}
 		return "", git.ErrNotLanded
 	}
-	oTip, oSignal := landedTip, spawnSignal
-	t.Cleanup(func() { landedTip, spawnSignal = oTip, oSignal })
+	oTip := landedTip
+	t.Cleanup(func() { landedTip = oTip })
 	landedTip = func(git.Repo, string) (string, bool) { return r.landedTip, r.landedTip != "" }
-	spawnSignal = func(_, _, body string) (string, bool, error) {
-		r.signals = append(r.signals, body)
-		return "ws-sig", true, nil
-	}
-	oAbandon := fileAbandoned
-	t.Cleanup(func() { fileAbandoned = oAbandon })
-	fileAbandoned = func(origin, title, body string) (string, bool, error) { // add-if-absent by title
-		if r.abandonErr != nil {
-			return "", false, r.abandonErr
-		}
-		entry := origin + " " + title + "\n" + body
-		for i, a := range r.abandons {
-			if strings.HasPrefix(a, origin+" "+title+"\n") {
-				return fmt.Sprintf("ws-aband%d", i), false, nil
-			}
-		}
-		r.abandons = append(r.abandons, entry)
-		return fmt.Sprintf("ws-aband%d", len(r.abandons)-1), true, nil
-	}
-	oErrand := bd.SpawnBlockingErrand
-	t.Cleanup(func() { bd.SpawnBlockingErrand = oErrand })
-	bd.SpawnBlockingErrand = func(container, key, _, body, raiser string) (string, bool, error) { // bd's (container, key) guard
-		k := container + "|" + key
-		if slices.Contains(r.errands, k) {
-			return "ws-errand", false, nil
-		}
-		r.errands = append(r.errands, k)
-		r.raisers = append(r.raisers, raiser)
-		r.errandBody = body
-		return "ws-errand", true, nil
-	}
 	// Stand in for git.ApprovedAtHead's pin==tip compare, reading the recorded tip so
 	// the real git.Head shell-out is swapped out entirely.
 	branchHead = func(string) (string, error) { return r.head, nil }
@@ -459,6 +392,21 @@ func stubJinbeSeams(t *testing.T, r *jinbeSeamRec) {
 		pin, ok := git.ParseCommit(body)
 		return ok && pin == r.head
 	}
+}
+
+// stubJinbeBdSeams is the rig's bd half: a bdtest graph seeded from r, its writes recorded on r.
+func stubJinbeBdSeams(t *testing.T, r *jinbeSeamRec) {
+	t.Helper()
+	seedRigGraph(t, r)
+	stubRemnantSeams(t, r)
+}
+
+// stubJinbeSeamsOver is stubJinbeSeams over a graph the test already seeded.
+func stubJinbeSeamsOver(t *testing.T, r *jinbeSeamRec, g *bdtest.Fake) {
+	t.Helper()
+	stubJinbeGitSeams(t, r)
+	seedRigOver(t, r, g)
+	stubRemnantSeams(t, r)
 }
 
 func openCheckpoint() bd.Bead {
@@ -491,12 +439,12 @@ func TestCheckpointTrailer(t *testing.T) {
 
 // landingsSpawned asserts exactly one Landing was spawned, pinned and in succession to
 // the Approval, and returns it.
-func landingsSpawned(t *testing.T, r *jinbeSeamRec, pin, approval string) bd.Successor {
+func landingsSpawned(t *testing.T, r *jinbeSeamRec, pin, approval string) bd.Bead {
 	t.Helper()
-	if len(r.spawned) != 1 {
-		t.Fatalf("want exactly one Landing spawned, got %v", r.spawned)
+	if len(r.spawned()) != 1 {
+		t.Fatalf("want exactly one Landing spawned, got %v", r.spawned())
 	}
-	l := r.spawned[0]
+	l := r.spawned()[0]
 	if l.Kind != contract.KindLanding || l.Container {
 		t.Errorf("must spawn a kind:landing leaf, got %+v", l)
 	}
@@ -514,6 +462,7 @@ func landingsSpawned(t *testing.T, r *jinbeSeamRec, pin, approval string) bd.Suc
 // second one.
 func TestApprovedAtHeadGateSpawnsOneLanding(t *testing.T) {
 	r := &jinbeSeamRec{approvalBody: "Clean pass.\nCommit: cafef00d", head: "cafef00d"}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 
 	for range 2 {
@@ -522,8 +471,8 @@ func TestApprovedAtHeadGateSpawnsOneLanding(t *testing.T) {
 		}
 	}
 	landingsSpawned(t, r, "cafef00d", "ws-appr0")
-	if len(r.landed) != 0 || len(r.closed) != 0 {
-		t.Errorf("the Checkpoint never lands or closes itself, got landed=%v closed=%v", r.landed, r.closed)
+	if len(r.landed) != 0 || len(r.closed()) != 0 {
+		t.Errorf("the Checkpoint never lands or closes itself, got landed=%v closed=%v", r.landed, r.closed())
 	}
 }
 
@@ -532,14 +481,15 @@ func TestApprovedAtHeadGateSpawnsOneLanding(t *testing.T) {
 func TestApprovedLandHeldByOpenBlocker(t *testing.T) {
 	r := &jinbeSeamRec{approvalBody: "Clean pass.\nCommit: cafef00d", head: "cafef00d",
 		blockers: []bd.Bead{{ID: "ws-errand", Kind: contract.KindErrand, Status: "open"}}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.landed)+len(r.closed)+len(r.spawned) != 0 {
-		t.Fatalf("a held land must do nothing, landed %v closed %v spawned %v", r.landed, r.closed, r.spawned)
+	if len(r.landed)+len(r.closed())+len(r.spawned()) != 0 {
+		t.Fatalf("a held land must do nothing, landed %v closed %v spawned %v", r.landed, r.closed(), r.spawned())
 	}
-	r.blockers = nil // the Errand closed
+	r.rg.Mutate("ws-errand", func(b *bd.Bead) { b.Status = "closed" }) // the Errand closed
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
@@ -556,17 +506,18 @@ func TestApprovedLandWaitsOnLiveEffortRef(t *testing.T) {
 		lands   bool
 	}{{&git.EffortSet{Branches: map[string]bool{"ws-conf": true}}, false}, {nil, true}} {
 		r := &jinbeSeamRec{approvalBody: "Clean pass.\nCommit: cafef00d", head: "cafef00d", kids: kids, efforts: tc.efforts}
+		r.claimCheckpoint = true
 		stubJinbeSeams(t, r)
 		evs := eventlogtest.Capture(t)
 
 		if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 			t.Fatalf("reconcileCheckpoint: %v", err)
 		}
-		if got := len(r.spawned) == 1; got != tc.lands {
-			t.Errorf("efforts %v: spawned=%v, want a Landing %v", tc.efforts, r.spawned, tc.lands)
+		if got := len(r.spawned()) == 1; got != tc.lands {
+			t.Errorf("efforts %v: spawned=%v, want a Landing %v", tc.efforts, r.spawned(), tc.lands)
 		}
-		if !tc.lands && (len(*evs) != 0 || len(r.spawned) != 0) {
-			t.Errorf("a held land waits silently, got events %v spawned %v", eventlogtest.Names(*evs), r.spawned)
+		if !tc.lands && (len(*evs) != 0 || len(r.spawned()) != 0) {
+			t.Errorf("a held land waits silently, got events %v spawned %v", eventlogtest.Names(*evs), r.spawned())
 		}
 	}
 }
@@ -578,10 +529,10 @@ func TestNoApprovalDoesNotLand(t *testing.T) {
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.landed) != 0 || len(r.closed) != 0 {
-		t.Errorf("no closed Approval must NOT land or close (fail safe), got landed=%v closed=%v", r.landed, r.closed)
+	if len(r.landed) != 0 || len(r.closed()) != 0 {
+		t.Errorf("no closed Approval must NOT land or close (fail safe), got landed=%v closed=%v", r.landed, r.closed())
 	}
-	for _, s := range r.spawned {
+	for _, s := range r.spawned() {
 		if s.Kind == contract.KindLanding {
 			t.Errorf("no Approval at head must spawn no Landing, got %+v", s)
 		}
@@ -595,10 +546,10 @@ func TestStaleApprovalDoesNotLand(t *testing.T) {
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.landed) != 0 || len(r.closed) != 0 {
-		t.Errorf("a stale approval (pin behind tip) must NOT land, got landed=%v closed=%v", r.landed, r.closed)
+	if len(r.landed) != 0 || len(r.closed()) != 0 {
+		t.Errorf("a stale approval (pin behind tip) must NOT land, got landed=%v closed=%v", r.landed, r.closed())
 	}
-	for _, s := range r.spawned {
+	for _, s := range r.spawned() {
 		if s.Kind == contract.KindLanding {
 			t.Errorf("a stale Approval must spawn no Landing, got %+v", s)
 		}
@@ -617,6 +568,7 @@ func TestAnyAtHeadClosedApprovalLandsAfterSelfHeal(t *testing.T) {
 		},
 		head: "newtip",
 	}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
@@ -638,14 +590,14 @@ func TestLandTrailerIdempotencyRollsForward(t *testing.T) {
 	if len(r.landed) != 0 {
 		t.Errorf("an already-landed Checkpoint must NOT re-land, got %v", r.landed)
 	}
-	if want := []string{"ws-land", "ws-cp"}; !slices.Equal(r.closed, want) {
-		t.Errorf("closed = %v, want the Landing then the Checkpoint %v", r.closed, want)
+	if want := []string{"ws-land", "ws-cp"}; !slices.Equal(r.closed(), want) {
+		t.Errorf("closed = %v, want the Landing then the Checkpoint %v", r.closed(), want)
 	}
-	if r.reasons[0] != "landed: landsha" {
-		t.Errorf("Landing close reason = %q, want landed: landsha", r.reasons[0])
+	if r.reasons()[0] != "landed: landsha" {
+		t.Errorf("Landing close reason = %q, want landed: landsha", r.reasons()[0])
 	}
-	if r.reasons[1] != "landed: landsha" {
-		t.Errorf("Checkpoint close reason = %q, want landed: landsha, the Landing's", r.reasons[1])
+	if r.reasons()[1] != "landed: landsha" {
+		t.Errorf("Checkpoint close reason = %q, want landed: landsha, the Landing's", r.reasons()[1])
 	}
 }
 
@@ -659,14 +611,14 @@ func TestLandTrailerClosedCheckpointNoDoubleClose(t *testing.T) {
 	if err := reconcileCheckpoint(cp); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.closed) != 0 {
-		t.Errorf("an already-closed Checkpoint must not be closed again, got %v", r.closed)
+	if len(r.closed()) != 0 {
+		t.Errorf("an already-closed Checkpoint must not be closed again, got %v", r.closed())
 	}
 }
 
 // landingRun runs reconcileLanding over a Landing pinned at pin.
-func landingRun(_ *jinbeSeamRec, pin string) error {
-	return reconcileLanding(openLanding(pin))
+func landingRun(r *jinbeSeamRec, pin string) error {
+	return reconcileLanding(r.landing(pin))
 }
 
 // A clean land closes the Landing landed: <sha>; the Checkpoint is left for its own pass.
@@ -679,8 +631,8 @@ func TestLandingLandsThenClosesLanded(t *testing.T) {
 	if len(r.landed) != 1 || r.landed[0] != "checkpoint/ws-cp" {
 		t.Errorf("landed = %v, want the Checkpoint branch once", r.landed)
 	}
-	if !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "landed: landsha" {
-		t.Errorf("closed %v %v, want only the Landing, landed: landsha", r.closed, r.reasons)
+	if !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "landed: landsha" {
+		t.Errorf("closed %v %v, want only the Landing, landed: landsha", r.closed(), r.reasons())
 	}
 }
 
@@ -691,20 +643,23 @@ func TestLandingTrailerPresentClosesWithoutLanding(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); err != nil {
 		t.Fatalf("reconcileLanding: %v", err)
 	}
-	if len(r.landed) != 0 || !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "landed: landsha" {
-		t.Errorf("landed %v closed %v %v, want a landed: close and no land", r.landed, r.closed, r.reasons)
+	if len(r.landed) != 0 || !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "landed: landsha" {
+		t.Errorf("landed %v closed %v %v, want a landed: close and no land", r.landed, r.closed(), r.reasons())
 	}
 }
 
 // A pin behind the branch head closes the Landing obsolete, with no land call.
 func TestLandingPinBehindHeadIsObsolete(t *testing.T) {
 	r := &jinbeSeamRec{head: "newtip"}
-	stubJinbeSeams(t, r)
+	g := seedJinbe(t, r, openLanding("oldpin"), bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "in_progress"})
 	if err := landingRun(r, "oldpin"); err != nil {
 		t.Fatalf("reconcileLanding: %v", err)
 	}
-	if len(r.landed) != 0 || !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "obsolete: branch advanced without landing" {
-		t.Errorf("landed %v closed %v %v, want obsolete: branch advanced without landing", r.landed, r.closed, r.reasons)
+	if len(r.landed) != 0 {
+		t.Errorf("landed %v, want no land call", r.landed)
+	}
+	if l, _ := g.Show("ws-land"); l.Status != "closed" || l.CloseReason != "obsolete: branch advanced without landing" {
+		t.Errorf("Landing %s %q, want closed obsolete: branch advanced without landing", l.Status, l.CloseReason)
 	}
 }
 
@@ -718,10 +673,10 @@ func TestRebaseConflictRaisesConflictBead(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); err != nil {
 		t.Fatalf("a rebase conflict must NOT propagate (it becomes a bead): %v", err)
 	}
-	if len(r.spawned) != 1 {
-		t.Fatalf("a conflict must raise exactly one member, got %v", r.spawned)
+	if len(r.spawned()) != 1 {
+		t.Fatalf("a conflict must raise exactly one member, got %v", r.spawned())
 	}
-	conf := r.spawned[0]
+	conf := r.spawned()[0]
 	if conf.Kind != contract.KindConflict || conf.Container {
 		t.Errorf("must raise a kind:conflict leaf (Franky-owned AFK), got %+v", conf)
 	}
@@ -735,11 +690,11 @@ func TestRebaseConflictRaisesConflictBead(t *testing.T) {
 	if want := "Checkpoint ws-cp conflicts with main"; conf.Title != want {
 		t.Errorf("conflict title = %q, want %q (no kind prefix)", conf.Title, want)
 	}
-	if conf.DiscoveredFrom != "ws-land" {
+	if !slices.Equal(conf.DiscoveredFrom, []string{"ws-land"}) {
 		t.Errorf("DiscoveredFrom = %q, want the Landing ws-land", conf.DiscoveredFrom)
 	}
-	if !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "obsolete: conflict" {
-		t.Errorf("closed %v %v, want the Landing obsolete: conflict, never the Checkpoint", r.closed, r.reasons)
+	if !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "obsolete: conflict" {
+		t.Errorf("closed %v %v, want the Landing obsolete: conflict, never the Checkpoint", r.closed(), r.reasons())
 	}
 }
 
@@ -754,10 +709,10 @@ func TestSequenceClashRaisesClashVariantConflictBead(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); err != nil {
 		t.Fatalf("an ADR clash must NOT propagate (it becomes a bead): %v", err)
 	}
-	if len(r.spawned) != 1 {
-		t.Fatalf("a clash must raise exactly one member, got %v", r.spawned)
+	if len(r.spawned()) != 1 {
+		t.Fatalf("a clash must raise exactly one member, got %v", r.spawned())
 	}
-	conf := r.spawned[0]
+	conf := r.spawned()[0]
 	if conf.Kind != contract.KindConflict || conf.Container {
 		t.Errorf("must raise a kind:conflict leaf (Franky-owned AFK), got %+v", conf)
 	}
@@ -770,8 +725,8 @@ func TestSequenceClashRaisesClashVariantConflictBead(t *testing.T) {
 	if !strings.Contains(conf.Description, "numbered-file clash") || !strings.Contains(conf.Description, "ADR 0219 (") || !strings.Contains(conf.Description, "sequence-renumber.md") || !strings.Contains(conf.Description, clash) {
 		t.Errorf("want the clash-variant body naming %q, got %q", clash, conf.Description)
 	}
-	if !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "obsolete: conflict" {
-		t.Errorf("closed %v %v, want the Landing obsolete: conflict", r.closed, r.reasons)
+	if !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "obsolete: conflict" {
+		t.Errorf("closed %v %v, want the Landing obsolete: conflict", r.closed(), r.reasons())
 	}
 }
 
@@ -788,8 +743,8 @@ func TestMainDirtyLandFilesNoBead(t *testing.T) {
 	if !errors.As(err, &dirty) {
 		t.Fatalf("reconcileLanding = %v, want *MainDirty", err)
 	}
-	if len(r.spawned) != 0 || len(r.closed) != 0 {
-		t.Errorf("a dirty main must file no bead and close nothing, spawned %v closed %v", r.spawned, r.closed)
+	if len(r.spawned()) != 0 || len(r.closed()) != 0 {
+		t.Errorf("a dirty main must file no bead and close nothing, spawned %v closed %v", r.spawned(), r.closed())
 	}
 	if len(*evs) != 1 || (*evs)[0].Name != "land.failed" || !strings.Contains(fmt.Sprint((*evs)[0].Attrs["err"]), "clean main, then re-run") {
 		t.Errorf("events = %+v, want one land.failed carrying the *MainDirty", *evs)
@@ -800,12 +755,12 @@ func TestMainDirtyLandFilesNoBead(t *testing.T) {
 func TestLandingPendingStaysOpenOtherErrorsReturn(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: git.ErrLandPending}
 	stubJinbeSeams(t, r)
-	if err := landingRun(r, "cafef00d"); err != nil || len(r.closed)+len(r.spawned) != 0 {
-		t.Errorf("pending: err %v closed %v spawned %v, want nil, open, nothing filed", err, r.closed, r.spawned)
+	if err := landingRun(r, "cafef00d"); err != nil || len(r.closed())+len(r.spawned()) != 0 {
+		t.Errorf("pending: err %v closed %v spawned %v, want nil, open, nothing filed", err, r.closed(), r.spawned())
 	}
 	r.landErr = errors.New("git: the Forge is down")
-	if err := landingRun(r, "cafef00d"); err == nil || !strings.Contains(err.Error(), "Forge") || len(r.closed)+len(r.spawned) != 0 {
-		t.Errorf("gitlab stub: err %v closed %v spawned %v, want the error, open, nothing filed", err, r.closed, r.spawned)
+	if err := landingRun(r, "cafef00d"); err == nil || !strings.Contains(err.Error(), "Forge") || len(r.closed())+len(r.spawned()) != 0 {
+		t.Errorf("gitlab stub: err %v closed %v spawned %v, want the error, open, nothing filed", err, r.closed(), r.spawned())
 	}
 }
 
@@ -815,8 +770,8 @@ func TestSequenceConfigRefusalFilesNothing(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: errors.New(`sequences: .mugicrew/config.toml: sequence template "x": want exactly one {n}, found 0`)}
 	stubJinbeSeams(t, r)
 	for range 2 {
-		if err := landingRun(r, "cafef00d"); err == nil || !strings.Contains(err.Error(), "config.toml") || len(r.closed)+len(r.spawned) != 0 {
-			t.Fatalf("err %v closed %v spawned %v, want the error, open, nothing filed", err, r.closed, r.spawned)
+		if err := landingRun(r, "cafef00d"); err == nil || !strings.Contains(err.Error(), "config.toml") || len(r.closed())+len(r.spawned()) != 0 {
+			t.Fatalf("err %v closed %v spawned %v, want the error, open, nothing filed", err, r.closed(), r.spawned())
 		}
 	}
 }
@@ -826,23 +781,24 @@ func TestSequenceConfigRefusalFilesNothing(t *testing.T) {
 // later ticks under the filed hold return nil (Spec D2).
 func TestLandingForeignLandHoldsOnOneErrand(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", foreign: &git.ForeignLanding{Trailer: "Checkpoint: ws-cp", Ours: "ourgraph", Theirs: "theirgraph", Sha: "f00dbeef"}}
-	stubJinbeSeams(t, r)
+	g := seedJinbe(t, r, openLanding("cafef00d"), openCheckpoint())
 	for i := range 3 {
 		var fe *git.ForeignLanding
-		if err := landingRun(r, "cafef00d"); (i == 0) != errors.As(err, &fe) || (i > 0 && err != nil) { // refuses once, then pending (Spec D2)
+		if err := reconcileLanding(g.Bead("ws-land")); (i == 0) != errors.As(err, &fe) || (i > 0 && err != nil) { // refuses once, then pending (Spec D2)
 			t.Fatalf("call %d err = %v, want the refusal once, then nil", i, err)
 		}
 	}
-	if len(r.closed)+len(r.landed)+len(r.spawned) != 0 || len(r.errands) != 1 {
-		t.Errorf("closed %v landed %v spawned %v errands %v, want the Landing open and one Errand", r.closed, r.landed, r.spawned, r.errands)
+	holds, err := bd.OpenBlockers("ws-cp")
+	if err != nil || len(holds) != 1 || len(r.landed) != 0 || !g.Bead("ws-land").Open() {
+		t.Fatalf("holds %v err %v landed %v, want the Landing open and one Errand", holds, err, r.landed)
 	}
 	for _, want := range []string{"ourgraph", "theirgraph", "f00dbeef", "bd rename-prefix", "re-cut"} {
-		if !strings.Contains(r.errandBody, want) {
-			t.Errorf("Errand body %q lacks %q", r.errandBody, want)
+		if !strings.Contains(holds[0].Description, want) {
+			t.Errorf("Errand body %q lacks %q", holds[0].Description, want)
 		}
 	}
-	if strings.Contains(r.errandBody, "`bd rename`") {
-		t.Errorf("Errand body %q still offers a per-bead bd rename", r.errandBody)
+	if strings.Contains(holds[0].Description, "`bd rename`") {
+		t.Errorf("Errand body %q still offers a per-bead bd rename", holds[0].Description)
 	}
 }
 
@@ -851,20 +807,16 @@ func TestLandingForeignLandHoldsOnOneErrand(t *testing.T) {
 func TestLandingPendingRecordsTheMROnce(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7, Pushed: true, Opened: true}}
-	stubJinbeSeams(t, r)
-	l := openLanding("cafef00d")
-	if err := reconcileLanding(l); err != nil || len(r.closed) != 0 {
-		t.Fatalf("pending: err %v closed %v", err, r.closed)
+	g := seedLandingRig(t, r, openLanding("cafef00d"), openCheckpoint())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil || len(r.closed()) != 0 {
+		t.Fatalf("pending: err %v closed %v", err, r.closed())
 	}
-	if want := "Commit: cafef00d\nMR: !7"; len(r.bodies) != 1 || strings.TrimSpace(r.bodies[0]) != want {
-		t.Errorf("bodies = %q, want %q", r.bodies, want)
+	if want := "Commit: cafef00d\nMR: !7"; strings.TrimSpace(g.Bead("ws-land").Description) != want {
+		t.Errorf("body = %q, want %q", g.Bead("ws-land").Description, want)
 	}
-	l.Description = r.bodies[0]
-	reconcileLanding(l)
-	for _, b := range r.bodies {
-		if strings.Count(b, "MR: !") != 1 { // the second tick's Checked: write is not this test's concern
-			t.Errorf("body %q, want exactly one MR: line", b)
-		}
+	reconcileLanding(g.Bead("ws-land"))
+	if body := g.Bead("ws-land").Description; strings.Count(body, "MR: !") != 1 { // the second tick's Checked: write is not this test's concern
+		t.Errorf("body %q, want exactly one MR: line", body)
 	}
 	if e := (*evs)[0]; e.Name != "land.pending" || e.Attrs["mr"] != int64(7) && e.Attrs["mr"] != 7 {
 		t.Errorf("event = %+v, want land.pending with mr 7", e)
@@ -880,12 +832,12 @@ func TestLandingPendingRecordsTheMRLinkBesideTheMR(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7, WebURL: tc.url}}
-			stubJinbeSeams(t, r)
-			if err := reconcileLanding(openLanding("cafef00d")); err != nil {
+			g := seedLandingRig(t, r, openLanding("cafef00d"), openCheckpoint())
+			if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 				t.Fatal(err)
 			}
-			if len(r.bodies) == 0 || strings.TrimSpace(r.bodies[len(r.bodies)-1]) != tc.want {
-				t.Errorf("bodies = %q, want last %q", r.bodies, tc.want)
+			if got := g.Bead("ws-land").Description; strings.TrimSpace(got) != tc.want {
+				t.Errorf("body = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -912,38 +864,39 @@ func TestLandingMirrorsItsMR(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &c.mr}
-			stubJinbeSeams(t, r)
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\n"
+			g := seedLandingRig(t, r, l, openCheckpoint())
 			for range 2 {
-				if err := reconcileLanding(l); err != nil {
+				if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 					t.Fatalf("err = %v", err)
 				}
 			}
-			wantClosed := 0
-			if c.obsolete {
-				wantClosed = 2
+			holds := holdsOn(t, "ws-cp")
+			wantClosed, wantReads := 0, 2
+			if c.obsolete { // the first tick closes the Landing: the second finds it closed
+				wantClosed, wantReads = 1, 1
 			}
-			if len(r.closed) != wantClosed || len(r.landed) != 2*c.wantLanded || r.mrReads != 2 {
-				t.Errorf("closed %v landed %v reads %d", r.closed, r.landed, r.mrReads)
+			if len(r.closed()) != wantClosed || len(r.landed) != 2*c.wantLanded || r.mrReads != wantReads {
+				t.Errorf("closed %v landed %v reads %d", r.closed(), r.landed, r.mrReads)
 			}
 			if c.mr.State == "opened" && len(r.descAsserts) != 2 {
 				t.Errorf("description asserts %v, want one per tick", r.descAsserts)
 			}
 			if c.obsolete {
-				if r.reasons[0] != "obsolete: merge request closed" || len(r.errands) != 1 {
-					t.Errorf("reason %q errands %v, want obsolete: merge request closed and one Errand across ticks", r.reasons[0], r.errands)
+				if r.reasons()[0] != "obsolete: merge request closed" || len(holds) != 1 {
+					t.Fatalf("reason %q holds %v, want obsolete: merge request closed and one Errand across ticks", r.reasons()[0], holds)
 				}
-				if !slices.Equal(r.raisers, []string{"ws-land"}) {
-					t.Errorf("raisers %v, want the closed Landing", r.raisers)
+				if !slices.Equal(holds[0].DiscoveredFrom, []string{"ws-land"}) {
+					t.Errorf("raisers %v, want the closed Landing", holds[0].DiscoveredFrom)
 				}
 				for _, want := range []string{"!7", "reopen", "merge", "withdraw"} {
-					if !strings.Contains(r.errandBody, want) {
-						t.Errorf("Errand body %q lacks %q", r.errandBody, want)
+					if !strings.Contains(holds[0].Description, want) {
+						t.Errorf("Errand body %q lacks %q", holds[0].Description, want)
 					}
 				}
-			} else if len(r.errands) != 0 {
-				t.Errorf("errands %v, want none", r.errands)
+			} else if len(holds) != 0 {
+				t.Errorf("holds %v, want none", holds)
 			}
 		})
 	}
@@ -954,21 +907,26 @@ func TestLandingMirrorsItsMR(t *testing.T) {
 // Fix: line and no bare "merged" pass.
 func TestClosedMRErrandBodyCarriesStepsCheckedByProbe(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &forge.MR{IID: 7, State: "closed", WebURL: "https://gl/p/-/merge_requests/7"}}
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\n"
-	if err := reconcileLanding(l); err != nil {
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	lines := strings.Split(r.errandBody, "\n")
+	holds := holdsOn(t, "ws-cp")
+	if len(holds) != 1 {
+		t.Fatalf("holds %v, want one Errand", holds)
+	}
+	errandBody := holds[0].Description
+	lines := strings.Split(errandBody, "\n")
 	idx := func(want string) int { return slices.Index(lines, want) }
 	steps := idx("## Steps")
 	key, link := idx("Closed MR: !7"), idx("MR link: https://gl/p/-/merge_requests/7")
 	if !(key > 0 && link == key+1 && steps > link) {
-		t.Fatalf("lead/key/link/steps order wrong (key %d link %d steps %d) in %q", key, link, steps, r.errandBody)
+		t.Fatalf("lead/key/link/steps order wrong (key %d link %d steps %d) in %q", key, link, steps, errandBody)
 	}
-	if !strings.HasPrefix(r.errandBody, "MR !7 for ws-cp was closed on the Forge") {
-		t.Errorf("body %q does not open with the lead", r.errandBody)
+	if !strings.HasPrefix(errandBody, "MR !7 for ws-cp was closed on the Forge") {
+		t.Errorf("body %q does not open with the lead", errandBody)
 	}
 	for _, want := range []string{
 		"[irreversible]",
@@ -977,12 +935,12 @@ func TestClosedMRErrandBodyCarriesStepsCheckedByProbe(t *testing.T) {
 		"needs Maintainer on p",
 		"Check: `mugicrew probe mr '!7'` prints `opened`, or `mugicrew probe landed ws-cp` prints `landed`, or `bd show ws-cp` shows it closed.",
 	} {
-		if !strings.Contains(r.errandBody, want) {
-			t.Errorf("body %q lacks %q", r.errandBody, want)
+		if !strings.Contains(errandBody, want) {
+			t.Errorf("body %q lacks %q", errandBody, want)
 		}
 	}
-	if strings.Contains(r.errandBody, "Fix:") || strings.Contains(r.errandBody, "merged`") {
-		t.Errorf("body %q carries a Fix: line or accepts a bare merged", r.errandBody)
+	if strings.Contains(errandBody, "Fix:") || strings.Contains(errandBody, "merged`") {
+		t.Errorf("body %q carries a Fix: line or accepts a bare merged", errandBody)
 	}
 }
 
@@ -1000,14 +958,14 @@ func TestStaleHeadPipelineIsPending(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, sourceSHA: c.source,
 				mr: &forge.MR{IID: 7, State: "opened", SHA: "new", HeadPipeline: &c.pl}}
-			stubJinbeSeams(t, r)
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\n"
-			if err := reconcileLanding(l); err != nil {
+			g := seedLandingRig(t, r, l, openCheckpoint())
+			if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 				t.Fatal(err)
 			}
-			if len(r.retries) != 0 || len(r.spawned) != 0 || len(r.reasons) != 0 {
-				t.Errorf("retries %v spawned %d reasons %v, want none", r.retries, len(r.spawned), r.reasons)
+			if len(r.retries) != 0 || len(r.spawned()) != 0 || len(r.reasons()) != 0 {
+				t.Errorf("retries %v spawned %d reasons %v, want none", r.retries, len(r.spawned()), r.reasons())
 			}
 		})
 	}
@@ -1019,14 +977,17 @@ func TestInfraFailureReadsJobsOnce(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7},
 		jobs: []forge.Job{{ID: 9, Name: "build", FailureReason: "runner_system_failure"}},
 		mr:   &forge.MR{IID: 7, State: "opened", HeadPipeline: &forge.Pipeline{ID: 42, Status: "failed"}}}
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nRetried: pipeline 42\n"
-	if err := reconcileLanding(l); err != nil || r.jobReads != 1 {
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil || r.jobReads != 1 {
 		t.Fatalf("first tick err %v jobReads %d", err, r.jobReads)
 	}
-	r.blockers = []bd.Bead{{ID: "ws-errand", Kind: contract.KindErrand, Status: "open", Description: r.errandBody}}
-	if err := reconcileLanding(l); err != nil || r.jobReads != 1 {
+	r.blockers = holdsOn(t, "ws-cp")
+	if len(r.blockers) != 1 {
+		t.Fatalf("holds %v, want the infra Errand filed once", r.blockers)
+	}
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil || r.jobReads != 1 {
 		t.Errorf("second tick err %v jobReads %d, want no further read", err, r.jobReads)
 	}
 }
@@ -1050,21 +1011,21 @@ func TestLandingConflictFromTrialOrMR(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &c.mr, composeErr: c.trialErr}
-			stubJinbeSeams(t, r)
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\n"
-			if err := reconcileLanding(l); err != nil {
+			g := seedLandingRig(t, r, l, openCheckpoint())
+			if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 				t.Fatalf("err = %v", err)
 			}
 			if c.conflict {
-				if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindConflict || len(r.reasons) != 1 || r.reasons[0] != "obsolete: conflict" || len(r.landed) != 0 {
-					t.Errorf("spawned %v reasons %v landed %v, want a conflict member and obsolete: conflict", r.spawned, r.reasons, r.landed)
+				if len(r.spawned()) != 1 || r.spawned()[0].Kind != contract.KindConflict || len(r.reasons()) != 1 || r.reasons()[0] != "obsolete: conflict" || len(r.landed) != 0 {
+					t.Errorf("spawned %v reasons %v landed %v, want a conflict member and obsolete: conflict", r.spawned(), r.reasons(), r.landed)
 				}
-				if got := r.spawned[0].DiscoveredFrom; got != "ws-land" {
+				if got := r.spawned()[0].DiscoveredFrom; !slices.Equal(got, []string{"ws-land"}) {
 					t.Errorf("DiscoveredFrom = %q, want the Landing ws-land", got)
 				}
-			} else if len(r.spawned)+len(r.closed) != 0 || len(r.landed) != 0 {
-				t.Errorf("spawned %v closed %v landed %v, want pending", r.spawned, r.closed, r.landed)
+			} else if len(r.spawned())+len(r.closed()) != 0 || len(r.landed) != 0 {
+				t.Errorf("spawned %v closed %v landed %v, want pending", r.spawned(), r.closed(), r.landed)
 			}
 		})
 	}
@@ -1100,8 +1061,6 @@ func TestLandingMirrorsAFailedPipeline(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, jobs: c.jobs, targetSHA: "base9", rewritten: true,
 				mr: &forge.MR{IID: 7, State: "opened", HeadPipeline: c.pipeline}}
-			stubJinbeSeams(t, r)
-			showBead = func(string) (bd.Bead, error) { return bd.Bead{ID: "ws-cp", Kind: c.kind, Title: "Ship"}, nil }
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\n"
 			if c.retried {
@@ -1110,38 +1069,41 @@ func TestLandingMirrorsAFailedPipeline(t *testing.T) {
 			if c.held {
 				l.Description += "Held: pipeline 42\n"
 			}
+			g := seedLandingRig(t, r, l, bd.Bead{ID: "ws-cp", Kind: c.kind, Status: "in_progress", Title: "Ship"})
 			ticks := 2
 			if !c.retried {
 				ticks = 1 // the next tick would see the retry recorded and file the failure
 			}
 			for range ticks {
-				if err := reconcileLanding(l); err != nil {
+				if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 					t.Fatalf("err = %v", err)
 				}
 			}
-			if len(r.bodies) > 0 {
-				l.Description = r.bodies[len(r.bodies)-1]
-			}
+			l.Description = g.Bead("ws-land").Description
+			holds := holdsOn(t, "ws-cp")
 			if len(r.retries) != c.wantRetries || len(r.landed) != 0 {
 				t.Errorf("retries %v landed %v, want %d retry and no land attempt", r.retries, r.landed, c.wantRetries)
 			}
 			if c.wantRetries == 1 && !strings.Contains(l.Description, "\nRetried: pipeline 42\n") {
 				t.Errorf("body %q lacks Retried:", l.Description)
 			}
-			if len(r.errands) != c.wantErrands || len(r.spawned) != c.wantCrit {
-				t.Errorf("errands %v spawned %d, want %d and %d across two ticks", r.errands, len(r.spawned), c.wantErrands, c.wantCrit)
+			if len(holds) != c.wantErrands || len(r.spawned()) != c.wantCrit {
+				t.Errorf("holds %v spawned %d, want %d and %d across two ticks", holds, len(r.spawned()), c.wantErrands, c.wantCrit)
 			}
-			if len(r.raisers) != c.wantErrands || slices.ContainsFunc(r.raisers, func(s string) bool { return s != "ws-land" }) {
-				t.Errorf("raisers %v, want the failed Landing on each of %d hold(s)", r.raisers, c.wantErrands)
+			if slices.ContainsFunc(holds, func(h bd.Bead) bool { return !slices.Equal(h.DiscoveredFrom, []string{"ws-land"}) }) {
+				t.Errorf("holds %v, want the failed Landing raising each of %d hold(s)", holds, c.wantErrands)
 			}
-			if (c.wantReason == "") != (len(r.reasons) == 0) || (c.wantReason != "" && r.reasons[0] != c.wantReason) {
-				t.Errorf("reasons %v, want %q", r.reasons, c.wantReason)
+			if (c.wantReason == "") != (len(r.reasons()) == 0) || (c.wantReason != "" && r.reasons()[0] != c.wantReason) {
+				t.Errorf("reasons %v, want %q", r.reasons(), c.wantReason)
 			}
-			detail := r.errandBody
+			var detail string
+			if len(holds) == 1 {
+				detail = holds[0].Description
+			}
 			if c.wantCrit == 1 {
-				s := r.spawned[0]
+				s := r.spawned()[0]
 				detail = s.Description
-				if s.Kind != contract.KindCritique || s.DiscoveredFrom != "ws-land" || !strings.Contains(detail, "Tip: cafef00d\n") || !strings.Contains(detail, "Pipeline: 42\n") {
+				if s.Kind != contract.KindCritique || !slices.Equal(s.DiscoveredFrom, []string{"ws-land"}) || !strings.Contains(detail, "Tip: cafef00d\n") || !strings.Contains(detail, "Pipeline: 42\n") {
 					t.Errorf("Critique = %+v", s)
 				}
 				if strings.Contains(detail, "Base: ") != (c.wantBase != "") || !strings.Contains(detail, c.wantBase) {
@@ -1180,22 +1142,16 @@ func TestLandingHeldPipelineIsPerRun(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			pl := &forge.Pipeline{ID: 42, Status: "failed", UpdatedAt: c.updated}
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, jobs: c.jobs, mr: &forge.MR{IID: 7, State: "opened", HeadPipeline: pl}}
-			stubJinbeSeams(t, r)
-			showBead = func(string) (bd.Bead, error) {
-				return bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Title: "Ship"}, nil
-			}
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\nRetried: pipeline 42\nHeld: pipeline 42 t1\n"
+			g := seedLandingRig(t, r, l, openCheckpoint())
 			for range 2 { // the second tick must not file again
-				if err := reconcileLanding(l); err != nil {
+				if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 					t.Fatalf("err = %v", err)
 				}
-				if len(r.bodies) > 0 {
-					l.Description = r.bodies[len(r.bodies)-1]
-				}
 			}
-			if len(r.errands) != c.wantErrands || len(r.spawned) != c.wantCrit || (len(r.reasons) > 0) != c.wantClose {
-				t.Errorf("errands %v spawned %d reasons %v, want %d, %d, closed=%v", r.errands, len(r.spawned), r.reasons, c.wantErrands, c.wantCrit, c.wantClose)
+			if holds := holdsOn(t, "ws-cp"); len(holds) != c.wantErrands || len(r.spawned()) != c.wantCrit || (len(r.reasons()) > 0) != c.wantClose {
+				t.Errorf("holds %v spawned %d reasons %v, want %d, %d, closed=%v", holds, len(r.spawned()), r.reasons(), c.wantErrands, c.wantCrit, c.wantClose)
 			}
 		})
 	}
@@ -1205,43 +1161,22 @@ func TestLandingHeldPipelineIsPerRun(t *testing.T) {
 // and records Checked: once.
 func TestLandingTrialRerunsOnlyWhenMainMoves(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &forge.MR{IID: 7, State: "opened"}}
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\n"
-	reconcileLanding(l)
-	if r.composes != 1 || len(r.bodies) != 1 || !strings.Contains(r.bodies[0], "\nChecked: forgesha\n") {
-		t.Fatalf("composes %d bodies %q, want one trial and Checked: forgesha", r.composes, r.bodies)
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	reconcileLanding(g.Bead("ws-land"))
+	if body := g.Bead("ws-land").Description; r.composes != 1 || !strings.Contains(body, "\nChecked: forgesha") {
+		t.Fatalf("composes %d body %q, want one trial and Checked: forgesha", r.composes, body)
 	}
-	l.Description = r.bodies[0]
-	reconcileLanding(l)
+	reconcileLanding(g.Bead("ws-land"))
 	if r.composes != 1 {
 		t.Errorf("composes = %d after an unmoved main, want 1", r.composes)
 	}
-	l.Description = strings.Replace(l.Description, "forgesha", "older", 1)
-	reconcileLanding(l)
-	if r.composes != 2 || !strings.Contains(r.bodies[len(r.bodies)-1], "Checked: forgesha") || strings.Contains(r.bodies[len(r.bodies)-1], "older") {
-		t.Errorf("composes %d bodies %q, want a rerun and the line replaced", r.composes, r.bodies)
+	g.Mutate("ws-land", func(b *bd.Bead) { b.Description = strings.Replace(b.Description, "forgesha", "older", 1) })
+	reconcileLanding(g.Bead("ws-land"))
+	if body := g.Bead("ws-land").Description; r.composes != 2 || !strings.Contains(body, "Checked: forgesha") || strings.Contains(body, "older") {
+		t.Errorf("composes %d body %q, want a rerun and the line replaced", r.composes, body)
 	}
-}
-
-// feedTicks has the marker write's re-read see the Landing as the previous tick left it,
-// as bd would: no in-memory state is shared between ticks but the bead body.
-func feedTicks(r *jinbeSeamRec, l *bd.Bead) {
-	prev := showBead
-	showBead = func(id string) (bd.Bead, error) {
-		if id == l.ID {
-			return *l, nil
-		}
-		return prev(id)
-	}
-}
-
-// lastBody is the body the last updateBody wrote, else old.
-func lastBody(r *jinbeSeamRec, old string) string {
-	if n := len(r.bodies); n > 0 {
-		return r.bodies[n-1]
-	}
-	return old
 }
 
 // A 429 leaves the Landing open with no error and logs once; any other Forge error is
@@ -1249,15 +1184,13 @@ func lastBody(r *jinbeSeamRec, old string) string {
 func TestLandingMirrorRateLimitedLogsOnceOtherErrorsReturn(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mrErr: forge.ErrRateLimited}
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\n"
-	feedTicks(r, &l)
+	g := seedLandingRig(t, r, l, openCheckpoint())
 	for range 3 {
-		if err := reconcileLanding(l); err != nil {
+		if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 			t.Fatalf("429: err = %v, want nil", err)
 		}
-		l.Description = lastBody(r, l.Description)
 	}
 	limited := 0
 	for _, e := range *evs {
@@ -1265,12 +1198,12 @@ func TestLandingMirrorRateLimitedLogsOnceOtherErrorsReturn(t *testing.T) {
 			limited++
 		}
 	}
-	if limited != 1 || len(r.closed)+len(r.landed)+len(r.errands) != 0 {
-		t.Errorf("limited events %d, closed %v landed %v errands %v, want one event and nothing else", limited, r.closed, r.landed, r.errands)
+	if limited != 1 || len(r.closed())+len(r.landed)+len(holdsOn(t, "ws-cp")) != 0 {
+		t.Errorf("limited events %d, closed %v landed %v, want one event and nothing else", limited, r.closed(), r.landed)
 	}
 	r.mrErr = &forge.Error{Status: 500, Msg: "down"}
-	if err := reconcileLanding(l); err == nil || len(r.closed)+len(r.landed)+len(r.errands) != 0 {
-		t.Errorf("500: err %v closed %v landed %v, want the error and the Landing open", err, r.closed, r.landed)
+	if err := reconcileLanding(g.Bead("ws-land")); err == nil || len(r.closed())+len(r.landed)+len(holdsOn(t, "ws-cp")) != 0 {
+		t.Errorf("500: err %v closed %v landed %v, want the error and the Landing open", err, r.closed(), r.landed)
 	}
 }
 
@@ -1293,7 +1226,6 @@ func TestLandingForgeRateLimitAnywhereLogsOnce(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			r := c.r
 			r.head = "cafef00d"
-			stubJinbeSeams(t, &r)
 			l := openLanding("cafef00d")
 			if c.mr {
 				l.Description += "\nMR: !7\n"
@@ -1301,12 +1233,11 @@ func TestLandingForgeRateLimitAnywhereLogsOnce(t *testing.T) {
 			if c.retried {
 				l.Description += "Retried: pipeline 42\n"
 			}
-			feedTicks(&r, &l)
+			g := seedLandingRig(t, &r, l, openCheckpoint())
 			for range 3 {
-				if err := reconcileLanding(l); err != nil {
+				if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 					t.Fatalf("429: err = %v, want nil", err)
 				}
-				l.Description = lastBody(&r, l.Description)
 			}
 			limited := 0
 			for _, e := range *evs {
@@ -1317,8 +1248,8 @@ func TestLandingForgeRateLimitAnywhereLogsOnce(t *testing.T) {
 					t.Errorf("land.failed logged on a 429, want only land.rate_limited")
 				}
 			}
-			if limited != 1 || len(r.closed)+len(r.errands)+len(r.spawned) != 0 {
-				t.Errorf("limited %d closed %v errands %v spawned %v, want one event and nothing else", limited, r.closed, r.errands, r.spawned)
+			if holds := holdsOn(t, "ws-cp"); limited != 1 || len(r.closed())+len(holds)+len(r.spawned()) != 0 {
+				t.Errorf("limited %d closed %v holds %v spawned %v, want one event and nothing else", limited, r.closed(), holds, r.spawned())
 			}
 		})
 	}
@@ -1331,8 +1262,8 @@ func TestLandingUnusableStrategyErrors(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); err == nil || !strings.Contains(err.Error(), "land_strategy") {
 		t.Errorf("err = %v, want one naming land_strategy", err)
 	}
-	if len(r.landed)+len(r.closed)+len(r.spawned) != 0 {
-		t.Errorf("landed %v closed %v spawned %v, want nothing", r.landed, r.closed, r.spawned)
+	if len(r.landed)+len(r.closed())+len(r.spawned()) != 0 {
+		t.Errorf("landed %v closed %v spawned %v, want nothing", r.landed, r.closed(), r.spawned())
 	}
 }
 
@@ -1358,31 +1289,24 @@ func TestLandStrategyAtNamesRejectedValue(t *testing.T) {
 // Jinbe doesn't own is a loud error, mirroring Franky.Run.
 func TestRunDrivesCheckpointAndLandingAndRejectsOtherKinds(t *testing.T) {
 	r := &jinbeSeamRec{approvalBody: "Commit: cafef00d", head: "cafef00d"}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 
 	if err := (Jinbe{}).Run(stubCtx{}, contract.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(r.spawned) != 1 || len(r.landed) != 0 {
-		t.Errorf("Run(checkpoint) must spawn the Landing, got spawned=%v landed=%v", r.spawned, r.landed)
+	if len(r.spawned()) != 1 || len(r.landed) != 0 {
+		t.Errorf("Run(checkpoint) must spawn the Landing, got spawned=%v landed=%v", r.spawned(), r.landed)
 	}
 
-	showBead = func(id string) (bd.Bead, error) {
-		if id == "ws-land" {
-			return openLanding("cafef00d"), nil
-		}
-		return openCheckpoint(), nil
-	}
+	r.rg.Seed(bdtest.Claimed(openLanding("cafef00d")))
 	if err := (Jinbe{}).Run(stubCtx{}, contract.Bead{ID: "ws-land", Kind: contract.KindLanding}); err != nil {
 		t.Fatalf("Run(landing): %v", err)
 	}
-	if len(r.landed) != 1 || !slices.Equal(r.closed, []string{"ws-land"}) {
-		t.Errorf("Run(landing) must land then close it, got landed=%v closed=%v", r.landed, r.closed)
+	if len(r.landed) != 1 || !slices.Equal(r.closed(), []string{"ws-land"}) {
+		t.Errorf("Run(landing) must land then close it, got landed=%v closed=%v", r.landed, r.closed())
 	}
 
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindBuild, Status: "open"}, nil
-	}
 	if err := (Jinbe{}).Run(stubCtx{}, contract.Bead{ID: "x", Kind: contract.KindBuild}); err == nil {
 		t.Error("a kind Jinbe doesn't own must error")
 	}
@@ -1398,7 +1322,10 @@ func TestMain(m *testing.M) {
 		os.Setenv(k+"_NAME", "t")
 		os.Setenv(k+"_EMAIL", "t@t")
 	}
-	os.Exit(m.Run())
+	cleanup := gittest.EnterScratchRepo("jinbe-test-*")
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 // The Landing's land records land.done with the Landing as bead, its Checkpoint as
@@ -1413,8 +1340,9 @@ func TestLandIsAnEvent(t *testing.T) {
 		{&git.RebaseConflict{Base: "b"}, "land.failed", slog.LevelError},
 	} {
 		evs := eventlogtest.Capture(t)
-		stubJinbeSeams(t, &jinbeSeamRec{head: "cafef00d", landErr: tc.landErr})
-		reconcileLanding(openLanding("cafef00d"))
+		r := &jinbeSeamRec{head: "cafef00d", landErr: tc.landErr}
+		stubJinbeSeams(t, r)
+		reconcileLanding(r.landing("cafef00d"))
 		if len(*evs) != 1 || (*evs)[0].Name != tc.want || (*evs)[0].Level != tc.level {
 			t.Fatalf("events = %+v, want %s first", *evs, tc.want)
 		}
@@ -1424,35 +1352,38 @@ func TestLandIsAnEvent(t *testing.T) {
 	}
 }
 
-// rollbackRec stubs the Rollback legs as a small stateful world — the related
-// target, the target bead, its land trailer, the revert on main, the successor, its
-// branch and seed, its Build — so a re-run sees what the last run wrote. failAt
-// names one leg to fail once (a crash there), for the resume tests.
+// rollbackRec drives the Rollback legs as a small stateful world. The bd half is a seeded
+// bdtest graph (stubRollbackSeams): the Rollback Claimed, its related target Checkpoint, the
+// target's Spec and Initiative, so a re-run sees what the last run wrote and a test asserts
+// the graph's end state through the views below. The git and forge half is recorders: the
+// revert on main, the successor's branch and seed. failAt names one leg to fail once (a
+// crash there), for the resume tests; heal lifts a fault injected on the graph.
 type rollbackRec struct {
 	jinbeSeamRec
-	target       string      // RollbackTarget; "" → no related Checkpoint
+	target       string      // the Rollback's related Checkpoint; "" → none
 	targetSt     string      // the target Checkpoint's status
-	targetIn     string      // the target Checkpoint's parent (membership edge)
+	targetIn     string      // the target Checkpoint's parent (membership edge); an Initiative
 	targetLabels []string    // the target Checkpoint's labels
 	onMain       bool        // the target's Checkpoint: trailer is on main
 	noSpec       bool        // the target resolves no Spec
-	body         string      // the Rollback's body (breakage evidence)
+	body         string      // the Rollback's seeded body (breakage evidence)
+	preSucc      *string     // non-nil → the Rollback already has a successor Checkpoint with this body
 	revertErr    error       // non-nil → git.Revert failure
 	failAt       string      // revert|successor|cut|reapply|build|close: fail that leg once
 	reverted     [][2]string // (squash, trailer) per Revert call
-	reasons      map[string]string
 
-	reverts    int               // revert commits written to main
-	successors []bd.Successor    // successor Checkpoints spawned
-	branches   map[string]string // branch → tip
-	seeds      int               // reapply commits written
-	builds     []bd.Successor    // Build members spawned, open or closed
+	g *bdtest.Fake // the seeded graph
+
+	reverts  int               // revert commits written to main
+	branches map[string]string // branch → tip
+	seeds    int               // reapply commits written
 
 	gitlab      bool       // land_strategy gitlab: the revert goes through an MR
 	pushes      []string   // pushRevertMR pins, one per push
 	mrURL       string     // pushRevertMR's MR web URL
 	pushRepos   []git.Repo // the repo each pushRevertMR call named
 	built       int        // revertOnto calls
+	pushReverts int        // revertPushLeg calls (the push strategy's revert)
 	mrClosed    []int      // forgeCloseMR iids
 	mergedAt    string     // firstParent's answer: the normalised merge M
 	closedAtSet []string   // successors existing when an MR was closed
@@ -1466,15 +1397,23 @@ func (r *rollbackRec) crash(leg string) error {
 	return nil
 }
 
+// stubRollbackSeams seeds the Rollback's graph and fakes its git and forge seams. The bd
+// vars stay bound to bd, so every spawn, write and close lands on the seeded graph.
 func stubRollbackSeams(t *testing.T, r *rollbackRec) {
 	t.Helper()
+	stubRollbackGitSeams(t, r)
+	seedRollbackGraph(t, r)
+}
+
+// stubRollbackGitSeams fakes the Rollback leg's git and forge seams over the jinbe git half.
+func stubRollbackGitSeams(t *testing.T, r *rollbackRec) {
+	t.Helper()
 	r.gated = !r.gitlab
-	stubJinbeSeams(t, &r.jinbeSeamRec)
-	oOnto, oPush, oFP, oCloseMR, oBody := revertOnto, pushRevertMR, firstParent, forgeCloseMR, updateBody
+	stubJinbeGitSeams(t, &r.jinbeSeamRec)
+	oOnto, oPush, oFP, oCloseMR := revertOnto, pushRevertMR, firstParent, forgeCloseMR
 	t.Cleanup(func() {
-		revertOnto, pushRevertMR, firstParent, forgeCloseMR, updateBody = oOnto, oPush, oFP, oCloseMR, oBody
+		revertOnto, pushRevertMR, firstParent, forgeCloseMR = oOnto, oPush, oFP, oCloseMR
 	})
-	updateBody = func(_ string, args []string) error { r.body = args[1]; return nil }
 	revertOnto = func(base, squash, trailer string) (string, error) {
 		r.built++
 		r.reverted = append(r.reverted, [2]string{base + " " + squash, trailer})
@@ -1489,36 +1428,14 @@ func stubRollbackSeams(t *testing.T, r *rollbackRec) {
 	forgeCloseMR = func(p forge.Project, iid int) error {
 		r.projects = append(r.projects, p)
 		r.mrClosed = append(r.mrClosed, iid)
-		r.closedAtSet = append(r.closedAtSet, fmt.Sprint(len(r.successors)))
+		r.closedAtSet = append(r.closedAtSet, fmt.Sprint(len(r.successors())))
 		return nil
 	}
-	oTarget, oShow, oRevert, oSpec, oSucc, oSuccOf, oCut, oReapply, oBuilds := rollbackTarget, showBead, revertCommit, specOf, spawnSuccessor, successorOf, cutBranch, reapply, buildChildren
+	oRevert, oCut, oReapply, oLanded, oRevertPush := revertCommit, cutBranch, reapply, landedBase, revertPushLeg
 	t.Cleanup(func() {
-		rollbackTarget, showBead, revertCommit, specOf, spawnSuccessor, successorOf, cutBranch, reapply, buildChildren = oTarget, oShow, oRevert, oSpec, oSucc, oSuccOf, oCut, oReapply, oBuilds
+		revertCommit, cutBranch, reapply, landedBase, revertPushLeg = oRevert, oCut, oReapply, oLanded, oRevertPush
 	})
-	r.reasons = map[string]string{}
 	r.branches = map[string]string{}
-	closeBead = func(id, reason string) error {
-		if err := r.crash("close"); err != nil {
-			return err
-		}
-		r.closed = append(r.closed, id)
-		r.reasons[id] = reason
-		return nil
-	}
-	rollbackTarget = func(string) (string, bool, error) { return r.target, r.target != "", nil }
-	showBead = func(id string) (bd.Bead, error) {
-		if id == r.target {
-			return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: r.targetSt, Parent: r.targetIn, Labels: r.targetLabels}, nil
-		}
-		if id == "ws-new" {
-			return bd.Bead{ID: id, Kind: contract.KindCheckpoint, Status: "open", Description: r.successors[0].Description}, nil
-		}
-		return r.rollback(), nil
-	}
-	successorOf = func(pred string, _ contract.Kind) (string, bool, error) {
-		return "ws-new", pred == "ws-rb" && len(r.successors) > 0, nil
-	}
 	landedBase = func(trailer string) (string, error) {
 		if r.onMain && trailer == "Checkpoint: "+r.target {
 			return "squashsha", nil
@@ -1538,19 +1455,17 @@ func stubRollbackSeams(t *testing.T, r *rollbackRec) {
 		}
 		return "revertsha", r.crash("revert")
 	}
-	specOf = func(string) (string, bool, error) { return "ws-spec", !r.noSpec, nil }
-	spawnSuccessor = func(pred string, s bd.Successor) (string, bool, error) {
-		if pred != "ws-rb" {
-			t.Errorf("successor spawned caused-by %s, want the Rollback ws-rb", pred)
-		}
-		if len(r.successors) == 0 {
-			r.successors = append(r.successors, s)
-		}
-		return "ws-new", true, r.crash("successor")
+	revertPushLeg = func(squash, trailer string) (string, error) {
+		r.pushReverts++
+		return revertCommit(squash, trailer)
 	}
 	cutBranch = func(name, base string) (bool, error) {
 		if _, ok := r.branches[name]; !ok {
 			r.branches[name] = base
+		}
+		if r.failAt == "build" { // the successor exists and is cut: the Build spawn fails
+			r.failAt = ""
+			r.g.FailOn("Create", "*", errors.New("crash at build"))
 		}
 		return true, r.crash("cut")
 	}
@@ -1561,24 +1476,115 @@ func stubRollbackSeams(t *testing.T, r *rollbackRec) {
 		}
 		return "seedsha", r.crash("reapply")
 	}
-	spawnChild = func(parent string, s bd.Successor) (string, bool, error) {
-		if parent != "ws-new" {
-			t.Errorf("Build spawned under %s, want the successor ws-new", parent)
-		}
-		r.builds = append(r.builds, s) // no open-guard: a closed Build must be caught by Jinbe
-		return "ws-new.1", true, r.crash("build")
-	}
-	buildChildren = func(string) (int, error) { return len(r.builds), nil }
 }
 
-// rollback is the Rollback bead as the graph holds it now: closed once closeBead ran.
-func (r *rollbackRec) rollback() bd.Bead {
-	rb := openRollback()
-	rb.Description = r.body
-	if len(r.closed) > 0 {
-		rb.Status = "closed"
+// seedRollbackGraph installs a bdtest graph holding the Rollback, Claimed, its related
+// target Checkpoint, the target's Spec and Initiative, and a pre-existing successor when
+// preSucc says so.
+func seedRollbackGraph(t *testing.T, r *rollbackRec) {
+	t.Helper()
+	rb := bd.Bead{ID: "ws-rb", Kind: contract.KindRollback, Description: r.body}
+	var rest []bd.Bead
+	if r.target != "" {
+		rb.Related = []string{r.target}
+		cp := bd.Bead{ID: r.target, Kind: contract.KindCheckpoint, Status: r.targetSt, Parent: r.targetIn, Labels: r.targetLabels}
+		if !r.noSpec {
+			cp.CausedBy = "ws-spec"
+			rest = append(rest, bd.Bead{ID: "ws-spec", Kind: contract.KindSpec, Status: "closed"})
+		}
+		rest = append(rest, cp)
+		if r.targetIn != "" {
+			st := "open"
+			if r.targetIn == "ws-closed-init" {
+				st = "closed"
+			}
+			rest = append(rest, bd.Bead{ID: r.targetIn, Kind: contract.KindInitiative, Status: st, Container: true})
+		}
 	}
-	return rb
+	if r.preSucc != nil {
+		rest = append(rest, bd.Bead{ID: "ws-new", Kind: contract.KindCheckpoint, Status: "open", Container: true, CausedBy: "ws-rb", Description: *r.preSucc})
+	}
+	r.g = bdtest.New(t, append([]bd.Bead{bdtest.Claimed(rb)}, rest...)...)
+	switch r.failAt {
+	case "successor":
+		r.g.FailOn("Create", "*", errors.New("crash at successor"))
+	case "close":
+		r.g.FailOn("Close", "ws-rb", errors.New("crash at close"))
+	}
+}
+
+// heal lifts the faults a failAt injected on the graph: the resume after a crash.
+func (r *rollbackRec) heal() {
+	r.g.Heal("Create", "*")
+	r.g.Heal("Close", "ws-rb")
+}
+
+// rbDone is whether the Rollback is closed.
+func rbDone(r *rollbackRec) bool { c, _ := r.rbClosed(); return c }
+
+// rollback is the Rollback bead as the graph holds it now.
+func (r *rollbackRec) rollback() bd.Bead { return r.g.Bead("ws-rb") }
+
+// rbBody is the Rollback's body as the graph holds it now.
+func (r *rollbackRec) rbBody() string { return r.rollback().Description }
+
+// rbClosed is whether the Rollback is closed and, once it is, why.
+func (r *rollbackRec) rbClosed() (bool, string) {
+	rb := r.rollback()
+	return rb.Status == "closed", rb.CloseReason
+}
+
+// successors are the Checkpoints caused-by the Rollback.
+func (r *rollbackRec) successors() []bd.Bead {
+	rows, err := r.g.Edges("ws-rb", bd.Up, "caused-by")
+	if err != nil {
+		panic(err)
+	}
+	var out []bd.Bead
+	for _, row := range rows {
+		out = append(out, row.Bead)
+	}
+	return out
+}
+
+// succ is the successor Checkpoint's id, "" when there is none.
+func (r *rollbackRec) succ() string {
+	if s := r.successors(); len(s) > 0 {
+		return s[0].ID
+	}
+	return ""
+}
+
+// builds are the Builds under the successor, open or closed.
+func (r *rollbackRec) builds() []bd.Bead {
+	var out []bd.Bead
+	for _, s := range r.successors() {
+		kids, err := r.g.List(bd.Query{Parent: s.ID, All: true})
+		if err != nil {
+			panic(err)
+		}
+		for _, k := range kids {
+			if k.Kind == contract.KindBuild {
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
+
+// holds are the hold Errands blocking the Rollback, open or closed.
+func (r *rollbackRec) holds() []bd.Bead {
+	rows, err := r.g.Edges("ws-rb", bd.Down, "blocks")
+	if err != nil {
+		panic(err)
+	}
+	var out []bd.Bead
+	for _, row := range rows {
+		if row.Kind == contract.KindErrand {
+			out = append(out, row.Bead)
+		}
+	}
+	return out
 }
 
 // assertHandedOff checks the full clean-revert end state (ADR 0048): one revert,
@@ -1589,25 +1595,29 @@ func assertHandedOff(t *testing.T, r *rollbackRec) {
 	if r.reverts != 1 {
 		t.Errorf("revert commits = %d, want 1", r.reverts)
 	}
-	if len(r.successors) != 1 || r.successors[0].Kind != contract.KindCheckpoint || !r.successors[0].Container {
-		t.Errorf("successors = %+v, want one container Checkpoint", r.successors)
-	} else if bare := promptguard.BareADRCitations(r.successors[0].Description); len(bare) > 0 {
-		t.Errorf("successor body %q cites %q by bare number", r.successors[0].Description, bare)
-	} else if !strings.Contains(r.successors[0].Description, "ADR ") {
-		t.Errorf("successor body %q must cite its ADR with a slug", r.successors[0].Description)
-	} else if !strings.Contains(r.successors[0].Description, "Spec: ws-spec") {
-		t.Errorf("successor body %q must state the Spec", r.successors[0].Description)
+	succ, builds := r.successors(), r.builds()
+	if len(succ) != 1 || succ[0].Kind != contract.KindCheckpoint || !succ[0].Container {
+		t.Errorf("successors = %+v, want one container Checkpoint", succ)
+	} else if bare := promptguard.BareADRCitations(succ[0].Description); len(bare) > 0 {
+		t.Errorf("successor body %q cites %q by bare number", succ[0].Description, bare)
+	} else if !strings.Contains(succ[0].Description, "ADR ") {
+		t.Errorf("successor body %q must cite its ADR with a slug", succ[0].Description)
+	} else if !strings.Contains(succ[0].Description, "Spec: ws-spec") {
+		t.Errorf("successor body %q must state the Spec", succ[0].Description)
 	}
-	if tip := r.branches["checkpoint/ws-new"]; tip != "seedsha" || r.seeds != 1 {
-		t.Errorf("checkpoint/ws-new tip %q seeds %d, want cut at the revert and seeded once", tip, r.seeds)
+	if tip := r.branches["checkpoint/"+r.succ()]; tip != "seedsha" || r.seeds != 1 {
+		t.Errorf("checkpoint/%s tip %q seeds %d, want cut at the revert and seeded once", r.succ(), tip, r.seeds)
 	}
-	if len(r.builds) != 1 || r.builds[0].Kind != contract.KindBuild || r.builds[0].Description != r.body {
-		t.Errorf("builds = %+v, want one Build carrying %q", r.builds, r.body)
-	} else if want := "Fix what " + r.target + " broke on main"; r.builds[0].Title != want {
-		t.Errorf("Build title = %q, want %q (no kind prefix)", r.builds[0].Title, want)
+	if len(builds) != 1 || builds[0].Kind != contract.KindBuild || builds[0].Description != r.body {
+		t.Errorf("builds = %+v, want one Build carrying %q", builds, r.body)
+	} else if want := "Fix what " + r.target + " broke on main"; builds[0].Title != want {
+		t.Errorf("Build title = %q, want %q (no kind prefix)", builds[0].Title, want)
 	}
-	if len(r.closed) != 1 || r.closed[0] != "ws-rb" || r.reasons["ws-rb"] != "handed off: ws-new" {
-		t.Errorf("closed %v %v, want the Rollback closed once, handed off: ws-new", r.closed, r.reasons)
+	if closed, reason := r.rbClosed(); !closed || reason != bd.HandedOffReason(r.succ()) {
+		t.Errorf("Rollback closed %v %q, want closed once, %q", closed, reason, bd.HandedOffReason(r.succ()))
+	}
+	if body := r.rbBody(); body != r.body {
+		t.Errorf("Rollback body = %q, want it unrewritten %q", body, r.body)
 	}
 }
 
@@ -1635,8 +1645,11 @@ func TestRollbackInvalidTargetsCloseWithoutReverting(t *testing.T) {
 			if len(r.reverted) != 0 {
 				t.Errorf("an invalid Rollback must not touch main, got reverts %v", r.reverted)
 			}
-			if len(r.closed) != 1 || r.closed[0] != "ws-rb" || r.reasons["ws-rb"] != tc.reason {
-				t.Errorf("closed %v reasons %v, want ws-rb %q", r.closed, r.reasons, tc.reason)
+			if closed, reason := r.rbClosed(); !closed || reason != tc.reason {
+				t.Errorf("Rollback closed %v %q, want closed %q", closed, reason, tc.reason)
+			}
+			if body := r.rbBody(); body != r.body {
+				t.Errorf("a closed Rollback keeps its body, got %q", body)
 			}
 		})
 	}
@@ -1661,19 +1674,17 @@ func TestRollbackRevertsThenHandsOff(t *testing.T) {
 func TestRollbackIgnoresReleasedErrand(t *testing.T) {
 	r := rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true, body: "main broke because …"}
 	stubRollbackSeams(t, &r)
-	show := showBead
-	showBead = func(id string) (bd.Bead, error) {
-		if id == "ws-errand" {
-			t.Errorf("Rollback read the released Errand %s", id)
-		}
-		return show(id)
-	}
+	r.g.Seed(bd.Bead{ID: "ws-errand", Kind: contract.KindErrand, Status: "open"})
+	r.g.FailOn("Show", "ws-errand", errors.New("the Rollback read the released Errand"))
 	if err := reconcileRollback(r.rollback()); err != nil {
 		t.Fatalf("reconcileRollback: %v", err)
 	}
 	assertHandedOff(t, &r)
-	if got := fmt.Sprint(r.closed, r.successors, r.builds); strings.Contains(got, "ws-errand") {
+	if got := fmt.Sprint(r.rollback(), r.successors(), r.builds()); strings.Contains(got, "ws-errand") {
 		t.Errorf("the handoff names the released Errand: %s", got)
+	}
+	if e := r.g.Bead("ws-errand"); e.Status != "open" {
+		t.Errorf("released Errand is %s, want untouched", e.Status)
 	}
 }
 
@@ -1688,9 +1699,10 @@ func TestRollbackResumesFromEveryLeg(t *testing.T) {
 			if err := reconcileRollback(r.rollback()); err == nil {
 				t.Fatal("the crashed run must report its error")
 			}
-			if len(r.closed) != 0 {
-				t.Fatalf("a crash before the close must leave the Rollback open, closed %v", r.closed)
+			if closed, _ := r.rbClosed(); closed {
+				t.Fatal("a crash before the close must leave the Rollback open")
 			}
+			r.heal()
 			for range 2 { // the resume, then a stray re-dispatch of the closed Rollback
 				if err := reconcileRollback(r.rollback()); err != nil {
 					t.Fatalf("resume: %v", err)
@@ -1732,8 +1744,8 @@ func TestRollbackRevertMainDirtyFilesNoBead(t *testing.T) {
 	if !errors.As(err, &dirty) {
 		t.Fatalf("reconcileRollback = %v, want *MainDirty", err)
 	}
-	if len(r.successors) != 0 || len(r.builds) != 0 || len(r.closed) != 0 {
-		t.Errorf("a dirty main must hand nothing off (no fix-forward): successors %v builds %v closed %v", r.successors, r.builds, r.closed)
+	if closed, _ := r.rbClosed(); len(r.successors()) != 0 || len(r.builds()) != 0 || closed {
+		t.Errorf("a dirty main must hand nothing off (no fix-forward): successors %v builds %v closed %v", r.successors(), r.builds(), closed)
 	}
 	if len(*evs) != 1 || (*evs)[0].Name != "revert.failed" || !strings.Contains(fmt.Sprint((*evs)[0].Attrs["err"]), "clean main, then re-run") {
 		t.Errorf("events = %+v, want one revert.failed carrying the *MainDirty", *evs)
@@ -1755,6 +1767,7 @@ func TestRollbackRevertConflictFixesForward(t *testing.T) {
 				if err := reconcileRollback(r.rollback()); (err != nil) != (leg != "") {
 					t.Fatalf("first run err = %v (crash at %q)", err, leg)
 				}
+				r.heal()
 				for range 2 { // the resume (or a stray re-dispatch), then one more
 					if err := reconcileRollback(r.rollback()); err != nil {
 						t.Fatalf("resume: %v", err)
@@ -1763,16 +1776,17 @@ func TestRollbackRevertConflictFixesForward(t *testing.T) {
 				if r.reverts != 0 || r.seeds != 0 {
 					t.Errorf("reverts %d seeds %d, want nothing written to main and no seed", r.reverts, r.seeds)
 				}
-				if len(r.successors) != 1 || r.branches["checkpoint/ws-new"] != "mainhead" {
-					t.Errorf("successors %d branch %v, want one successor cut at main HEAD", len(r.successors), r.branches)
+				succ, builds := r.successors(), r.builds()
+				if len(succ) != 1 || r.branches["checkpoint/"+r.succ()] != "mainhead" {
+					t.Errorf("successors %d branch %v, want one successor cut at main HEAD", len(succ), r.branches)
 				}
-				if len(r.successors) == 1 && !strings.Contains(r.successors[0].Description, "fixing forward") {
-					t.Errorf("successor body %q must say it fixes forward, not reverted", r.successors[0].Description)
+				if len(succ) == 1 && !strings.Contains(succ[0].Description, "fixing forward") {
+					t.Errorf("successor body %q must say it fixes forward, not reverted", succ[0].Description)
 				}
-				if len(r.builds) != 1 {
-					t.Fatalf("builds = %+v, want one", r.builds)
+				if len(builds) != 1 {
+					t.Fatalf("builds = %+v, want one", builds)
 				}
-				d := r.builds[0].Description
+				d := builds[0].Description
 				want := []string{"squashsha", "a.go, b.go", "revert was skipped because later lands built on it"}
 				if body == "" {
 					want = append(want, "Reproduce the breakage on main HEAD, then fix it.")
@@ -1784,8 +1798,8 @@ func TestRollbackRevertConflictFixesForward(t *testing.T) {
 						t.Errorf("Build body %q missing %q", d, w)
 					}
 				}
-				if len(r.closed) != 1 || r.reasons["ws-rb"] != "fix-forward: ws-new" {
-					t.Errorf("closed %v %v, want ws-rb closed once fix-forward", r.closed, r.reasons)
+				if closed, reason := r.rbClosed(); !closed || reason != bd.FixForwardCloseReason(r.succ()) {
+					t.Errorf("Rollback closed %v %q, want closed fix-forward", closed, reason)
 				}
 			})
 		}
@@ -1797,7 +1811,7 @@ func TestRollbackRevertConflictFixesForward(t *testing.T) {
 // later land), the resume still fixes forward — no revert on main, the Build still
 // carries the conflicted paths, and the Rollback closes "fix-forward: ws-new".
 func TestRollbackFixForwardResumeStaysFixForward(t *testing.T) {
-	for _, leg := range []string{"successor", "cut", "build", "close"} {
+	for _, leg := range []string{"cut", "build", "close"} { // legs past the successor spawn: it is what pins the decision
 		t.Run(leg, func(t *testing.T) {
 			r := rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true, body: "evidence", failAt: leg,
 				revertErr: &git.RevertConflict{Base: "mainhead", Paths: []string{"a.go", "b.go"}}}
@@ -1805,6 +1819,7 @@ func TestRollbackFixForwardResumeStaysFixForward(t *testing.T) {
 			if err := reconcileRollback(r.rollback()); err == nil {
 				t.Fatal("the crashed run must report its error")
 			}
+			r.heal()
 			r.revertErr = nil // main changed: the revert would now apply cleanly
 			if err := reconcileRollback(r.rollback()); err != nil {
 				t.Fatalf("resume: %v", err)
@@ -1812,14 +1827,14 @@ func TestRollbackFixForwardResumeStaysFixForward(t *testing.T) {
 			if r.reverts != 0 || r.seeds != 0 {
 				t.Errorf("reverts %d seeds %d, want the resume to keep fixing forward", r.reverts, r.seeds)
 			}
-			if r.branches["checkpoint/ws-new"] != "mainhead" {
+			if r.branches["checkpoint/"+r.succ()] != "mainhead" {
 				t.Errorf("branches %v, want the successor cut at the pinned main HEAD", r.branches)
 			}
-			if len(r.builds) != 1 || !strings.Contains(r.builds[0].Description, "a.go, b.go") {
-				t.Errorf("builds = %+v, want one fix-forward Build carrying the conflicted paths", r.builds)
+			if builds := r.builds(); len(builds) != 1 || !strings.Contains(builds[0].Description, "a.go, b.go") {
+				t.Errorf("builds = %+v, want one fix-forward Build carrying the conflicted paths", builds)
 			}
-			if len(r.closed) != 1 || r.reasons["ws-rb"] != "fix-forward: ws-new" {
-				t.Errorf("closed %v %v, want ws-rb closed once fix-forward", r.closed, r.reasons)
+			if closed, reason := r.rbClosed(); !closed || reason != bd.FixForwardCloseReason(r.succ()) {
+				t.Errorf("Rollback closed %v %q, want closed fix-forward", closed, reason)
 			}
 		})
 	}
@@ -1833,8 +1848,8 @@ func TestRollbackRevertErrorLeavesOpen(t *testing.T) {
 	if err := reconcileRollback(openRollback()); err == nil {
 		t.Fatal("a failed revert must propagate")
 	}
-	if len(r.closed) != 0 {
-		t.Errorf("a failed revert must not close the Rollback, got %v", r.closed)
+	if closed, _ := r.rbClosed(); closed {
+		t.Error("a failed revert must not close the Rollback")
 	}
 }
 
@@ -1847,15 +1862,16 @@ func TestRevertIsAnEvent(t *testing.T) {
 		want string
 	}{{nil, "revert.done"}, {errors.New("x"), "revert.failed"}, {&git.RevertConflict{Base: "b", Paths: []string{"a.go"}}, "revert.conflict"}} {
 		evs := eventlogtest.Capture(t)
-		stubRollbackSeams(t, &rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true, revertErr: tc.err})
-		reconcileRollback(openRollback())
+		r := &rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true, revertErr: tc.err}
+		stubRollbackSeams(t, r)
+		reconcileRollback(r.rollback())
 		if len(*evs) < 1 || (*evs)[0].Name != tc.want {
 			t.Fatalf("events = %+v, want %s first", *evs, tc.want)
 		}
 		if a := (*evs)[0].Attrs; a["bead"] != "ws-rb" || a["target"] != "ws-cp" || a["into"] != git.Mainline() {
 			t.Errorf("%s attrs = %v", tc.want, a)
 		}
-		if tc.want != "revert.failed" && (len(*evs) != 2 || (*evs)[1].Name != "handoff.done" || (*evs)[1].Attrs["successor"] != "ws-new") {
+		if tc.want != "revert.failed" && (len(*evs) != 2 || (*evs)[1].Name != "handoff.done" || (*evs)[1].Attrs["successor"] != r.succ()) {
 			t.Errorf("a clean or fix-forward revert must then record handoff.done to ws-new, events = %+v", *evs)
 		}
 	}
@@ -1868,8 +1884,8 @@ func TestRunDispatchesRollback(t *testing.T) {
 	if err := (Jinbe{}).Run(stubCtx{}, contract.Bead{ID: "ws-rb", Kind: contract.KindRollback}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(r.reverted) != 1 || len(r.closed) != 1 {
-		t.Errorf("Run(rollback) must revert then close, got %v %v", r.reverted, r.closed)
+	if closed, _ := r.rbClosed(); len(r.reverted) != 1 || !closed {
+		t.Errorf("Run(rollback) must revert then close, got %v %v", r.reverted, closed)
 	}
 }
 
@@ -1878,13 +1894,16 @@ func TestRunDispatchesRollback(t *testing.T) {
 func TestClosedRollbackIsNoop(t *testing.T) {
 	r := rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true}
 	stubRollbackSeams(t, &r)
-	rb := openRollback()
-	rb.Status = "closed"
+	r.g.Mutate("ws-rb", func(b *bd.Bead) { b.Status, b.CloseReason = "closed", "handed off: ws-old" })
+	rb := r.rollback()
 	if err := reconcileRollback(rb); err != nil {
 		t.Fatalf("reconcileRollback: %v", err)
 	}
-	if len(r.reverted) != 0 || len(r.successors) != 0 || len(r.builds) != 0 || len(r.closed) != 0 {
-		t.Errorf("a closed Rollback must write nothing, got reverts %v successors %v builds %v closed %v", r.reverted, r.successors, r.builds, r.closed)
+	writes := slices.DeleteFunc(r.g.Calls(), func(c string) bool {
+		return strings.HasPrefix(c, "Show ") || strings.HasPrefix(c, "List") || strings.HasPrefix(c, "Edges ")
+	})
+	if len(r.reverted) != 0 || len(r.successors()) != 0 || len(r.builds()) != 0 || len(writes) != 0 || r.rollback().Description != rb.Description {
+		t.Errorf("a closed Rollback must write nothing, got reverts %v successors %v builds %v, graph writes %v", r.reverted, r.successors(), r.builds(), writes)
 	}
 }
 
@@ -1892,16 +1911,17 @@ func TestClosedRollbackIsNoop(t *testing.T) {
 // Jinbe (Spec D8, FR 29), and a re-run spawns no second one.
 func TestDrainedCheckpointGetsOneReview(t *testing.T) {
 	r := &jinbeSeamRec{kids: []bd.Bead{{ID: "b1", Kind: contract.KindBuild, Status: "closed"}}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	for range 2 {
 		if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 			t.Fatalf("reconcileCheckpoint: %v", err)
 		}
 	}
-	if len(r.spawned) != 1 {
-		t.Fatalf("spawned %d, want exactly one Review", len(r.spawned))
+	if len(r.spawned()) != 1 {
+		t.Fatalf("spawned %d, want exactly one Review", len(r.spawned()))
 	}
-	rev := r.spawned[0]
+	rev := r.spawned()[0]
 	if rev.Kind != contract.KindReview || rev.Container {
 		t.Errorf("Review must be a kind:review leaf, got %+v", rev)
 	}
@@ -1911,8 +1931,8 @@ func TestDrainedCheckpointGetsOneReview(t *testing.T) {
 	if _, hasPin := git.ParseCommit(rev.Description); hasPin {
 		t.Errorf("Review must be spawned bare (Usopp pins HEAD), got %q", rev.Description)
 	}
-	if len(r.landed)+len(r.closed) != 0 {
-		t.Errorf("an unapproved Checkpoint must not land or close, got landed=%v closed=%v", r.landed, r.closed)
+	if len(r.landed)+len(r.closed()) != 0 {
+		t.Errorf("an unapproved Checkpoint must not land or close, got landed=%v closed=%v", r.landed, r.closed())
 	}
 }
 
@@ -1923,12 +1943,14 @@ func TestPreReviewProbe(t *testing.T) {
 	built := []bd.Bead{{ID: "b1", Kind: contract.KindBuild, Status: "closed"}}
 	t.Run("clean spawns the Review", func(t *testing.T) {
 		r := &jinbeSeamRec{kids: built, head: "tip1"}
+		r.claimCheckpoint = true
+		r.claimCheckpoint = true
 		stubJinbeSeams(t, r)
 		if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 			t.Fatal(err)
 		}
-		if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindReview || r.probeCalls != 1 {
-			t.Errorf("spawned %v probes %d, want one Review after one probe", r.spawned, r.probeCalls)
+		if len(r.spawned()) != 1 || r.spawned()[0].Kind != contract.KindReview || r.probeCalls != 1 {
+			t.Errorf("spawned %v probes %d, want one Review after one probe", r.spawned(), r.probeCalls)
 		}
 	})
 	for name, tc := range map[string]struct {
@@ -1940,16 +1962,17 @@ func TestPreReviewProbe(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &jinbeSeamRec{kids: built, head: "tip1", probeErr: tc.err}
+			r.claimCheckpoint = true
 			stubJinbeSeams(t, r)
 			for range 2 { // the second pass finds the Conflict open
 				if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 					t.Fatalf("a collision becomes a bead, not an error: %v", err)
 				}
 			}
-			if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindConflict {
-				t.Fatalf("want exactly one Conflict and no Review, got %v", r.spawned)
+			if len(r.spawned()) != 1 || r.spawned()[0].Kind != contract.KindConflict {
+				t.Fatalf("want exactly one Conflict and no Review, got %v", r.spawned())
 			}
-			c := r.spawned[0]
+			c := r.spawned()[0]
 			if base, ok := git.ParseBase(c.Description); !ok || base != "basesha" {
 				t.Errorf("Base: pin missing in %q", c.Description)
 			}
@@ -1975,6 +1998,7 @@ func TestPreReviewProbe(t *testing.T) {
 		t.Cleanup(func() { repoDirOf = oRepo })
 		repoDirOf = func(bd.Bead) (git.Repo, string) { return child, "child" }
 		r := &jinbeSeamRec{kids: built, head: "tip1", probeErr: &git.RebaseConflict{Base: "basesha"}}
+		r.claimCheckpoint = true
 		stubJinbeSeams(t, r)
 		oChild := repoHead
 		t.Cleanup(func() { repoHead = oChild })
@@ -1990,10 +2014,10 @@ func TestPreReviewProbe(t *testing.T) {
 		if len(r.probeRepos) != 1 || r.probeRepos[0] != child {
 			t.Errorf("base resolved in %v, want the child", r.probeRepos)
 		}
-		if len(r.spawned) != 1 {
-			t.Fatalf("spawned %v", r.spawned)
+		if len(r.spawned()) != 1 {
+			t.Fatalf("spawned %v", r.spawned())
 		}
-		if tip, _ := git.ParseTip(r.spawned[0].Description); tip != "childtip" {
+		if tip, _ := git.ParseTip(r.spawned()[0].Description); tip != "childtip" {
 			t.Errorf("Tip pin %q, want the child's", tip)
 		}
 	})
@@ -2004,8 +2028,8 @@ func TestPreReviewProbe(t *testing.T) {
 		if err := reconcileCheckpoint(openCheckpoint()); !errors.Is(err, boom) {
 			t.Errorf("err = %v, want the probe error", err)
 		}
-		if len(r.spawned) != 0 {
-			t.Errorf("spawned %v, want nothing", r.spawned)
+		if len(r.spawned()) != 0 {
+			t.Errorf("spawned %v, want nothing", r.spawned())
 		}
 	})
 	t.Run("review not due runs no probe", func(t *testing.T) {
@@ -2029,8 +2053,8 @@ func TestReviewHeldByLiveRefOrPivot(t *testing.T) {
 		if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 			t.Fatalf("%s: reconcileCheckpoint: %v", name, err)
 		}
-		if len(r.spawned) != 0 {
-			t.Errorf("%s: spawned %v, want no Review", name, r.spawned)
+		if len(r.spawned()) != 0 {
+			t.Errorf("%s: spawned %v, want no Review", name, r.spawned())
 		}
 	}
 }
@@ -2046,12 +2070,14 @@ func TestStaleApprovalGetsFreshReview(t *testing.T) {
 			{ID: "a1", Kind: contract.KindApproval, Status: "closed", CloseReason: bd.ApprovedReason, Description: "Commit: oldpin"},
 		},
 	}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
+	stubVerify(t, git.RenumberVerdict{}, nil) // the stale pin is not a renumber of the head: a bare Review
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.landed) != 0 || len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindReview {
-		t.Errorf("landed=%v spawned=%v; want no land and one fresh Review", r.landed, r.spawned)
+	if len(r.landed) != 0 || len(r.spawned()) != 1 || r.spawned()[0].Kind != contract.KindReview {
+		t.Errorf("landed=%v spawned=%v; want no land and one fresh Review", r.landed, r.spawned())
 	}
 }
 
@@ -2063,22 +2089,14 @@ func TestRollbackSuccessorJoinsAnUnclosedInitiative(t *testing.T) {
 		t.Run(tc.parent, func(t *testing.T) {
 			r := rollbackRec{target: "ws-cp", targetSt: "closed", targetIn: tc.parent, onMain: true, body: "main broke"}
 			stubRollbackSeams(t, &r)
-			o := initiativeOf
-			t.Cleanup(func() { initiativeOf = o })
-			initiativeOf = func(b bd.Bead) (string, error) {
-				if b.Parent == "ws-init" {
-					return "ws-init", nil
-				}
-				return "", nil
-			}
 			if err := reconcileRollback(r.rollback()); err != nil {
 				t.Fatalf("reconcileRollback: %v", err)
 			}
-			if len(r.successors) != 1 || r.successors[0].Parent != tc.want {
-				t.Errorf("successors %+v, want one with Parent %q", r.successors, tc.want)
+			if succ := r.successors(); len(succ) != 1 || succ[0].Parent != tc.want {
+				t.Errorf("successors %+v, want one with Parent %q", succ, tc.want)
 			}
-			if len(r.builds) != 1 || r.builds[0].Parent != "" {
-				t.Errorf("builds %+v, want one member Build with no Parent", r.builds)
+			if builds := r.builds(); len(builds) != 1 || builds[0].Parent != r.succ() {
+				t.Errorf("builds %+v, want one member Build of the successor %s", builds, r.succ())
 			}
 		})
 	}
@@ -2086,9 +2104,9 @@ func TestRollbackSuccessorJoinsAnUnclosedInitiative(t *testing.T) {
 
 // chartLandingRun runs reconcileLanding over a Landing whose parent is a Chart.
 func chartLandingRun(r *jinbeSeamRec, pin string) error {
-	showBead = func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open", Title: "a chart"}, nil
-	}
+	r.rg.Mutate("ws-cp", func(b *bd.Bead) {
+		b.Kind, b.Status, b.Assignee, b.Title = contract.KindChart, "in_progress", bdtest.Actor, "a chart"
+	})
 	return landingRun(r, pin)
 }
 
@@ -2099,8 +2117,8 @@ func TestChartLandingLandsThenClosesLanded(t *testing.T) {
 	if err := chartLandingRun(r, "cafef00d"); err != nil {
 		t.Fatalf("reconcileLanding: %v", err)
 	}
-	if !slices.Equal(r.landed, []string{"chart/ws-cp"}) || !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "landed: landsha" {
-		t.Errorf("landed %v closed %v %v, want chart/ws-cp landed and the Landing closed landed: landsha", r.landed, r.closed, r.reasons)
+	if !slices.Equal(r.landed, []string{"chart/ws-cp"}) || !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "landed: landsha" {
+		t.Errorf("landed %v closed %v %v, want chart/ws-cp landed and the Landing closed landed: landsha", r.landed, r.closed(), r.reasons())
 	}
 }
 
@@ -2120,13 +2138,13 @@ func TestChartLandingConflictFilesChartConflict(t *testing.T) {
 			if err := chartLandingRun(r, "cafef00d"); err != nil {
 				t.Fatalf("a conflict must NOT propagate: %v", err)
 			}
-			if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindChartConflict || r.spawned[0].Container {
-				t.Fatalf("spawned %+v, want one chart-conflict leaf", r.spawned)
+			if len(r.spawned()) != 1 || r.spawned()[0].Kind != contract.KindChartConflict || r.spawned()[0].Container {
+				t.Fatalf("spawned %+v, want one chart-conflict leaf", r.spawned())
 			}
-			if got := r.spawned[0].DiscoveredFrom; got != "ws-land" {
+			if got := r.spawned()[0].DiscoveredFrom; !slices.Equal(got, []string{"ws-land"}) {
 				t.Errorf("DiscoveredFrom = %q, want the Landing ws-land", got)
 			}
-			d := r.spawned[0].Description
+			d := r.spawned()[0].Description
 			if base, _ := git.ParseBase(d); base != "basesha" {
 				t.Errorf("body %q lacks Base: basesha", d)
 			}
@@ -2136,11 +2154,11 @@ func TestChartLandingConflictFilesChartConflict(t *testing.T) {
 			if !strings.Contains(d, "variant: "+tc.variant) {
 				t.Errorf("body %q lacks variant %s", d, tc.variant)
 			}
-			if want := "a chart conflicts with main"; r.spawned[0].Title != want {
-				t.Errorf("title = %q, want %q", r.spawned[0].Title, want)
+			if want := "a chart conflicts with main"; r.spawned()[0].Title != want {
+				t.Errorf("title = %q, want %q", r.spawned()[0].Title, want)
 			}
-			if !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "obsolete: conflict" {
-				t.Errorf("closed %v %v, want the Landing obsolete: conflict", r.closed, r.reasons)
+			if !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "obsolete: conflict" {
+				t.Errorf("closed %v %v, want the Landing obsolete: conflict", r.closed(), r.reasons())
 			}
 		})
 	}
@@ -2151,7 +2169,7 @@ func gateRun(t *testing.T, r *jinbeSeamRec) (error, []eventlogtest.Event) {
 	r.gated, r.head = true, "cafef00d"
 	evs := eventlogtest.Capture(t)
 	stubJinbeSeams(t, r)
-	err := reconcileLanding(openLanding("cafef00d"))
+	err := reconcileLanding(r.landing("cafef00d"))
 	return err, *evs
 }
 
@@ -2185,8 +2203,8 @@ func TestGatedLanding(t *testing.T) {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 			var reason string
-			if len(r.reasons) > 0 {
-				reason = r.reasons[len(r.reasons)-1]
+			if len(r.reasons()) > 0 {
+				reason = r.reasons()[len(r.reasons())-1]
 			}
 			if reason != tc.reason || r.composes != tc.composes {
 				t.Errorf("reason %q composes %d, want %q %d", reason, r.composes, tc.reason, tc.composes)
@@ -2227,8 +2245,8 @@ func TestGatedLandingContainerMovedOffPin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := tc.r
 			err, _ := gateRun(t, &r)
-			if err != nil || !slices.Equal(r.reasons, []string{"obsolete: branch advanced without landing"}) {
-				t.Fatalf("err %v reasons %v", err, r.reasons)
+			if err != nil || !slices.Equal(r.reasons(), []string{"obsolete: branch advanced without landing"}) {
+				t.Fatalf("err %v reasons %v", err, r.reasons())
 			}
 			if r.composes != tc.composes || r.gates != tc.gates || r.sbLands != tc.gates {
 				t.Errorf("composes %d gates %d lands %d, want %d %d", r.composes, r.gates, r.sbLands, tc.composes, tc.gates)
@@ -2258,28 +2276,30 @@ func TestGateEventFields(t *testing.T) {
 	}
 }
 
-// A non-local strategy never composes or gates a Checkpoint's Landing.
+// A non-local strategy never composes or gates a Checkpoint's or a Chart's Landing.
 func TestNonLocalStrategyNeverGates(t *testing.T) {
-	r := &jinbeSeamRec{head: "cafef00d"}
-	stubJinbeSeams(t, r)
-	if err := reconcileLanding(openLanding("cafef00d")); err != nil || r.composes+r.gates != 0 || len(r.landed) != 1 {
-		t.Errorf("err %v composes %d gates %d landed %v", err, r.composes, r.gates, r.landed)
+	for _, chart := range []bool{false, true} {
+		r := &jinbeSeamRec{head: "cafef00d", rewritten: true}
+		stubJinbeSeams(t, r)
+		run := func() error { return reconcileLanding(r.landing("cafef00d")) }
+		if chart {
+			run = func() error { return chartLandingRun(r, "cafef00d") }
+		}
+		if err := run(); err != nil || r.composes+r.gates != 0 || len(r.landed) != 1 {
+			t.Errorf("chart %v: err %v composes %d gates %d landed %v", chart, err, r.composes, r.gates, r.landed)
+		}
 	}
 }
 
-// A Chart's Landing never composes or gates, even under the local strategy.
-func TestChartLandingNeverGates(t *testing.T) {
+// A Chart's Landing under the local strategy composes and gates like a Checkpoint's (ADR 0443).
+func TestChartLandingUnderLocalIsGated(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", gated: true, rewritten: true} // rewritten: the Chart has a commit ahead of main
 	stubJinbeSeams(t, r)
-	showBead = func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open"}, nil
-	}
-	landBranch = func(branch, _ string, _ git.LandStrategy) (string, error) {
-		r.landed = append(r.landed, branch)
-		return "landsha", nil
-	}
-	if err := reconcileLanding(openLanding("cafef00d")); err != nil || r.composes+r.gates != 0 || len(r.landed) != 1 {
+	if err := chartLandingRun(r, "cafef00d"); err != nil || r.composes != 1 || r.gates != 1 || !slices.Equal(r.landed, []string{"chart/ws-cp"}) {
 		t.Errorf("err %v composes %d gates %d landed %v", err, r.composes, r.gates, r.landed)
+	}
+	if got := r.reasons(); !slices.Equal(got, []string{"landed: composed1"}) {
+		t.Errorf("reasons %v, want the composed sha landed", got)
 	}
 }
 
@@ -2288,33 +2308,32 @@ func TestChartLandingNeverGates(t *testing.T) {
 // <pin>, and a retry with the pin written closes it again without landing (ADR 0358).
 func TestLocalChartWithNothingAheadLandsAsPin(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", gated: true}
-	stubJinbeSeams(t, r)
 	chart := bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open", Description: "body\n"}
-	showBead = func(string) (bd.Bead, error) { return chart, nil }
+	g := seedJinbe(t, r, openLanding("cafef00d"), chart)
 	landBranch = func(branch, _ string, _ git.LandStrategy) (string, error) {
 		r.landed = append(r.landed, branch)
 		return "landsha", nil
 	}
-	if err := reconcileLanding(openLanding("cafef00d")); err != nil {
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatalf("reconcileLanding: %v", err)
 	}
 	if len(r.landed) != 0 {
 		t.Errorf("landed %v, want no squash for a Chart with nothing ahead", r.landed)
 	}
-	if len(r.bodies) != 1 || !strings.Contains(r.bodies[0], "\nAnchor: basesha\n") {
-		t.Fatalf("bodies = %q, want the Chart body with Anchor: basesha", r.bodies)
+	if got := g.Bead("ws-cp").Description; got != "body\nAnchor: basesha" && !strings.Contains(got, "\nAnchor: basesha") || strings.Count(got, "Anchor:") != 1 {
+		t.Fatalf("Chart body %q, want its text with one Anchor: basesha", got)
 	}
-	if len(r.reasons) != 1 || r.reasons[0] != "landed: basesha" {
-		t.Errorf("close reasons = %q, want landed: basesha", r.reasons)
+	if l := g.Bead("ws-land"); l.Open() || l.CloseReason != "landed: basesha" {
+		t.Errorf("Landing %s %q, want closed landed: basesha", l.Status, l.CloseReason)
 	}
 	// Retry after the pin write: the pin is the landed fact, so nothing lands or is re-pinned.
-	chart.Description = r.bodies[0]
-	r.bodies, r.reasons = nil, nil
-	if err := reconcileLanding(openLanding("cafef00d")); err != nil {
+	pinned := g.Bead("ws-cp").Description
+	g.Seed(bdtest.Claimed(openLanding("cafef00d"))) // a fresh open Landing over the pinned Chart
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if len(r.landed) != 0 || len(r.bodies) != 0 || len(r.reasons) != 1 || r.reasons[0] != "landed: basesha" {
-		t.Errorf("retry landed %v bodies %q reasons %q, want only the landed: basesha close", r.landed, r.bodies, r.reasons)
+	if l := g.Bead("ws-land"); len(r.landed) != 0 || g.Bead("ws-cp").Description != pinned || l.CloseReason != "landed: basesha" {
+		t.Errorf("retry landed %v Chart %q Landing %q, want only the landed: basesha close", r.landed, g.Bead("ws-cp").Description, l.CloseReason)
 	}
 }
 
@@ -2323,30 +2342,29 @@ func TestLocalChartWithNothingAheadLandsAsPin(t *testing.T) {
 // only then the Landing closes landed: <pin>; the Closed-MR hold is never filed (ADR 0358).
 func TestGitlabChartWithNothingAheadLandsAsPin(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", openMR: &forge.MR{IID: 9, State: "opened"}}
-	stubJinbeSeams(t, r)
 	chart := bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open", Description: "body\n"}
-	showBead = func(string) (bd.Bead, error) { return chart, nil }
+	l := openLanding("cafef00d")
+	l.Description += "\nMR: !9\n"
+	g := seedJinbe(t, r, l, chart)
 	landBranch = func(branch, _ string, _ git.LandStrategy) (string, error) {
 		r.landed = append(r.landed, branch)
 		return "landsha", nil
 	}
-	r.closeAfterMR(t)
-	l := openLanding("cafef00d")
-	l.Description += "\nMR: !9\n"
-	if err := reconcileLanding(l); err != nil {
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatalf("reconcileLanding: %v", err)
 	}
-	if len(r.landed) != 0 || len(r.errands) != 0 {
-		t.Errorf("landed %v errands %v, want no land and no hold", r.landed, r.errands)
+	holds, _ := bd.OpenBlockers("ws-cp")
+	if len(r.landed) != 0 || len(holds) != 0 {
+		t.Errorf("landed %v holds %v, want no land and no hold", r.landed, holds)
 	}
-	if len(r.bodies) != 1 || !strings.Contains(r.bodies[0], "\nAnchor: forgesha\n") {
-		t.Fatalf("bodies = %q, want the Chart body with Anchor: forgesha", r.bodies)
+	if got := g.Bead("ws-cp").Description; !strings.HasPrefix(got, "body\n") || strings.Count(got, "Anchor: forgesha") != 1 {
+		t.Fatalf("Chart body %q, want its text with Anchor: forgesha once", got)
 	}
 	if !slices.Equal(r.mrsClosed, []int{9}) || len(r.sends) != 1 || !strings.Contains(r.sends[0], "note !9 ") || !strings.Contains(r.sends[0], "landed as a pin") {
 		t.Errorf("MRs closed %v sends %q, want a pin note then MR 9 closed", r.mrsClosed, r.sends)
 	}
-	if !slices.Equal(r.closed, []string{"ws-land"}) {
-		t.Errorf("closed %v, want the Landing", r.closed)
+	if l := g.Bead("ws-land"); l.Open() || l.CloseReason != "landed: forgesha" {
+		t.Errorf("Landing %s %q, want closed landed: forgesha", l.Status, l.CloseReason)
 	}
 }
 
@@ -2357,13 +2375,13 @@ func TestGatedLandingBuilderFailure(t *testing.T) {
 	t.Run("files a Critique", func(t *testing.T) {
 		r := &jinbeSeamRec{gateErr: fail}
 		err, evs := gateRun(t, r)
-		if err != nil || len(r.spawned) != 1 || r.gates != 1 {
-			t.Fatalf("err %v spawned %v gates %d", err, r.spawned, r.gates)
+		if err != nil || len(r.spawned()) != 1 || r.gates != 1 {
+			t.Fatalf("err %v spawned %v gates %d", err, r.spawned(), r.gates)
 		}
-		c := r.spawned[0]
+		c := r.spawned()[0]
 		base, _ := git.ParseBase(c.Description)
 		tip, _ := git.ParseTip(c.Description)
-		if c.Kind != contract.KindCritique || c.Container || c.Title != "Checkpoint ws-cp fails the pinned nix build" || c.DiscoveredFrom != "ws-land" || base != "base1" || tip != "cafef00d" {
+		if c.Kind != contract.KindCritique || c.Container || c.Title != "Checkpoint ws-cp fails the pinned nix build" || !slices.Equal(c.DiscoveredFrom, []string{"ws-land"}) || base != "base1" || tip != "cafef00d" {
 			t.Errorf("critique = %+v", c)
 		}
 		for _, want := range []string{"Drv: /nix/store/x.drv", "```\nboom\n```", "nix build .#mugicrew -L"} {
@@ -2371,14 +2389,14 @@ func TestGatedLandingBuilderFailure(t *testing.T) {
 				t.Errorf("body missing %q:\n%s", want, c.Description)
 			}
 		}
-		if !slices.Equal(r.reasons, []string{"obsolete: build failed"}) || !slices.Equal(r.closed, []string{"ws-land"}) {
-			t.Errorf("closed %v %v", r.closed, r.reasons)
+		if !slices.Equal(r.reasons(), []string{"obsolete: build failed"}) || !slices.Equal(r.closed(), []string{"ws-land"}) {
+			t.Errorf("closed %v %v", r.closed(), r.reasons())
 		}
 		if got := eventlogtest.Names(evs); !slices.Equal(got, []string{"gate.started", "gate.failed"}) {
 			t.Fatalf("events = %v", got)
 		}
 		e := evs[1]
-		if e.Level != slog.LevelError || e.Attrs["drv"] != "/nix/store/x.drv" || e.Attrs["critique"] != "ws-conf" || e.Attrs["composed"] != "composed1" || e.Attrs["attempt"] != 1 {
+		if e.Level != slog.LevelError || e.Attrs["drv"] != "/nix/store/x.drv" || e.Attrs["critique"] != "ws-cp.1" || e.Attrs["composed"] != "composed1" || e.Attrs["attempt"] != 1 {
 			t.Errorf("gate.failed = %+v", e)
 		}
 		if _, ok := e.Attrs["dur_ms"]; !ok {
@@ -2389,11 +2407,11 @@ func TestGatedLandingBuilderFailure(t *testing.T) {
 		body := git.BasePin("base1") + "\n" + git.TipPin("cafef00d")
 		r := &jinbeSeamRec{kids: []bd.Bead{{ID: "ws-crit", Kind: contract.KindCritique, Status: "open", Description: body}}}
 		err, evs := gateRun(t, r)
-		if err != nil || r.gates != 0 || len(r.spawned) != 0 {
-			t.Fatalf("err %v gates %d spawned %v", err, r.gates, r.spawned)
+		if err != nil || r.gates != 0 || len(r.spawned()) != 0 {
+			t.Fatalf("err %v gates %d spawned %v", err, r.gates, r.spawned())
 		}
-		if !slices.Equal(r.reasons, []string{"obsolete: build failed"}) {
-			t.Errorf("reasons %v", r.reasons)
+		if !slices.Equal(r.reasons(), []string{"obsolete: build failed"}) {
+			t.Errorf("reasons %v", r.reasons())
 		}
 		if len(evs) != 1 || evs[0].Name != "gate.failed" || evs[0].Attrs["critique"] != "deduped" || evs[0].Level != slog.LevelError {
 			t.Errorf("events = %+v", evs)
@@ -2406,9 +2424,9 @@ func TestGatedLandingBuilderFailure(t *testing.T) {
 		if err != nil || r.gates != 1 {
 			t.Errorf("err %v gates %d", err, r.gates)
 		}
-		// the open-child guard absorbs the failure: nothing spawned, the event names the unrelated Critique
-		if len(r.spawned) != 0 || len(evs) == 0 || evs[len(evs)-1].Name != "gate.failed" || evs[len(evs)-1].Attrs["critique"] != "ws-crit" {
-			t.Errorf("spawned %v events %+v", r.spawned, evs)
+		// the open-child guard absorbs the failure: nothing spawned, the event records it as absorbed
+		if len(r.spawned()) != 0 || len(evs) == 0 || evs[len(evs)-1].Name != "gate.failed" || evs[len(evs)-1].Attrs["critique"] != "absorbed" {
+			t.Errorf("spawned %v events %+v", r.spawned(), evs)
 		}
 	})
 }
@@ -2428,8 +2446,9 @@ func TestRollbackSuccessorCopiesTheTargetsContext(t *testing.T) {
 		if err := reconcileRollback(r.rollback()); err != nil {
 			t.Fatalf("reconcileRollback: %v", err)
 		}
-		if len(r.successors) != 1 || r.successors[0].Context != tc.want || r.successors[0].Repo != map[bool]string{true: "vendor/x"}[tc.want != ""] {
-			t.Errorf("successors %+v, want one with Context %q and its Repo stamp", r.successors, tc.want)
+		succ := r.successors()
+		if len(succ) != 1 || bd.ContextOf(succ[0]) != tc.want || bd.RepoStampOf(succ[0]) != map[bool]string{true: "vendor/x"}[tc.want != ""] {
+			t.Errorf("successors %+v, want one with Context %q and its Repo stamp", succ, tc.want)
 		}
 	}
 }
@@ -2448,7 +2467,7 @@ func TestLandingPassesDecisionPacket(t *testing.T) {
 				stubJinbeSeams(t, r)
 				approvedAtHead = func(string, string) bool { return true }
 				t.Cleanup(func() { approvedAtHead = git.ApprovedAtHead })
-				if err := reconcileLanding(openLanding("cafef00d")); err != nil {
+				if err := reconcileLanding(r.landing("cafef00d")); err != nil {
 					t.Fatal(err)
 				}
 				if gated && (len(r.composePackets) != 1 || r.composePackets[0] != tc.want) {
@@ -2459,11 +2478,8 @@ func TestLandingPassesDecisionPacket(t *testing.T) {
 	}
 	t.Run("chart", func(t *testing.T) {
 		r := &jinbeSeamRec{head: "cafef00d", approvalBody: git.CommitPin("cafef00d") + "\n\n## Background"}
-		stubJinbeSeams(t, r)
-		showBead = func(string) (bd.Bead, error) {
-			return bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open"}, nil
-		}
-		if err := reconcileLanding(openLanding("cafef00d")); err != nil || r.composes != 0 {
+		g := seedJinbe(t, r, openLanding("cafef00d"), bd.Bead{ID: "ws-cp", Kind: contract.KindChart, Status: "open"})
+		if err := reconcileLanding(g.Bead("ws-land")); err != nil || r.composes != 0 {
 			t.Errorf("err %v composes %d, want a Chart Landing that never composes a packet", err, r.composes)
 		}
 	})
@@ -2475,7 +2491,7 @@ func TestNoGateKeySkipsBuild(t *testing.T) {
 	evs := eventlogtest.Capture(t)
 	stubJinbeSeams(t, r)
 	gateSpec = func() cfglayer.GateSpec { return cfglayer.GateSpec{} }
-	err := reconcileLanding(openLanding("cafef00d"))
+	err := reconcileLanding(r.landing("cafef00d"))
 	if err != nil || r.gates != 0 || len(r.landed) != 1 {
 		t.Errorf("err %v gates %d landed %v", err, r.gates, r.landed)
 	}
@@ -2492,8 +2508,8 @@ func TestGitlabLandingFetchesThenClosesOnAForgeTrailer(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); err != nil {
 		t.Fatal(err)
 	}
-	if r.fetches != 1 || len(r.landed) != 0 || !slices.Equal(r.closed, []string{"ws-land"}) || r.reasons[0] != "landed: landsha" {
-		t.Errorf("fetches %d landed %v closed %v %v, want one fetch and a landed: close", r.fetches, r.landed, r.closed, r.reasons)
+	if r.fetches != 1 || len(r.landed) != 0 || !slices.Equal(r.closed(), []string{"ws-land"}) || r.reasons()[0] != "landed: landsha" {
+		t.Errorf("fetches %d landed %v closed %v %v, want one fetch and a landed: close", r.fetches, r.landed, r.closed(), r.reasons())
 	}
 }
 
@@ -2504,11 +2520,11 @@ func TestGitlabLandedCloseClosesTheOpenMRFirst(t *testing.T) {
 		r := &jinbeSeamRec{head: "cafef00d", fetchLands: true, openMR: &forge.MR{IID: 9, State: "opened"}}
 		stubJinbeSeams(t, r)
 		evs := eventlogtest.Capture(t)
-		r.closeAfterMR(t)
 		l := openLanding("cafef00d")
 		if own {
 			l.Description += "\nMR: !9\n"
 		}
+		r.rg.Seed(bdtest.Claimed(l))
 		if err := reconcileLanding(l); err != nil {
 			t.Fatal(err)
 		}
@@ -2518,9 +2534,10 @@ func TestGitlabLandedCloseClosesTheOpenMRFirst(t *testing.T) {
 				e = ev
 			}
 		}
-		if !slices.Equal(r.mrsClosed, []int{9}) || len(r.closed) != 1 || e.Attrs["mr"] == nil || e.Attrs["reason"] != "container landed" {
-			t.Errorf("own=%v: MRs closed %v, beads %v, event %v; want MR 9, the Landing and an event", own, r.mrsClosed, r.closed, e)
+		if !slices.Equal(r.mrsClosed, []int{9}) || len(r.closed()) != 1 || e.Attrs["mr"] == nil || e.Attrs["reason"] != "container landed" {
+			t.Errorf("own=%v: MRs closed %v, beads %v, event %v; want MR 9, the Landing and an event", own, r.mrsClosed, r.closed(), e)
 		}
+		r.closedBeforeMR(t)
 	}
 }
 
@@ -2528,8 +2545,8 @@ func TestGitlabLandedCloseClosesTheOpenMRFirst(t *testing.T) {
 func TestGitlabLandedCloseNoMRAndErrors(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", fetchLands: true}
 	stubJinbeSeams(t, r)
-	if err := landingRun(r, "cafef00d"); err != nil || len(r.mrsClosed) != 0 || len(r.closed) != 1 {
-		t.Fatalf("err %v closed MRs %v beads %v, want no MR call and a close", err, r.mrsClosed, r.closed)
+	if err := landingRun(r, "cafef00d"); err != nil || len(r.mrsClosed) != 0 || len(r.closed()) != 1 {
+		t.Fatalf("err %v closed MRs %v beads %v, want no MR call and a close", err, r.mrsClosed, r.closed())
 	}
 	for name, c := range map[string]*jinbeSeamRec{
 		"a 429 is held, not returned": {head: "cafef00d", fetchLands: true, findErr: forge.ErrRateLimited},
@@ -2538,12 +2555,12 @@ func TestGitlabLandedCloseNoMRAndErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stubJinbeSeams(t, c)
 			err := landingRun(c, "cafef00d")
-			if held := errors.Is(c.findErr, forge.ErrRateLimited); held && err != nil || !held && err == nil || len(c.closed) != 0 {
-				t.Fatalf("err %v closed %v, want an open Landing (held 429: no error; else the error)", err, c.closed)
+			if held := errors.Is(c.findErr, forge.ErrRateLimited); held && err != nil || !held && err == nil || len(c.closed()) != 0 {
+				t.Fatalf("err %v closed %v, want an open Landing (held 429: no error; else the error)", err, c.closed())
 			}
 			c.findErr, c.closeMRErr, c.openMR = nil, nil, &forge.MR{IID: 9}
-			if err := landingRun(c, "cafef00d"); err != nil || !slices.Equal(c.mrsClosed, []int{9}) || len(c.closed) != 1 {
-				t.Fatalf("retry: err %v MRs %v beads %v", err, c.mrsClosed, c.closed)
+			if err := landingRun(c, "cafef00d"); err != nil || !slices.Equal(c.mrsClosed, []int{9}) || len(c.closed()) != 1 {
+				t.Fatalf("retry: err %v MRs %v beads %v", err, c.mrsClosed, c.closed())
 			}
 		})
 	}
@@ -2564,7 +2581,7 @@ func TestGitlabLandedCloseUsesTheLegsProject(t *testing.T) {
 	stubJinbeSeams(t, r)
 	evs := eventlogtest.Capture(t)
 	lg := legs{proj: childProject, attrs: []any{"context", "child"}}
-	if err := landedClose(openLanding("x"), openCheckpoint(), "checkpoint/ws-cp", "landsha", "gitlab", lg); err != nil {
+	if err := landedClose(r.landing("x"), openCheckpoint(), "checkpoint/ws-cp", "landsha", "gitlab", lg); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(r.mrsClosed, []int{9}) || slices.ContainsFunc(r.projects, func(p forge.Project) bool { return p != childProject }) || eventNamed(*evs, "land.mr_closed").Attrs["context"] != "child" {
@@ -2580,8 +2597,8 @@ func TestGitlabLandingDivergedMainStaysOpen(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); !errors.As(err, &d) {
 		t.Fatalf("err = %v, want *git.MainDiverged", err)
 	}
-	if len(r.closed)+len(r.landed) != 0 {
-		t.Errorf("closed %v landed %v, want nothing", r.closed, r.landed)
+	if len(r.closed())+len(r.landed) != 0 {
+		t.Errorf("closed %v landed %v, want nothing", r.closed(), r.landed)
 	}
 }
 
@@ -2593,8 +2610,8 @@ func TestGitlabLandingAheadMainStaysOpen(t *testing.T) {
 	if err := landingRun(r, "cafef00d"); !errors.As(err, &a) {
 		t.Fatalf("err = %v, want *git.MainAhead", err)
 	}
-	if len(r.closed)+len(r.landed) != 0 {
-		t.Errorf("closed %v landed %v, want nothing", r.closed, r.landed)
+	if len(r.closed())+len(r.landed) != 0 {
+		t.Errorf("closed %v landed %v, want nothing", r.closed(), r.landed)
 	}
 }
 
@@ -2614,51 +2631,71 @@ func TestLocalLandingDoesNotFetch(t *testing.T) {
 // winning over "obsolete: branch advanced" for the same tick.
 func TestLandingMergedMR(t *testing.T) {
 	merged := &forge.MR{IID: 7, State: "merged", MergeCommitSHA: "m3rg3"}
-	land := func(r *jinbeSeamRec, pin string) error {
-		stubJinbeSeams(t, r)
+	seed := func(r *jinbeSeamRec, pin string) *bdtest.Fake {
 		l := openLanding(pin)
 		l.Description += "\nMR: !7\n"
-		return reconcileLanding(l)
+		return seedJinbe(t, r, l, openCheckpoint())
+	}
+	land := func(g *bdtest.Fake) error { return reconcileLanding(g.Bead("ws-land")) }
+	filed := func(g *bdtest.Fake) (holds, signals int) {
+		h, _ := bd.OpenBlockers("ws-cp")
+		s, _ := g.Edges("ws-land", bd.Up, "discovered-from")
+		return len(h), len(s)
 	}
 	t.Run("merged", func(t *testing.T) {
 		r := &jinbeSeamRec{head: "cafef00d", fetchLands: true, landedTip: "cafef00d", mr: merged}
-		if err := land(r, "cafef00d"); err != nil || len(r.reasons) != 1 || r.reasons[0] != "landed: landsha" || len(r.signals)+len(r.errands) != 0 {
-			t.Errorf("err %v reasons %v signals %v errands %v, want landed and nothing filed", err, r.reasons, r.signals, r.errands)
+		g := seed(r, "cafef00d")
+		holds, sigs := filed(g)
+		if err := land(g); err != nil || g.Bead("ws-land").Open() || g.Bead("ws-land").CloseReason != "landed: landsha" {
+			t.Errorf("err %v Landing %s %q, want closed landed: landsha", err, g.Bead("ws-land").Status, g.Bead("ws-land").CloseReason)
+		}
+		if h, s := filed(g); h+s+holds+sigs != 0 {
+			t.Errorf("holds %d signals %d, want nothing filed", h, s)
 		}
 	})
 	t.Run("merged-after-race", func(t *testing.T) { // the merge landed between the tick's fetch and the MR read
 		r := &jinbeSeamRec{head: "cafef00d", landsOnFetch: 2, landedTip: "cafef00d", mr: merged}
-		if err := land(r, "cafef00d"); err != nil || r.fetches != 2 || len(r.reasons) != 1 || r.reasons[0] != "landed: landsha" || len(r.errands) != 0 {
-			t.Errorf("err %v fetches %d reasons %v errands %v, want a second fetch, landed and no Errand", err, r.fetches, r.reasons, r.errands)
+		g := seed(r, "cafef00d")
+		if err := land(g); err != nil || r.fetches != 2 || g.Bead("ws-land").CloseReason != "landed: landsha" {
+			t.Errorf("err %v fetches %d reason %q, want a second fetch and landed", err, r.fetches, g.Bead("ws-land").CloseReason)
+		}
+		if h, _ := filed(g); h != 0 {
+			t.Errorf("holds %d, want no Errand", h)
 		}
 	})
 	t.Run("merged-trailerless", func(t *testing.T) {
 		r := &jinbeSeamRec{head: "cafef00d", mr: merged}
+		g := seed(r, "cafef00d")
 		for i := range 3 { // errors once naming the sha, then pending under the filed hold (Spec D2)
-			if err := land(r, "cafef00d"); (i == 0) != (err != nil && strings.Contains(err.Error(), "m3rg3")) || (i > 0 && err != nil) {
+			if err := land(g); (i == 0) != (err != nil && strings.Contains(err.Error(), "m3rg3")) || (i > 0 && err != nil) {
 				t.Fatalf("call %d err = %v, want one naming the merge sha, then nil", i, err)
 			}
 		}
-		if len(r.closed) != 0 || len(r.errands) != 1 || !strings.Contains(r.errandBody, "!7") || !strings.Contains(r.errandBody, "m3rg3") {
-			t.Errorf("closed %v errands %v body %q, want the Landing open and one Errand naming the MR and sha", r.closed, r.errands, r.errandBody)
+		holds, _ := bd.OpenBlockers("ws-cp")
+		if !g.Bead("ws-land").Open() || len(holds) != 1 || !strings.Contains(holds[0].Description, "!7") || !strings.Contains(holds[0].Description, "m3rg3") {
+			t.Fatalf("holds %v, want the Landing open and one Errand naming the MR and sha", holds)
 		}
-		if !slices.Equal(r.raisers, []string{"ws-land"}) {
-			t.Errorf("raisers %v, want the open Landing", r.raisers)
+		if !slices.Contains(holds[0].DiscoveredFrom, "ws-land") {
+			t.Errorf("Errand %+v, want it raised by the open Landing", holds[0])
 		}
 	})
 	t.Run("merged-landedbase-fails", func(t *testing.T) { // a transient read failure is not a trailerless merge
 		boom := errors.New("bd sql down")
 		r := &jinbeSeamRec{head: "cafef00d", mr: merged, landedErr: boom}
-		if err := land(r, "cafef00d"); !errors.Is(err, boom) || len(r.closed) != 0 || len(r.errands) != 0 {
-			t.Errorf("err %v closed %v errands %v, want the read error, the Landing open and no Errand", err, r.closed, r.errands)
+		g := seed(r, "cafef00d")
+		if h, _ := filed(g); !errors.Is(land(g), boom) || !g.Bead("ws-land").Open() || h != 0 {
+			t.Errorf("want the read error, the Landing open and no Errand")
 		}
 	})
 	t.Run("merged-stale-pin", func(t *testing.T) { // the Checkpoint's closeLanded files the Remnant, so no Signal here
 		r := &jinbeSeamRec{head: "newhead", fetchLands: true, landedTip: "oldtip", mr: merged}
-		if err := land(r, "oldtip"); err != nil || len(r.reasons) != 1 || r.reasons[0] != "landed: landsha" || len(r.signals) != 0 {
-			t.Fatalf("err %v reasons %v signals %v, want landed and no Signal", err, r.reasons, r.signals)
+		g := seed(r, "oldtip")
+		if err := land(g); err != nil || g.Bead("ws-land").CloseReason != "landed: landsha" {
+			t.Fatalf("err %v reason %q, want landed", err, g.Bead("ws-land").CloseReason)
 		}
-
+		if _, sigs := filed(g); sigs != 0 {
+			t.Errorf("signals %d, want none", sigs)
+		}
 	})
 }
 
@@ -2683,10 +2720,10 @@ func TestLandingForgeOutcomesRecordEventsWithMR(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
 			r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &c.mr, jobs: real, trailerLanded: c.trail}
-			stubJinbeSeams(t, r)
 			l := openLanding("cafef00d")
 			l.Description += "\nMR: !7\n" + c.body
-			if err := reconcileLanding(l); err != nil {
+			g := seedLandingRig(t, r, l, openCheckpoint())
+			if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 				t.Fatalf("err = %v", err)
 			}
 			for _, e := range *evs {
@@ -2707,14 +2744,14 @@ func TestLandingForgeOutcomesRecordEventsWithMR(t *testing.T) {
 func TestFailedPipelineKeepsCheckedLine(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7},
 		mr: &forge.MR{IID: 7, State: "opened", HeadPipeline: &forge.Pipeline{ID: 42, Status: "failed"}}}
-	stubJinbeSeams(t, r)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\n"
-	if err := reconcileLanding(l); err != nil || len(r.bodies) != 2 {
-		t.Fatalf("err %v bodies %q, want Checked: then Retried: writes", err, r.bodies)
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
+		t.Fatalf("err %v, want Checked: then Retried: writes", err)
 	}
-	if last := r.bodies[1]; !strings.Contains(last, "\nChecked: forgesha\n") || !strings.Contains(last, "\nRetried: pipeline 42\n") {
-		t.Errorf("last body %q lacks Checked: or Retried:", last)
+	if body := g.Bead("ws-land").Description; !strings.Contains(body, "\nChecked: forgesha\n") || !strings.Contains(body, "\nRetried: pipeline 42\n") {
+		t.Errorf("body %q lacks Checked: or Retried:", body)
 	}
 }
 
@@ -2741,24 +2778,26 @@ func TestLocalLandingNeverInvokesGlab(t *testing.T) {
 // closes the Landing landed, and files the Remnant, not a stale-pin Signal (Spec FR 13).
 func TestReconcileCheckpointStaleMergedPinFilesRemnant(t *testing.T) {
 	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true, landings: []bd.Bead{openLanding("oldtip")}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.signals) != 0 || r.rem.remnant == nil || !strings.Contains(r.rem.remnant.Description, "Stranded: oldtip..newhead") {
-		t.Errorf("signals = %v remnant %v, want a Remnant naming oldtip..newhead and no Signal", r.signals, r.rem.remnant)
+	if len(r.signals()) != 0 || r.rem.remnant() == nil || !strings.Contains(r.rem.remnant().Description, "Stranded: oldtip..newhead") {
+		t.Errorf("signals = %v remnant %v, want a Remnant naming oldtip..newhead and no Signal", r.signals(), r.rem.remnant())
 	}
 }
 
 // A branch rewritten after the landed pin gets the range-diff body, with no Range: line (Spec FR 39).
 func TestFlagStalePinRewrittenPointsAtRangeDiff(t *testing.T) {
 	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true, rewritten: true, landings: []bd.Bead{openLanding("oldtip")}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if r.rem.remnant == nil || strings.Contains(r.rem.remnant.Description, "Stranded: oldtip..") || !strings.Contains(r.rem.remnant.Description, "git range-diff oldtip...newhead") {
-		t.Errorf("remnant %v, want one with range-diff wording and no range", r.rem.remnant)
+	if r.rem.remnant() == nil || strings.Contains(r.rem.remnant().Description, "Stranded: oldtip..") || !strings.Contains(r.rem.remnant().Description, "git range-diff oldtip...newhead") {
+		t.Errorf("remnant %v, want one with range-diff wording and no range", r.rem.remnant())
 	}
 }
 
@@ -2767,14 +2806,14 @@ func TestFlagStalePinHeadErrorIsReturned(t *testing.T) {
 	r := &jinbeSeamRec{landedTip: "oldtip"}
 	stubJinbeSeams(t, r)
 	lg := legs{head: func(string) (string, error) { return "", errors.New("transient") }}
-	if err := flagStalePin(openLanding("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err == nil {
+	if err := flagStalePin(r.landing("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err == nil {
 		t.Error("a head read failure must be returned")
 	}
 	lg.head = func(string) (string, error) {
 		return "", git.ErrMissingRef
 	}
-	if err := flagStalePin(openLanding("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err != nil || len(r.signals) != 0 {
-		t.Errorf("missing branch: err %v signals %v, want nothing", err, r.signals)
+	if err := flagStalePin(r.landing("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err != nil || len(r.signals()) != 0 {
+		t.Errorf("missing branch: err %v signals %v, want nothing", err, r.signals())
 	}
 }
 
@@ -2784,13 +2823,10 @@ func TestLandingDoesNotRetryASecondPipelineTwice(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7},
 		jobs: []forge.Job{{ID: 6, Name: "lint", WebURL: "https://gl/j/6", FailureReason: "script_failure"}}, targetSHA: "base9",
 		mr: &forge.MR{IID: 7, State: "opened", HeadPipeline: &forge.Pipeline{ID: 43, Status: "failed", WebURL: "https://gl/p/43"}}}
-	stubJinbeSeams(t, r)
-	showBead = func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Title: "Ship"}, nil
-	}
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nRetried: pipeline 42\nRetried: pipeline 43\n"
-	if err := reconcileLanding(l); err != nil {
+	g := seedLandingRig(t, r, l, openCheckpoint())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 	if len(r.retries) != 0 {
@@ -2804,12 +2840,13 @@ func TestReconcileCheckpointStaleMergedPinFilesRemnantOffClosedLanding(t *testin
 	l := openLanding("oldtip")
 	l.Status, l.CloseReason = "closed", "obsolete: branch advanced without landing"
 	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true, landings: []bd.Bead{l}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.signals) != 0 || r.rem.remnant == nil || r.rem.landing != "ws-land" {
-		t.Errorf("signals = %v remnant %v landing %q, want a Remnant discovered-from the closed Landing", r.signals, r.rem.remnant, r.rem.landing)
+	if len(r.signals()) != 0 || r.rem.remnant() == nil || r.rem.landing() != "ws-land" {
+		t.Errorf("signals = %v remnant %v landing %q, want a Remnant discovered-from the closed Landing", r.signals(), r.rem.remnant(), r.rem.landing())
 	}
 }
 
@@ -2820,8 +2857,8 @@ func TestLandingLocalNeverInvokesGlab(t *testing.T) {
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	r := &jinbeSeamRec{head: "cafef00d"}
 	stubJinbeSeams(t, r)
-	if err := landingRun(r, "cafef00d"); err != nil || !slices.Equal(r.closed, []string{"ws-land"}) {
-		t.Fatalf("err %v closed %v, want the Landing closed", err, r.closed)
+	if err := landingRun(r, "cafef00d"); err != nil || !slices.Equal(r.closed(), []string{"ws-land"}) {
+		t.Fatalf("err %v closed %v, want the Landing closed", err, r.closed())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "invoked")); err == nil {
 		t.Error("glab was invoked under local")
@@ -2832,23 +2869,27 @@ func TestLandingLocalNeverInvokesGlab(t *testing.T) {
 // (FR 41), and keeps returning the refusal.
 func TestReconcileCheckpointForeignLandFilesHoldOnce(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", foreign: &git.ForeignLanding{Trailer: "Checkpoint: ws-cp", Ours: "ourgraph", Theirs: "theirgraph", Sha: "f00dbeef"}}
-	stubJinbeSeams(t, r)
+	g := seedJinbe(t, r, openCheckpoint())
 	for i := range 3 {
 		var fe *git.ForeignLanding
 		if err := reconcileCheckpoint(openCheckpoint()); (i == 0) != errors.As(err, &fe) || (i > 0 && err != nil) { // refuses once, then pending (Spec D2)
 			t.Fatalf("call %d err = %v, want the refusal once, then nil", i, err)
 		}
 	}
-	if len(r.errands) != 1 || len(r.spawned) != 0 {
-		t.Errorf("errands %v spawned %v, want one hold Errand and no Landing", r.errands, r.spawned)
+	holds, err := g.Edges("ws-cp", bd.Down, "blocks")
+	if err != nil || len(holds) != 1 || holds[0].Kind != contract.KindErrand || !holds[0].Open() {
+		t.Errorf("blockers %v err %v, want one open hold Errand", holds, err)
+	}
+	if kids, _ := bd.ChildrenOfKind("ws-cp", contract.KindLanding); len(kids) != 0 {
+		t.Errorf("Landings %v, want none", kids)
 	}
 }
 
 // checkpointApproval returns only an Approval closed exactly "approved" at the tip
 // (ADR 0203 §5).
 func TestCheckpointApprovalCountsOnlyApprovedClose(t *testing.T) {
-	oc, oa := closedChildrenOfKind, approvedAtHead
-	t.Cleanup(func() { closedChildrenOfKind, approvedAtHead = oc, oa })
+	oa := approvedAtHead
+	t.Cleanup(func() { approvedAtHead = oa })
 	approvedAtHead = func(string, string) bool { return true }
 	for _, tc := range []struct {
 		reason string
@@ -2860,9 +2901,7 @@ func TestCheckpointApprovalCountsOnlyApprovedClose(t *testing.T) {
 		{"obsolete: x", false},
 		{"", false},
 	} {
-		closedChildrenOfKind = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{{Kind: contract.KindApproval, Status: "closed", CloseReason: tc.reason, Description: "Commit: tip"}}, nil
-		}
+		bdtest.New(t, bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint}, bd.Bead{ID: "ws-ap", Parent: "ws-cp", Kind: contract.KindApproval, Status: "closed", CloseReason: tc.reason, Description: "Commit: tip"})
 		got, err := checkpointApproval(bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint})
 		if err != nil || (got != nil) != tc.want {
 			t.Errorf("close reason %q: approval = %v, %v; want found=%v", tc.reason, got, err, tc.want)
@@ -2883,8 +2922,9 @@ func TestGitlabRollbackRecordsTheMRLink(t *testing.T) {
 		if err := reconcileRollback(r.rollback()); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(r.body, "MR: !9") || git.RecordedMRLink(r.body) != strings.TrimPrefix(tc.want, "MR link: ") || (tc.url == "" && strings.Contains(r.body, "MR link:")) {
-			t.Errorf("url %q: body = %q, want MR: !9 and %q", tc.url, r.body, tc.want)
+		body := r.rbBody()
+		if !strings.Contains(body, "MR: !9") || git.RecordedMRLink(body) != strings.TrimPrefix(tc.want, "MR link: ") || (tc.url == "" && strings.Contains(body, "MR link:")) {
+			t.Errorf("url %q: body = %q, want MR: !9 and %q", tc.url, body, tc.want)
 		}
 	}
 }
@@ -2911,14 +2951,14 @@ func TestGitlabRollbackPinsPushesThenReusesThePin(t *testing.T) {
 	if want := []string{"ws-rb Reverts-Checkpoint: ws-cp pinsha"}; !slices.Equal(r.pushes, want) {
 		t.Errorf("pushes = %q, want one: %q", r.pushes, want)
 	}
-	if !strings.Contains(r.body, "Commit: pinsha") || !strings.Contains(r.body, "MR: !9") || !strings.HasPrefix(r.body, "main broke") {
-		t.Errorf("body = %q, want the evidence kept and Commit:/MR: pinned", r.body)
+	if body := r.rbBody(); !strings.Contains(body, "Commit: pinsha") || !strings.Contains(body, "MR: !9") || !strings.HasPrefix(body, "main broke") {
+		t.Errorf("body = %q, want the evidence kept and Commit:/MR: pinned", body)
 	}
 	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.pending", "revert.pending", "revert.pending"}) {
 		t.Errorf("events = %v", got)
 	}
-	if len(r.closed)+len(r.successors) != 0 || r.fetches != 3 {
-		t.Errorf("closed %v successors %v fetches %d, want an open Rollback with no successor", r.closed, r.successors, r.fetches)
+	if closed, _ := r.rbClosed(); closed || len(r.successors()) != 0 || r.fetches != 3 {
+		t.Errorf("closed %v successors %v fetches %d, want an open Rollback with no successor", closed, r.successors(), r.fetches)
 	}
 	if n := len(r.descAsserts); n != 2 || r.descAsserts[0] != "" {
 		t.Errorf("descAsserts = %q, want the tip-less block asserted on the two pending ticks", r.descAsserts)
@@ -2937,7 +2977,7 @@ func TestGitlabRollbackHandsOffOnTheMerge(t *testing.T) {
 	if err := reconcileRollback(r.rollback()); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.branches["checkpoint/ws-new"]; got != "seedsha" || r.seeds != 1 {
+	if got := r.branches["checkpoint/"+r.succ()]; got != "seedsha" || r.seeds != 1 {
 		t.Errorf("successor tip %q seeds %d, want cut at the merge and seeded once", got, r.seeds)
 	}
 	if r.built != 0 || len(r.pushes) != 0 {
@@ -2946,8 +2986,8 @@ func TestGitlabRollbackHandsOffOnTheMerge(t *testing.T) {
 	if !slices.Equal(r.mrClosed, []int{9}) || !slices.Equal(r.closedAtSet, []string{"1"}) {
 		t.Errorf("MR closes %v with %v successors, want !9 closed after the successor", r.mrClosed, r.closedAtSet)
 	}
-	if !slices.Equal(r.closed, []string{"ws-rb"}) {
-		t.Errorf("closed %v, want the Rollback", r.closed)
+	if closed, _ := r.rbClosed(); !closed {
+		t.Error("want the Rollback closed")
 	}
 	var names []string
 	for _, e := range *evs {
@@ -2959,9 +2999,11 @@ func TestGitlabRollbackHandsOffOnTheMerge(t *testing.T) {
 	if want := []string{"revert.done", "handoff.done", "revert.mr_closed"}; !slices.Equal(names, want) {
 		t.Errorf("events = %v, want %v", names, want)
 	}
-	if e := eventNamed(*evs, "revert.mr_closed"); e.Attrs["reason"] != "handed off: ws-new" || r.reasons["ws-rb"] != "handed off: ws-new" {
-		t.Errorf("revert.mr_closed reason = %v, bead reason %q, want both handed off: ws-new", e.Attrs["reason"], r.reasons["ws-rb"])
+	_, reason := r.rbClosed()
+	if e := eventNamed(*evs, "revert.mr_closed"); e.Attrs["reason"] != bd.HandedOffReason(r.succ()) || reason != bd.HandedOffReason(r.succ()) {
+		t.Errorf("revert.mr_closed reason = %v, bead reason %q, want both %s", e.Attrs["reason"], reason, bd.HandedOffReason(r.succ()))
 	}
+
 }
 
 // An invalid Rollback closes its still-open MR; a closed MR is left alone.
@@ -2972,8 +3014,8 @@ func TestGitlabRollbackInvalidClosesItsOpenMR(t *testing.T) {
 	if err := reconcileRollback(r.rollback()); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.mrClosed, []int{9}) || r.reasons["ws-rb"] != "invalid: ws-cp not landed" {
-		t.Errorf("MR closes %v reasons %v, want !9 closed and the Rollback invalid", r.mrClosed, r.reasons)
+	if _, reason := r.rbClosed(); !slices.Equal(r.mrClosed, []int{9}) || reason != "invalid: ws-cp not landed" {
+		t.Errorf("MR closes %v reason %q, want !9 closed and the Rollback invalid", r.mrClosed, reason)
 	}
 }
 
@@ -2989,8 +3031,11 @@ func TestGitlabRollbackRateLimitedHolds(t *testing.T) {
 			t.Fatalf("err = %v, want the 429 held", err)
 		}
 	}
-	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.rate_limited"}) || len(r.closed) != 0 {
-		t.Errorf("events %v closed %v, want one rate_limited and an open Rollback", got, r.closed)
+	if got := eventlogtest.Names(*evs); !slices.Equal(got, []string{"revert.rate_limited"}) || rbDone(r) {
+		t.Errorf("events %v, want one rate_limited and an open Rollback", got)
+	}
+	if body := r.rbBody(); strings.Count(body, "Rate limited: logged") != 1 {
+		t.Errorf("body = %q, want one Rate limited: line", body)
 	}
 }
 
@@ -3007,31 +3052,38 @@ func TestFlagStalePinReadsTheTipInTheChild(t *testing.T) {
 	var readIn git.Repo
 	landedTip = func(rp git.Repo, _ string) (string, bool) { readIn = rp; return "oldtip", true }
 	lg := legs{repo: "/ws/kid", head: func(string) (string, error) { return "newhead", nil }}
-	if err := flagStalePin(openLanding("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err != nil {
+	if err := flagStalePin(r.landing("oldtip"), openCheckpoint(), "checkpoint/ws-cp", "landsha", lg); err != nil {
 		t.Fatal(err)
 	}
-	if readIn != "/ws/kid" || len(r.signals) != 1 {
-		t.Errorf("tip read in %q, signals %v; want the child and one Signal", readIn, r.signals)
+	if readIn != "/ws/kid" || len(r.signals()) != 1 {
+		t.Errorf("tip read in %q, signals %v; want the child and one Signal", readIn, r.signals())
 	}
 }
 
 // A 429 on a no-context Workspace Landing or Rollback logs with no bead read past the
 // attempt's own (Spec FR 33): holdRateLimited reads only the limited bead.
 func TestRateLimitedHoldReadsNoBeadsOnWorkspace(t *testing.T) {
+	// otherReads counts the graph reads past the limited bead's own Show: the marker write
+	// re-reads that bead itself; any other read is the defect.
+	otherReads := func(g *bdtest.Fake, from int, id string) int {
+		n := 0
+		for _, c := range g.Calls()[from:] {
+			read := strings.HasPrefix(c, "Show ") || strings.HasPrefix(c, "List") || strings.HasPrefix(c, "Edges ")
+			if read && c != "Show "+id {
+				n++
+			}
+		}
+		return n
+	}
 	t.Run("landing", func(t *testing.T) {
-		stubJinbeSeams(t, &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mrErr: forge.ErrRateLimited})
+		r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mrErr: forge.ErrRateLimited}
 		l := openLanding("cafef00d")
 		l.Description += "\nMR: !7\n"
+		g := seedLandingRig(t, r, l, openCheckpoint())
 		nested, err := reconcileLandingOnce(l)
-		reads := 0
-		showBead = func(id string) (bd.Bead, error) { // the marker write re-reads the limited bead itself; any other read is the defect
-			if id != l.ID {
-				reads++
-			}
-			return bd.Bead{}, nil
-		}
-		if herr := holdRateLimited(l, "land.rate_limited", err, nested); herr != nil || reads != 0 {
-			t.Errorf("err %v, %d bead reads after the attempt, want nil and 0", herr, reads)
+		from := len(g.Calls())
+		if herr := holdRateLimited(l, bd.UnderClaim(l.ID), "land.rate_limited", err, nested); herr != nil || otherReads(g, from, l.ID) != 0 {
+			t.Errorf("err %v, %d bead reads after the attempt, want nil and 0", herr, otherReads(g, from, l.ID))
 		}
 	})
 	t.Run("rollback", func(t *testing.T) {
@@ -3041,16 +3093,9 @@ func TestRateLimitedHoldReadsNoBeadsOnWorkspace(t *testing.T) {
 		stubRollbackSeams(t, r)
 		rb := r.rollback()
 		nested, err := reconcileRollbackOnce(rb)
-		reads := 0
-		showBead = func(id string) (bd.Bead, error) { // the marker write re-reads the limited bead itself; any other read is the defect
-			if id != rb.ID {
-				reads++
-			}
-			return bd.Bead{}, nil
-		}
-		rollbackTarget = func(string) (string, bool, error) { reads++; return "", false, nil }
-		if herr := holdRateLimited(rb, "revert.rate_limited", err, nested); herr != nil || reads != 0 {
-			t.Errorf("err %v, %d bead reads after the attempt, want nil and 0", herr, reads)
+		from := len(r.g.Calls())
+		if herr := holdRateLimited(rb, bd.UnderClaim(rb.ID), "revert.rate_limited", err, nested); herr != nil || otherReads(r.g, from, rb.ID) != 0 {
+			t.Errorf("err %v, %d bead reads after the attempt, want nil and 0", herr, otherReads(r.g, from, rb.ID))
 		}
 	})
 }
@@ -3070,19 +3115,16 @@ func TestGitlabLandingPresentsTheMR(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", approvalBody: tc.approval, landErr: &git.LandPending{MR: 5}, rewritten: true}
-			stubJinbeSeams(t, r)
-			approvedAtHead = func(string, string) bool { return true }
-			t.Cleanup(func() { approvedAtHead = git.ApprovedAtHead })
-			showBead = func(string) (bd.Bead, error) {
-				b := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Title: "Ship it"}
-				if tc.kind == "chart" {
-					b.Kind, b.Description = contract.KindChart, chart
-				}
-				return b, nil
+			cp := bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Title: "Ship it"}
+			if tc.kind == "chart" {
+				cp.Kind, cp.Description = contract.KindChart, chart
 			}
 			if tc.jira != "" {
-				jiraKey = func(bd.Bead) (string, error) { return tc.jira, nil }
+				cp.ExternalRef = bd.JiraRefPrefix + tc.jira
 			}
+			g := seedLandingRig(t, r, openLanding("cafef00d"), cp)
+			approvedAtHead = func(string, string) bool { return true }
+			t.Cleanup(func() { approvedAtHead = git.ApprovedAtHead })
 			var got git.MRPresentation
 			o := pinnedGitlab
 			t.Cleanup(func() { pinnedGitlab = o })
@@ -3090,7 +3132,7 @@ func TestGitlabLandingPresentsTheMR(t *testing.T) {
 				got = p
 				return func(string, string) (string, error) { return "", r.landErr }
 			}
-			if err := landingRun(r, "cafef00d"); err != nil {
+			if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 				t.Fatal(err)
 			}
 			typ := "feat"
@@ -3109,7 +3151,7 @@ func TestGitlabLandingPresentsTheMR(t *testing.T) {
 }
 
 // A local Chart land commit's body is the approved Approval's Chart Packet; a pre-change
-// Chart Landing (no approved Approval at its pin) carries none, and still never gates.
+// Chart Landing (no approved Approval at its pin) carries none; both are gated (ADR 0443).
 func TestLocalChartLandBodyIsTheChartPacket(t *testing.T) {
 	for _, tc := range []struct{ name, approval, want string }{
 		{"packet", git.CommitPin("cafef00d") + "\nPatch-id: abc\n\n## Background\n\nwhy\n", "## Background\n\nwhy"},
@@ -3118,18 +3160,11 @@ func TestLocalChartLandBodyIsTheChartPacket(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &jinbeSeamRec{head: "cafef00d", approvalBody: tc.approval, gated: true, rewritten: true}
 			stubJinbeSeams(t, r)
-			var got string
-			o := strategyFor
-			t.Cleanup(func() { strategyFor = o })
-			strategyFor = func(_ string, _ git.Repo, _, body string) (git.LandStrategy, error) {
-				got = body
-				return func(string, string) (string, error) { return "landsha", nil }, nil
-			}
 			if err := chartLandingRun(r, "cafef00d"); err != nil {
 				t.Fatal(err)
 			}
-			if got != tc.want || r.composes+r.gates != 0 || len(r.landed) != 1 {
-				t.Errorf("body %q composes %d gates %d landed %v, want body %q, an ungated land", got, r.composes, r.gates, r.landed, tc.want)
+			if !slices.Equal(r.composePackets, []string{tc.want}) || !slices.Equal(r.composeSubjects, []string{"docs: a chart"}) || r.gates != 1 || len(r.landed) != 1 {
+				t.Errorf("packets %q subjects %q gates %d landed %v, want packet %q under subject %q", r.composePackets, r.composeSubjects, r.gates, r.landed, tc.want, "docs: a chart")
 			}
 		})
 	}
@@ -3141,35 +3176,47 @@ func TestGitlabRollForwardClosesTheOpenMRFirst(t *testing.T) {
 	r := &jinbeSeamRec{trailerLanded: true, openMR: &forge.MR{IID: 9}, landings: []bd.Bead{openLanding("cafef00d")}}
 	stubJinbeSeams(t, r)
 	evs := eventlogtest.Capture(t)
-	r.closeAfterMR(t)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatal(err)
 	}
-	if e := eventNamed(*evs, "land.mr_closed"); !slices.Equal(r.mrsClosed, []int{9}) || len(r.closed) != 2 || e.Attrs["reason"] != "container landed" {
-		t.Errorf("MRs %v beads %v event %v, want MR 9, the Landing and the container, and an event", r.mrsClosed, r.closed, e)
+	if e := eventNamed(*evs, "land.mr_closed"); !slices.Equal(r.mrsClosed, []int{9}) || len(r.closed()) != 2 || e.Attrs["reason"] != "container landed" {
+		t.Errorf("MRs %v beads %v event %v, want MR 9, the Landing and the container, and an event", r.mrsClosed, r.closed(), e)
 	}
+	r.closedBeforeMR(t)
 }
 
 // No open MR: no close call. A Forge error leaves everything open; the next roll-forward retries.
 func TestGitlabRollForwardNoMRAndErrors(t *testing.T) {
 	r := &jinbeSeamRec{trailerLanded: true, landings: []bd.Bead{openLanding("cafef00d")}}
 	stubJinbeSeams(t, r)
-	if err := reconcileCheckpoint(openCheckpoint()); err != nil || len(r.mrsClosed) != 0 || len(r.closed) != 2 {
-		t.Fatalf("err %v MRs %v beads %v, want no MR call and both closed", err, r.mrsClosed, r.closed)
+	if err := reconcileCheckpoint(openCheckpoint()); err != nil || len(r.mrsClosed) != 0 || len(r.closed()) != 2 {
+		t.Fatalf("err %v MRs %v beads %v, want no MR call and both closed", err, r.mrsClosed, r.closed())
 	}
-	// A Forge 429 is held once, not returned each tick (ADR 0185 §8); the next tick retries.
-	rl := &jinbeSeamRec{trailerLanded: true, findErr: forge.ErrRateLimited, landings: []bd.Bead{openLanding("cafef00d")}}
-	stubJinbeSeams(t, rl)
+	c := &jinbeSeamRec{trailerLanded: true, openMR: &forge.MR{IID: 9}, closeMRErr: errors.New("boom"), landings: []bd.Bead{openLanding("cafef00d")}}
+	stubJinbeSeams(t, c)
+	if err := reconcileCheckpoint(openCheckpoint()); err == nil || len(c.closed()) != 0 {
+		t.Fatalf("err %v closed %v, want the error and everything open", err, c.closed())
+	}
+	c.closeMRErr = nil
+	if err := reconcileCheckpoint(openCheckpoint()); err != nil || !slices.Equal(c.mrsClosed, []int{9}) || len(c.closed()) != 2 {
+		t.Fatalf("retry: err %v MRs %v beads %v", err, c.mrsClosed, c.closed())
+	}
+}
+
+// A Forge 429 on a landed container's roll-forward is held once, not returned each tick (ADR 0185
+// §8), by a Rate limited: line written to the Landing's body under the land lock; the next tick
+// retries and closes the Landing, then the container.
+func TestGitlabRollForwardRateLimitIsHeldOnceThenRetried(t *testing.T) {
+	rl := &jinbeSeamRec{trailerLanded: true, findErr: forge.ErrRateLimited}
+	g := seedJinbe(t, rl, openCheckpoint(), openLanding("cafef00d"))
 	evs := eventlogtest.Capture(t)
-	landing := openLanding("cafef00d")
-	rl.landings = []bd.Bead{landing}
-	feedTicks(rl, &landing)
 	for range 2 {
-		rl.landings = []bd.Bead{landing}
-		if err := reconcileCheckpoint(openCheckpoint()); err != nil || len(rl.closed) != 0 {
-			t.Fatalf("err %v closed %v, want nil and everything open", err, rl.closed)
+		if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil {
+			t.Fatalf("err %v, want the 429 held", err)
 		}
-		landing.Description = lastBody(rl, landing.Description)
+		if l, cp := g.Bead("ws-land"), g.Bead("ws-cp"); !l.Open() || !cp.Open() {
+			t.Fatalf("Landing %s container %s, want everything open", l.Status, cp.Status)
+		}
 	}
 	n := 0
 	for _, name := range eventlogtest.Names(*evs) {
@@ -3180,18 +3227,34 @@ func TestGitlabRollForwardNoMRAndErrors(t *testing.T) {
 	if n != 1 {
 		t.Errorf("%d land.rate_limited events over two ticks, want 1", n)
 	}
+	if l := g.Bead("ws-land"); !bd.HasBodyLine(l.Description, rateLimitedLine) {
+		t.Errorf("Landing body %q, want the %q line", l.Description, rateLimitedLine)
+	}
 	rl.findErr, rl.openMR = nil, &forge.MR{IID: 9}
-	if err := reconcileCheckpoint(openCheckpoint()); err != nil || !slices.Equal(rl.mrsClosed, []int{9}) || len(rl.closed) != 2 {
-		t.Fatalf("retry: err %v MRs %v beads %v", err, rl.mrsClosed, rl.closed)
+	if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil || !slices.Equal(rl.mrsClosed, []int{9}) {
+		t.Fatalf("retry: err %v MRs %v", err, rl.mrsClosed)
 	}
-	c := &jinbeSeamRec{trailerLanded: true, openMR: &forge.MR{IID: 9}, closeMRErr: errors.New("boom"), landings: []bd.Bead{openLanding("cafef00d")}}
-	stubJinbeSeams(t, c)
-	if err := reconcileCheckpoint(openCheckpoint()); err == nil || len(c.closed) != 0 {
-		t.Fatalf("err %v closed %v, want the error and everything open", err, c.closed)
+	if l, cp := g.Bead("ws-land"), g.Bead("ws-cp"); l.Open() || cp.Open() || l.CloseReason != "landed: landsha" {
+		t.Errorf("Landing %s %q container %s, want both closed landed", l.Status, l.CloseReason, cp.Status)
 	}
-	c.closeMRErr = nil
-	if err := reconcileCheckpoint(openCheckpoint()); err != nil || !slices.Equal(c.mrsClosed, []int{9}) || len(c.closed) != 2 {
-		t.Fatalf("retry: err %v MRs %v beads %v", err, c.mrsClosed, c.closed)
+	if l := g.Bead("ws-land"); bd.HasBodyLine(l.Description, rateLimitedLine) {
+		t.Errorf("Landing body %q, want the held line gone once the retry went through", l.Description)
+	}
+}
+
+// A 429 on the roll-forward leaves an already-closed newest Landing's body as its own pass closed it
+// (ADR 0430 §2): the marker is written to no closed bead.
+func TestGitlabRollForwardRateLimitSkipsAClosedLanding(t *testing.T) {
+	closedLanding := openLanding("cafef00d")
+	closedLanding.Status, closedLanding.CloseReason = "closed", "landed: landsha"
+	rl := &jinbeSeamRec{trailerLanded: true, findErr: forge.ErrRateLimited}
+	g := seedJinbe(t, rl, openCheckpoint(), closedLanding)
+	before := g.Bead("ws-land").Description
+	if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil {
+		t.Fatalf("err %v, want the 429 held", err)
+	}
+	if after := g.Bead("ws-land").Description; after != before {
+		t.Errorf("closed Landing body %q, want it unchanged from %q", after, before)
 	}
 }
 
@@ -3199,22 +3262,15 @@ func TestGitlabRollForwardNoMRAndErrors(t *testing.T) {
 func TestGitlabRollForwardClosesAWaitingApproval(t *testing.T) {
 	ap := bd.Bead{ID: "ws-ap", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp", Description: "Commit: abc\nMR: !9\n\n### Approval History\n\nfirst.\n"}
 	r := &jinbeSeamRec{trailerLanded: true, openMR: &forge.MR{IID: 9}, threadKids: []bd.Bead{ap}, landings: []bd.Bead{openLanding("cafef00d")}}
-	stubJinbeSeams(t, r)
-	oShow := showBead
-	showBead = func(id string) (bd.Bead, error) {
-		if id == ap.ID {
-			return ap, nil
-		}
-		return oShow(id)
-	}
-	var body string
-	updateBody = func(_ string, args []string) error { body = args[1]; return nil }
-	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
+	g := bdtest.New(t, bdtest.Claimed(openCheckpoint()), ap)
+	stubJinbeSeamsOver(t, r, g)
+	if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil {
 		t.Fatal(err)
 	}
-	i := slices.Index(r.closed, "ws-ap")
-	if i < 0 || i > slices.Index(r.closed, "ws-cp") || r.reasons[i] != "approved" || !strings.Contains(body, landedPastLine) {
-		t.Errorf("closed %v %v body %q, want the Approval closed approved before the container", r.closed, r.reasons, body)
+	body := g.Bead("ws-ap").Description
+	i := slices.Index(r.closed(), "ws-ap")
+	if i < 0 || i > slices.Index(r.closed(), "ws-cp") || r.reasons()[i] != "approved" || !strings.Contains(body, landedPastLine) {
+		t.Errorf("closed %v %v body %q, want the Approval closed approved before the container", r.closed(), r.reasons(), body)
 	}
 }
 
@@ -3236,16 +3292,16 @@ func TestGitlabRollForwardUsesTheChildsProject(t *testing.T) {
 	if !slices.Equal(r.mrsClosed, []int{9}) || slices.ContainsFunc(r.projects, func(p forge.Project) bool { return p != childProject }) {
 		t.Errorf("MRs %v projects %v, want 9 on the child's only", r.mrsClosed, r.projects)
 	}
-	if i := slices.Index(r.closed, "ws-cp"); i < 0 || r.reasons[i] != "landed: landsha" {
-		t.Errorf("closed %v %v, want the Checkpoint closed landed: landsha on the gitlab path", r.closed, r.reasons)
+	if i := slices.Index(r.closed(), "ws-cp"); i < 0 || r.reasons()[i] != "landed: landsha" {
+		t.Errorf("closed %v %v, want the Checkpoint closed landed: landsha on the gitlab path", r.closed(), r.reasons())
 	}
 }
 
 // A nested Checkpoint first seen landed by closeLanded keeps the stale-pin Signal for its
 // stranded range, and files no Remnant (Spec Out of Scope; FR 15).
 func TestNestedCloseLandedFilesStalePinSignalNotRemnant(t *testing.T) {
-	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true, landings: []bd.Bead{openLanding("oldtip")}}
-	stubJinbeSeams(t, r)
+	r := &jinbeSeamRec{head: "newhead", landedTip: "oldtip", trailerLanded: true}
+	g := seedJinbe(t, r, openCheckpoint(), openLanding("oldtip"))
 	root := t.TempDir()
 	t.Chdir(root)
 	child := filepath.Join(root, "child") // a real repo, so the legs' Head reads the checkpoint branch
@@ -3262,8 +3318,12 @@ func TestNestedCloseLandedFilesStalePinSignalNotRemnant(t *testing.T) {
 	if err := closeLanded(openCheckpoint(), "checkpoint/ws-cp", "landsha"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.signals) != 1 || r.rem.remnant != nil {
-		t.Errorf("signals %v remnant %v, want one stale-pin Signal and no Remnant", r.signals, r.rem.remnant)
+	sigs, err := g.Edges("ws-land", bd.Up, "discovered-from")
+	if err != nil || len(sigs) != 1 || sigs[0].Kind != contract.KindSignal || sigs[0].Title != nami.StalePinTitle(openCheckpoint()) {
+		t.Errorf("Signals %v err %v, want one stale-pin Signal", sigs, err)
+	}
+	if rem, have, _ := bd.RemnantOf("ws-cp"); have {
+		t.Errorf("Remnant %v, want none", rem.ID)
 	}
 }
 
@@ -3281,14 +3341,15 @@ func TestLocalRollForwardMakesNoForgeCall(t *testing.T) {
 func TestOpenForgeReviewHoldsAFreshLandingOverAnApprovalAtHead(t *testing.T) {
 	r := &jinbeSeamRec{approvalBody: "Clean pass.\nCommit: cafef00d", head: "cafef00d",
 		kids: []bd.Bead{{ID: "ws-fr", Kind: contract.KindForgeReview, Status: "open"}}}
+	r.claimCheckpoint = true
 	stubJinbeSeams(t, r)
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
-	if len(r.spawned) != 0 {
-		t.Fatalf("an open Forge Review must hold the Landing, spawned %v", r.spawned)
+	if len(r.spawned()) != 0 {
+		t.Fatalf("an open Forge Review must hold the Landing, spawned %v", r.spawned())
 	}
-	r.kids[0].Status = "closed"
+	r.rg.Mutate("ws-fr", func(b *bd.Bead) { b.Status = "closed" })
 	if err := reconcileCheckpoint(openCheckpoint()); err != nil {
 		t.Fatalf("reconcileCheckpoint: %v", err)
 	}
@@ -3300,10 +3361,10 @@ func TestOpenForgeReviewHoldsAFreshLandingOverAnApprovalAtHead(t *testing.T) {
 func TestLocalLandingComposesWithTheConventionalSubject(t *testing.T) {
 	r := &jinbeSeamRec{head: "cafef00d", gated: true}
 	stubJinbeSeams(t, r)
-	jiraKey = func(bd.Bead) (string, error) { return "MC-9", nil }
+	r.rg.Mutate("ws-cp", func(b *bd.Bead) { b.ExternalRef = bd.JiraRefPrefix + "MC-9" })
 	approvedAtHead = func(string, string) bool { return true }
 	t.Cleanup(func() { approvedAtHead = git.ApprovedAtHead })
-	if err := reconcileLanding(openLanding("cafef00d")); err != nil {
+	if err := reconcileLanding(r.landing("cafef00d")); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"feat: Ship the thing (MC-9)"}; !slices.Equal(r.composeSubjects, want) {
@@ -3313,9 +3374,9 @@ func TestLocalLandingComposesWithTheConventionalSubject(t *testing.T) {
 
 func trailerlessBody(t *testing.T, r *jinbeSeamRec, trailer, kind string) string {
 	t.Helper()
-	stubJinbeSeams(t, r)
-	_ = holdTrailerless(bd.Bead{ID: "ws-cp", Title: "C"}, "", "", mrNaming{webURL: "https://gl/grp/proj/-/merge_requests/7", noun: "merge request", label: "MR"}, trailer, 7, "m3rg3")
-	return r.errandBody
+	seedJinbe(t, r, openCheckpoint())
+	_ = holdTrailerless(bd.Bead{ID: "ws-cp", Title: "C"}, bd.UnderClaim("ws-cp"), "", "", mrNaming{webURL: "https://gl/grp/proj/-/merge_requests/7", noun: "merge request", label: "MR"}, trailer, 7, "m3rg3")
+	return holdsOn(t, "ws-cp")[0].Description
 }
 
 // The land trailerless Errand body (Spec D6): lead, the key line whole before ## Steps with
@@ -3368,7 +3429,9 @@ func TestTrailerlessRevertBodyHasNoClashLine(t *testing.T) {
 // once however often it runs, and spawns the MR Watch (the Landing's later spawn is a no-op).
 func TestOpenApprovalMRRecordsTheMRAndSpawnsTheWatchOnce(t *testing.T) {
 	r := &jinbeSeamRec{landErr: &git.LandPending{MR: 5, WebURL: "https://gl/ns/p/-/merge_requests/5", Opened: true}}
-	stubJinbeSeams(t, r)
+	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp",
+		Description: git.CommitPin("cafef00d") + "\n\n### Decision Packet\nWhy it ships.\n"}
+	g := seedJinbe(t, r, approval, openCheckpoint())
 	var got []git.MRPresentation
 	o := pinnedGitlab
 	t.Cleanup(func() { pinnedGitlab = o })
@@ -3379,10 +3442,8 @@ func TestOpenApprovalMRRecordsTheMRAndSpawnsTheWatchOnce(t *testing.T) {
 		}
 		return func(string, string) (string, error) { return "", r.landErr }
 	}
-	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp",
-		Description: git.CommitPin("cafef00d") + "\n\n### Decision Packet\nWhy it ships.\n"}
 	for i := 0; i < 2; i++ {
-		if err := OpenApprovalMR(openCheckpoint(), approval, false); err != nil {
+		if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3391,13 +3452,13 @@ func TestOpenApprovalMRRecordsTheMRAndSpawnsTheWatchOnce(t *testing.T) {
 			t.Errorf("presentation = %+v, want ready, un-drafting, Packet body, the Landing's subject", p)
 		}
 	}
-	if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindMRWatch {
-		t.Errorf("spawned = %+v, want one MR Watch", r.spawned)
+	if ws := childrenOf(t, contract.KindMRWatch); len(ws) != 1 || strings.TrimSpace(ws[0].Description) != "MR: !5\nMR link: https://gl/ns/p/-/merge_requests/5" {
+		t.Errorf("Watches %+v, want one MR Watch copying the MR lines", ws)
 	}
-	if len(r.bodies) == 0 || strings.Count(r.bodies[len(r.bodies)-1], "MR: !5") != 1 || !strings.Contains(r.bodies[len(r.bodies)-1], "MR link:") {
-		t.Errorf("bodies = %q, want one MR: !5 and an MR link:", r.bodies)
+	if body := g.Bead("ws-appr").Description; strings.Count(body, "MR: !5") != 1 || !strings.Contains(body, "MR link:") {
+		t.Errorf("Approval body %q, want one MR: !5 and an MR link:", body)
 	}
-	if err := OpenApprovalMR(openCheckpoint(), approval, true); err != nil || !got[len(got)-1].Draft || got[len(got)-1].Undraft {
+	if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), true); err != nil || !got[len(got)-1].Draft || got[len(got)-1].Undraft {
 		t.Errorf("draft open: err %v presentation %+v, want Draft", err, got[len(got)-1])
 	}
 }
@@ -3408,7 +3469,11 @@ func TestOpenApprovalMRRecordsTheMRAndSpawnsTheWatchOnce(t *testing.T) {
 // mechanical ChartSummary of its body.
 func TestOpenApprovalMRChartBodyIsTheChartPacket(t *testing.T) {
 	r := &jinbeSeamRec{landErr: &git.LandPending{MR: 5, WebURL: "https://gl/ns/p/-/merge_requests/5", Opened: true}}
-	stubJinbeSeams(t, r)
+	chart := bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open", Title: "Chart it",
+		Description: "## Destination\nSummary-only text.\n"}
+	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-ch",
+		Description: git.CommitPin("cafef00d") + "\n" + git.PatchIDPin("abc123") + "\n\n## Background\nThe Chart Packet.\n"}
+	seedJinbe(t, r, approval, chart)
 	var got []git.MRPresentation
 	o := pinnedGitlab
 	t.Cleanup(func() { pinnedGitlab = o })
@@ -3416,10 +3481,6 @@ func TestOpenApprovalMRChartBodyIsTheChartPacket(t *testing.T) {
 		got = append(got, p)
 		return func(string, string) (string, error) { return "", r.landErr }
 	}
-	chart := bd.Bead{ID: "ws-ch", Kind: contract.KindChart, Status: "open", Title: "Chart it",
-		Description: "## Destination\nSummary-only text.\n"}
-	approval := bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-ch",
-		Description: git.CommitPin("cafef00d") + "\n" + git.PatchIDPin("abc123") + "\n\n## Background\nThe Chart Packet.\n"}
 	if err := OpenApprovalMR(chart, approval, true); err != nil {
 		t.Fatal(err)
 	}
@@ -3434,33 +3495,69 @@ func TestOpenApprovalMRSpawnsTheWatchBeforeRecordingTheMRLine(t *testing.T) {
 		Description: git.CommitPin("cafef00d") + "\n\n### Decision Packet\nWhy it ships.\n"}
 	pending := &git.LandPending{MR: 5, WebURL: "https://gl/ns/p/-/merge_requests/5", Opened: true}
 	t.Run("spawn fails", func(t *testing.T) {
-		r := &jinbeSeamRec{landErr: pending, spawnWatchErr: errors.New("1213 lock retry exhausted")}
-		stubJinbeSeams(t, r)
-		if err := OpenApprovalMR(openCheckpoint(), approval, true); err == nil {
+		g := seedJinbe(t, &jinbeSeamRec{landErr: pending}, approval, openCheckpoint())
+		g.FailOn("Create", "*", errors.New("1213 lock retry exhausted"))
+		if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), true); err == nil {
 			t.Fatal("a failed Watch spawn must fail OpenApprovalMR")
 		}
-		if len(r.bodies) != 0 {
-			t.Errorf("bodies = %q, want no MR: line on the Approval", r.bodies)
+		if body := g.Bead("ws-appr").Description; body != approval.Description {
+			t.Errorf("Approval body %q, want no MR: line", body)
 		}
 	})
 	t.Run("line write fails", func(t *testing.T) {
-		r := &jinbeSeamRec{landErr: pending, bodyErr: errors.New("write failed")}
-		stubJinbeSeams(t, r)
-		if err := OpenApprovalMR(openCheckpoint(), approval, true); err == nil {
+		g := seedJinbe(t, &jinbeSeamRec{landErr: pending}, approval, openCheckpoint())
+		g.FailOn("SetField", "ws-appr", errors.New("write failed"))
+		if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), true); err == nil {
 			t.Fatal("a failed MR: write must fail OpenApprovalMR")
 		}
-		if len(r.spawned) != 1 || r.spawned[0].Kind != contract.KindMRWatch {
-			t.Errorf("spawned = %+v, want the MR Watch to exist", r.spawned)
+		if ws := childrenOf(t, contract.KindMRWatch); len(ws) != 1 {
+			t.Errorf("Watches %+v, want the MR Watch to exist", ws)
 		}
 	})
+	t.Run("the land lock is named, not the Approval's claim", func(t *testing.T) {
+		// The Approval's body has a second writer (the MR Watch's undraft close), so the MR:
+		// lines take the land lock: an unclaimed Approval takes them, and the lines land.
+		rec := &refusals{TB: t}
+		g := bdtest.New(rec, approval, openCheckpoint()) // the Approval is not Claimed
+		stubJinbeGitSeams(t, &jinbeSeamRec{landErr: pending})
+		if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), true); err != nil {
+			t.Fatal(err)
+		}
+		if body := g.Bead("ws-appr").Description; !strings.Contains(body, "MR: !5") || !strings.Contains(body, "MR link:") {
+			t.Errorf("Approval body %q, want the MR: and MR link: lines", body)
+		}
+	})
+}
+
+// A Landing's pending land and OpenApprovalMR both reach cp's MR Watch guard, one under the
+// Landing's claim and one under the Approval's: the land lock makes them spawn one Watch.
+func TestLandingAndOpenApprovalMRSpawnOneMRWatchBetweenThem(t *testing.T) {
+	pending := &git.LandPending{MR: 5, WebURL: "https://gl/ns/p/-/merge_requests/5", Opened: true}
+	r := &jinbeSeamRec{head: "cafef00d", landErr: pending}
+	approval := bdtest.Claimed(bd.Bead{ID: "ws-appr", Kind: contract.KindApproval, Status: "open", Parent: "ws-cp",
+		Description: git.CommitPin("cafef00d") + "\n\n### Decision Packet\nWhy it ships.\n"})
+	g := seedLandingRig(t, r, openLanding("cafef00d"), openCheckpoint(), approval)
+	pinnedGitlab = func(git.Repo, string, git.MRPresentation) git.LandStrategy {
+		return func(string, string) (string, error) { return "", pending }
+	}
+	t.Cleanup(func() { pinnedGitlab = git.Repo.PinnedGitlab })
+	if err := OpenApprovalMR(openCheckpoint(), g.Bead("ws-appr"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
+		t.Fatal(err)
+	}
+	if ws := childrenOf(t, contract.KindMRWatch); len(ws) != 1 {
+		t.Errorf("Watches %+v, want exactly one", ws)
+	}
 }
 
 // Spec D2: the call that files a trailerless hold errors once; every later call, under
 // the already-filed hold, returns nil so the held bead stays pending.
 func TestTrailerlessHoldReturnsNilOnceAlreadyFiled(t *testing.T) {
-	stubJinbeSeams(t, &jinbeSeamRec{})
+	seedJinbe(t, &jinbeSeamRec{}, openCheckpoint())
 	hold := func() error {
-		return holdTrailerless(bd.Bead{ID: "ws-cp", Title: "C"}, "", "", mrNaming{webURL: "https://gl/grp/proj/-/merge_requests/7", noun: "merge request", label: "MR"}, "Checkpoint: ws-cp", 7, "m3rg3")
+		return holdTrailerless(bd.Bead{ID: "ws-cp", Title: "C"}, bd.UnderClaim("ws-cp"), "", "", mrNaming{webURL: "https://gl/grp/proj/-/merge_requests/7", noun: "merge request", label: "MR"}, "Checkpoint: ws-cp", 7, "m3rg3")
 	}
 	if err := hold(); err == nil {
 		t.Fatal("the call that files the hold returned nil")

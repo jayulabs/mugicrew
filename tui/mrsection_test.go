@@ -284,8 +284,7 @@ func TestMRDetailShowsLinkOnlyFromLine(t *testing.T) {
 }
 
 func TestLandStrategyReadOnSlowTierOnly(t *testing.T) {
-	open, all := []bd.Bead{{ID: "a", Status: "open"}}, []bd.Bead{{ID: "a", Status: "open"}}
-	tierStubs(t, &open, &all)
+	graph(t).Seed(bd.Bead{ID: "a", Status: "open"})
 	slowReads(t)
 	name := git.LandStrategyGitlab
 	var err error

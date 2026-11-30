@@ -33,7 +33,7 @@ func TestXOnClaimHeldElsewhereRefuses(t *testing.T) {
 		if s := statusOf(m); s != want {
 			t.Errorf("%s: status = %q, want %q", c.id, s, want)
 		}
-		if has(*calls, "dropSession") || has(*calls, "recoverBead") || has(*calls, "assessRecover") || has(*calls, "hitlUnclaim") || len(m.modals) != 0 {
+		if has(*calls, "dropSession") || has(*calls, "recoverBead") || has(*calls, "assessRecover") || graph(t).Bead(c.id).Assignee != "zz-not-me" || len(m.modals) != 0 {
 			t.Errorf("%s: acted on another actor's claim: %v", c.id, *calls)
 		}
 	}

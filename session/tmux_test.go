@@ -1,7 +1,9 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -14,10 +16,12 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/claudecode"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/luffy"
 )
 
 // hitl-run's exit → teardown/event mapping (ADR 0037 §2–3, ADR 0029 amendment):
@@ -26,8 +30,7 @@ import (
 func TestHitlRunExitMapping(t *testing.T) {
 	origRun, origRemove := runAgent, removeWorktree
 	defer func() { runAgent, removeWorktree = origRun, origRemove }()
-	stubDrafts(t, nil)
-	publish = func(string, []bd.Edge, *bd.Closing) ([]string, error) { return nil, nil } // no Drafts: nothing recorded
+	stubDrafts(t, nil, "grl.1") // no Drafts: nothing recorded
 	signalled := exec.Command("sh", "-c", "kill -HUP $$").Run()
 
 	for _, tc := range []struct {
@@ -98,7 +101,7 @@ func meter(t *testing.T) func(string) func() contract.Metered {
 func TestHitlRunRecordsCost(t *testing.T) {
 	origRun, origRemove := runAgent, removeWorktree
 	defer func() { runAgent, removeWorktree = origRun, origRemove }()
-	stubDrafts(t, nil)
+	stubDrafts(t, nil, "g")
 	removeWorktree = func(string) error { return nil }
 	for _, tc := range []struct {
 		name  string
@@ -143,47 +146,64 @@ func TestHitlRunRecordsCost(t *testing.T) {
 	}
 }
 
-// stubDrafts fakes bd's Publish / DeleteDrafts, each returning the Draft d1 and
-// err, and records the calls in order ("publish <creator>", "delete <creator>";
-// a handed close as "publish <creator> close <id>"). The session's bead reads as
-// a grilling bead (no close). It shortens hitl-run's hangup grace and records the
-// Closing mark ("closing <socket> <pane>") and the viewer return ("return <socket>
-// <pane>") instead of touching tmux.
-func stubDrafts(t *testing.T, err error) *[]string {
-	origPub, origDel, origGrace, origRet := publish, deleteDrafts, hupGrace, returnViewers
-	origShow, origSucc, origMark, origList := showBead, successorOf, markClosing, listDrafts
+// stubDrafts seeds a per-test bdtest graph holding an open grilling bead for each of
+// creators, and fakes the non-bd seams a hitl-run touches. err fails the graph's
+// publish batch (FailOn Batch). The returned log records, in
+// order, the non-bd steps ("closing <socket> <pane>", "return <socket> <pane>"); what bd did is read off the graph. It shortens
+// hitl-run's hangup grace and records the Closing mark and the viewer return instead of
+// touching tmux.
+func stubDrafts(t *testing.T, err error, creators ...string) (*[]string, *bdtest.Fake) {
+	origGrace, origRet := hupGrace, returnViewers
+	origMark := markClosing
 	origEnd := endSession
 	t.Cleanup(func() {
-		publish, deleteDrafts, hupGrace, returnViewers = origPub, origDel, origGrace, origRet
-		showBead, successorOf, markClosing, listDrafts = origShow, origSucc, origMark, origList
+		hupGrace, returnViewers = origGrace, origRet
+		markClosing = origMark
 		endSession = origEnd
 	})
-	listDrafts = func(string) ([]bd.Bead, error) { return nil, nil }
-	swapSeam(t, &tieDrafts, func(string, ...contract.Kind) error { return nil })
-	swapSeam(t, &clearMetadata, func(string, string) error { return nil })
+	g := bdtest.New(t)
+	for _, id := range creators {
+		g.Seed(bd.Bead{ID: id, Kind: contract.KindGrilling, Status: "open"})
+	}
+	if err != nil {
+		g.FailOn("Batch", "*", err)
+	}
 	hupGrace = 50 * time.Millisecond
 	calls := &[]string{}
 	markClosing = func(tmuxEnv, pane string) { *calls = append(*calls, "closing "+tmuxEnv+" "+pane) }
 	returnViewers = func(tmuxEnv, pane string) { *calls = append(*calls, "return "+tmuxEnv+" "+pane) }
 	endSession = func(string, string) {} // never kill a real session; TestHitlRunEndsSessionOnCleanFinish records
-	showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Kind: contract.KindGrilling}, nil }
-	successorOf = func(string, contract.Kind) (string, bool, error) { return "", false, nil }
-	publish = func(creator string, edges []bd.Edge, closing *bd.Closing) ([]string, error) {
-		call := "publish " + creator
-		if closing != nil {
-			call += " close " + closing.ID
-		}
-		*calls = append(*calls, call)
-		if edges != nil {
-			t.Errorf("publish(%s) handed edges %v; the carry stays outside the batch", creator, edges)
-		}
-		return []string{"d1"}, err
+	return calls, g
+}
+
+// dropGraph seeds each id as a bead this process holds, so a drop's UnderClaim passes
+// (a nil Serializer would fail the fake) and its raise_merges clear finds the bead; the
+// raise_merges key is set so the clear's end state shows. A Draft d-<id> hangs off each.
+func dropGraph(t *testing.T, ids ...string) *bdtest.Fake {
+	t.Helper()
+	g := bdtest.New(t)
+	for _, id := range ids {
+		g.Seed(bdtest.Claimed(bd.Bead{ID: id, Kind: contract.KindSignal, Metadata: bd.Meta{luffy.RaiseMergesMeta: json.RawMessage(`[]`)}}),
+			bdtest.Draft(id, bd.Bead{ID: "d-" + id, Kind: contract.KindCritique}))
 	}
-	deleteDrafts = func(creator string) ([]string, []bd.BranchOutcome, error) {
-		*calls = append(*calls, "delete "+creator)
-		return []string{"d1"}, nil, err
+	return g
+}
+
+// branchOf makes every branch read as cut, so a deleted container Draft records a branch
+// outcome; it stays on mainline's wrong side ("has work"), so the outcome is a kept one.
+func branchOf(t *testing.T) {
+	swapSeam(t, &git.Head, func(string) (string, error) { return "abc", nil })
+}
+
+// dropped asserts id's Draft is gone and its raise_merges key cleared.
+func dropped(t *testing.T, g *bdtest.Fake, id string) {
+	t.Helper()
+	if _, err := g.Show("d-" + id); err == nil {
+		t.Errorf("Draft of %s survived the drop", id)
 	}
-	return calls
+	if _, ok := g.Bead(id).Metadata[luffy.RaiseMergesMeta]; ok {
+		t.Errorf("%s kept raise_merges after the drop", id)
+	}
 }
 
 // A clean hitl-run exit marks its session Closing, returns its viewers to their
@@ -202,28 +222,39 @@ func TestHitlRunPublishesDrafts(t *testing.T) {
 		rc     int
 		steps  []string
 		events []string
+		d1     string // the Draft's status once the run is over
 	}{
 		{"clean exit publishes then removes", func([]string, <-chan struct{}) error { return nil }, nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish grl.1", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, "open"},
 		{"non-zero keeps Drafts", func([]string, <-chan struct{}) error { return exec.Command("sh", "-c", "exit 3").Run() }, nil, 3,
-			nil, []string{"hitl.launched", "hitl.failed"}},
+			nil, []string{"hitl.launched", "hitl.failed"}, "deferred"},
 		{"failed publish keeps the tree", func([]string, <-chan struct{}) error { return nil }, errors.New("bd batch: locked"), 1,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish grl.1"}, []string{"hitl.launched", "draft.failed", "hitl.failed"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7"}, []string{"hitl.launched", "draft.failed", "hitl.failed"}, "deferred"},
 		{"hangup (drop) publishes nothing", func([]string, <-chan struct{}) error { return syscall.Kill(os.Getpid(), syscall.SIGHUP) }, nil, 0,
-			[]string{"remove"}, []string{"hitl.launched", "hitl.exited"}},
+			[]string{"remove"}, []string{"hitl.launched", "hitl.exited"}, "deferred"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capt := eventlogtest.Capture(t)
-			steps := stubDrafts(t, tc.pubErr)
+			steps, g := stubDrafts(t, tc.pubErr, "grl.1")
+			g.Seed(bdtest.Draft("grl.1", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", "%7")
 			runAgent = tc.agent
-			removeWorktree = func(string) error { *steps = append(*steps, "remove"); return nil }
+			removeWorktree = func(string) error {
+				*steps = append(*steps, "remove")
+				if tc.d1 == "open" && g.Bead("d1").Status != "open" {
+					t.Error("worktree removed before the Drafts were published")
+				}
+				return nil
+			}
 			if rc := HitlRun([]string{"--bead=grl.1", "--session=s", "--worktree=/tmp/mugicrew-wt-x/wt", argvArg(t, "claude")}, meter(t)); rc != tc.rc {
 				t.Errorf("rc = %d, want %d", rc, tc.rc)
 			}
 			if !slices.Equal(*steps, tc.steps) {
 				t.Errorf("steps = %q, want %q", *steps, tc.steps)
+			}
+			if d := g.Bead("d1"); d.Status != tc.d1 || d.HasLabel("drafted-by:grl.1") != (tc.d1 == "deferred") {
+				t.Errorf("d1 = %s %v, want %s (drafted-by kept only while deferred)", d.Status, d.Labels, tc.d1)
 			}
 			evs := *capt
 			if got := eventlogtest.Names(evs); !slices.Equal(got, tc.events) {
@@ -243,8 +274,8 @@ func TestHitlRunPublishesDrafts(t *testing.T) {
 // recorded; a failed publish, settle or teardown, a drop, a non-zero exit and an
 // empty pane kill nothing. A failed kill is TestHitlRunSurvivesKillError's.
 func TestHitlRunEndsSessionOnCleanFinish(t *testing.T) {
-	origRun, origRemove, origEnd, origRelease := runAgent, removeWorktree, endSession, releaseClaim
-	defer func() { runAgent, removeWorktree, endSession, releaseClaim = origRun, origRemove, origEnd, origRelease }()
+	origRun, origRemove, origEnd := runAgent, removeWorktree, endSession
+	defer func() { runAgent, removeWorktree, endSession = origRun, origRemove, origEnd }()
 	ok := func([]string, <-chan struct{}) error { return nil }
 	for _, tc := range []struct {
 		name      string
@@ -266,15 +297,15 @@ func TestHitlRunEndsSessionOnCleanFinish(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capt := eventlogtest.Capture(t)
-			stubDrafts(t, tc.pubErr)
+			_, g := stubDrafts(t, tc.pubErr)
+			g.Seed(bdtest.Claimed(bd.Bead{ID: "grl.1", Kind: contract.KindGrilling}), bdtest.Draft("grl.1", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
+			if tc.settleErr != nil {
+				g.FailOn("Unclaim", "grl.1", tc.settleErr)
+			}
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", tc.pane)
 			runAgent = tc.agent
 			removeWorktree = func(string) error { return tc.removeErr }
-			showBead = func(id string) (bd.Bead, error) {
-				return bd.Bead{ID: id, Kind: contract.KindGrilling, Status: "in_progress"}, nil
-			}
-			releaseClaim = func(string) error { return tc.settleErr }
 			var ended []string
 			endSession = func(tmuxEnv, pane string) {
 				ended = append(ended, tmuxEnv+" "+pane+" after "+eventlogtest.Names(*capt)[len(*capt)-1])
@@ -301,7 +332,8 @@ func TestHitlRunSurvivesKillError(t *testing.T) {
 	defer func() { runAgent, removeWorktree = origRun, origRemove }()
 	capt := eventlogtest.Capture(t)
 	origEnd := endSession
-	stubDrafts(t, nil)
+	_, g := stubDrafts(t, nil, "grl.1")
+	g.Seed(bdtest.Draft("grl.1", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
 	endSession = origEnd // the real kill, aimed at a socket that does not exist
 	t.Setenv("TMUX", filepath.Join(t.TempDir(), "no-such-socket")+",1,2")
 	t.Setenv("TMUX_PANE", "%7")
@@ -339,32 +371,33 @@ func TestHitlRunClosesChartedSignalOnPublish(t *testing.T) {
 		rc      int
 		steps   []string
 		events  []string
+		closed  string // the Signal's close reason; "" when it stays open
 	}{
 		{"Signal with a Chart closes", contract.KindSignal, contract.KindChart, nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish sig close sig", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, "charted: sig.succ"},
 		{"Signal with a Spec closes", contract.KindSignal, contract.KindSpec, nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish sig close sig", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, "specced: sig.succ"},
 		{"Signal with an Initiative closes", contract.KindSignal, contract.KindInitiative, nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish sig close sig", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, "initiative: sig.succ"},
 		{"undecided Signal closes nothing", contract.KindSignal, "", nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish sig", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, ""},
 		{"grilling bead closes nothing", contract.KindGrilling, contract.KindChart, nil, 0,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish sig", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7", "remove"}, []string{"hitl.launched", "draft.published", "hitl.exited"}, ""},
 		{"failed lookup keeps the session", contract.KindSignal, contract.KindChart, errors.New("bd: locked"), 1,
-			[]string{"closing /s,1,2 %7", "return /s,1,2 %7"}, []string{"hitl.launched", "draft.failed", "hitl.failed"}},
+			[]string{"closing /s,1,2 %7", "return /s,1,2 %7"}, []string{"hitl.launched", "draft.failed", "hitl.failed"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capt := eventlogtest.Capture(t)
-			steps := stubDrafts(t, nil)
+			steps, g := stubDrafts(t, nil)
+			g.Seed(bd.Bead{ID: "sig", Kind: tc.kind, Status: "open"}, bdtest.Draft("sig", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
+			if tc.succ != "" {
+				g.Seed(bd.Bead{ID: "sig.succ", Kind: tc.succ, Status: "open", CausedBy: "sig"})
+			}
+			if tc.readErr != nil {
+				g.FailOn("Edges", "sig", tc.readErr)
+			}
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", "%7")
-			showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Kind: tc.kind}, nil }
-			successorOf = func(id string, want contract.Kind) (string, bool, error) {
-				if tc.readErr != nil {
-					return "", false, tc.readErr
-				}
-				return id + ".succ", want == tc.succ, nil
-			}
 			runAgent = func([]string, <-chan struct{}) error { return nil }
 			removeWorktree = func(string) error { *steps = append(*steps, "remove"); return nil }
 			if rc := HitlRun([]string{"--bead=sig", "--session=s", "--worktree=/tmp/mugicrew-wt-x/wt", argvArg(t, "claude")}, meter(t)); rc != tc.rc {
@@ -376,6 +409,9 @@ func TestHitlRunClosesChartedSignalOnPublish(t *testing.T) {
 			if got := eventlogtest.Names(*capt); !slices.Equal(got, tc.events) {
 				t.Errorf("events = %v, want %v", got, tc.events)
 			}
+			if sig := g.Bead("sig"); tc.closed == "" && sig.Status == "closed" || tc.closed != "" && (sig.Status != "closed" || sig.CloseReason != tc.closed) {
+				t.Errorf("Signal = %s %q, want close reason %q", sig.Status, sig.CloseReason, tc.closed)
+			}
 		})
 	}
 }
@@ -385,10 +421,8 @@ func TestHitlRunClosesChartedSignalOnPublish(t *testing.T) {
 // (fog seeded); otherwise it leaves it for settle to release back to the Inbox
 // (Spec mc-r832 D8, FR 15–17). A failed graph read fails the publish.
 func TestHitlRunClosesSurveyOnPublish(t *testing.T) {
-	origRun, origRelease, origDelete, origUpdate := runAgent, releaseClaim, deleteBranch, updateBead
-	defer func() {
-		runAgent, releaseClaim, deleteBranch, updateBead = origRun, origRelease, origDelete, origUpdate
-	}()
+	origRun, origDelete := runAgent, deleteBranch
+	defer func() { runAgent, deleteBranch = origRun, origDelete }()
 	pre := []string{"closing /s,1,2 %7", "return /s,1,2 %7"}
 	for _, tc := range []struct {
 		name    string
@@ -397,52 +431,33 @@ func TestHitlRunClosesSurveyOnPublish(t *testing.T) {
 		parents []string // the Survey's Drafts' parents
 		readErr error
 		rc      int
-		steps   []string
-		reason  string // the Survey's close reason, "" when it is not closed
+		steps   []string // the non-bd log
+		status  string   // the Survey's status afterwards
+		reason  string   // the Survey's close reason, "" when it is not closed
+		notes   bool     // the Survey's notes record the unstamp
+		stamped bool     // the Chart still carries chart:defogged
 	}{
-		{"pushed-back Chart closes the Survey", "closed", nil, nil, nil, 0, append(slices.Clip(pre), "publish s1 close s1", "delete chart/ch1"), "pushed back: ch1"},
-		{"seeded fog closes the Survey", "open", nil, []string{"", "ch1"}, nil, 0, append(slices.Clip(pre), "publish s1 close s1"), "seeded: ch1"},
-		{"open Chart, stamped, no fog", "open", []string{contract.LabelDefogged}, []string{"", "other"}, nil, 0, append(slices.Clip(pre), "publish s1 close s1"), "defogged: ch1"},
-		{"stamped, fog Drafted", "open", []string{contract.LabelDefogged}, []string{"", "ch1"}, nil, 0,
-			append(slices.Clip(pre), "notes s1 stamp removed at settle: fog seeded", "unstamp ch1", "publish s1 close s1"), "seeded: ch1"},
-		{"no fog leaves the Survey for settle", "open", nil, []string{"", "other"}, nil, 0, append(slices.Clip(pre), "publish s1", "release s1"), ""},
-		{"failed Chart read keeps the session", "open", nil, nil, errors.New("bd: locked"), 1, pre, ""},
+		{"pushed-back Chart closes the Survey", "closed", nil, nil, nil, 0, append(slices.Clip(pre), "delete chart/ch1"), "closed", "pushed back: ch1", false, false},
+		{"seeded fog closes the Survey", "open", nil, []string{"", "ch1"}, nil, 0, pre, "closed", "seeded: ch1", false, false},
+		{"open Chart, stamped, no fog", "open", []string{contract.LabelDefogged}, []string{"", "other"}, nil, 0, pre, "closed", "defogged: ch1", false, true},
+		{"stamped, fog Drafted", "open", []string{contract.LabelDefogged}, []string{"", "ch1"}, nil, 0, pre, "closed", "seeded: ch1", true, false},
+		{"no fog leaves the Survey for settle", "open", nil, []string{"", "other"}, nil, 0, pre, "open", "", false, false},
+		{"failed Chart read keeps the session", "open", nil, nil, errors.New("bd: locked"), 1, pre, "in_progress", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eventlogtest.Capture(t)
-			steps := stubDrafts(t, nil)
+			steps, g := stubDrafts(t, nil)
+			g.Seed(bdtest.Claimed(bd.Bead{ID: "s1", Kind: contract.KindSurvey, Parent: "ch1"}),
+				bd.Bead{ID: "ch1", Kind: contract.KindChart, Status: tc.chart, Labels: tc.labels})
+			for i, p := range tc.parents {
+				g.Seed(bdtest.Draft("s1", bd.Bead{ID: fmt.Sprintf("d%d", i), Kind: contract.KindResearch, Parent: p}))
+			}
+			if tc.readErr != nil {
+				g.FailOn("Show", "ch1", tc.readErr)
+			}
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", "%7")
-			status, pub, reason := "in_progress", publish, ""
-			publish = func(creator string, edges []bd.Edge, closing *bd.Closing) ([]string, error) {
-				if closing != nil {
-					status, reason = "closed", closing.Reason
-				}
-				return pub(creator, edges, closing)
-			}
-			showBead = func(id string) (bd.Bead, error) {
-				if id == "ch1" {
-					return bd.Bead{ID: id, Kind: contract.KindChart, Status: tc.chart, Labels: tc.labels}, tc.readErr
-				}
-				return bd.Bead{ID: id, Kind: contract.KindSurvey, Status: status, Parent: "ch1"}, nil
-			}
-			listDrafts = func(string) ([]bd.Bead, error) {
-				var ds []bd.Bead
-				for _, p := range tc.parents {
-					ds = append(ds, bd.Bead{Parent: p})
-				}
-				return ds, nil
-			}
-			releaseClaim = func(id string) error { *steps = append(*steps, "release "+id); return nil }
 			deleteBranch = func(name string) error { *steps = append(*steps, "delete "+name); return nil }
-			updateBead = func(id string, args []string) error {
-				if args[0] == "--remove-label" {
-					*steps = append(*steps, "unstamp "+id)
-				} else {
-					*steps = append(*steps, "notes "+id+" "+strings.TrimSpace(args[1]))
-				}
-				return nil
-			}
 			runAgent = func([]string, <-chan struct{}) error { return nil }
 			if rc := HitlRun([]string{"--bead=s1", "--session=s", argvArg(t, "claude")}, meter(t)); rc != tc.rc {
 				t.Errorf("rc = %d, want %d", rc, tc.rc)
@@ -450,8 +465,27 @@ func TestHitlRunClosesSurveyOnPublish(t *testing.T) {
 			if !slices.Equal(*steps, tc.steps) {
 				t.Errorf("steps = %q, want %q", *steps, tc.steps)
 			}
-			if reason != tc.reason {
-				t.Errorf("close reason = %q, want %q", reason, tc.reason)
+			s1, ch := g.Bead("s1"), g.Bead("ch1")
+			if s1.Status != tc.status || s1.CloseReason != tc.reason {
+				t.Errorf("Survey = %s %q, want %s %q", s1.Status, s1.CloseReason, tc.status, tc.reason)
+			}
+			if got := bd.HasBodyLine(s1.Notes, "stamp removed at settle: fog seeded"); got != tc.notes {
+				t.Errorf("Survey notes %q: unstamp line = %v, want %v", s1.Notes, got, tc.notes)
+			}
+			if ch.HasLabel(contract.LabelDefogged) != tc.stamped && tc.readErr == nil {
+				t.Errorf("Chart labels %v: chart:defogged = %v, want %v", ch.Labels, !tc.stamped, tc.stamped)
+			}
+			if s1.Status == "open" && s1.Assignee != "" {
+				t.Errorf("released Survey still assigned to %q", s1.Assignee)
+			}
+			if tc.notes { // the notes go first: the stamp is what a retry reads
+				calls := g.Calls()
+				n := slices.IndexFunc(calls, func(c string) bool { return c == "AppendNotes s1" })
+				u := slices.IndexFunc(calls, func(c string) bool { return c == "RemoveLabel ch1" })
+				b := slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, "Batch") })
+				if n < 0 || u < n || b < u {
+					t.Errorf("calls = %q, want notes, then unstamp, then the publish batch", calls)
+				}
 			}
 		})
 	}
@@ -460,46 +494,31 @@ func TestHitlRunClosesSurveyOnPublish(t *testing.T) {
 // A retry after a failed unstamp converges: the stamp is still there, the notes
 // line already written is not repeated, and the unstamp lands (Spec mc-65hpp FR 16).
 func TestSurveyDoneRetryConverges(t *testing.T) {
-	origShow, origList, origUpdate := showBead, listDrafts, updateBead
-	defer func() { showBead, listDrafts, updateBead = origShow, origList, origUpdate }()
 	const line = "stamp removed at settle: fog seeded"
-	stamped, notes, failUnstamp := true, "", true
-	var steps []string
-	showBead = func(id string) (bd.Bead, error) {
-		b := bd.Bead{ID: id, Kind: contract.KindChart, Status: "open"}
-		if stamped {
-			b.Labels = []string{contract.LabelDefogged}
-		}
-		return b, nil
-	}
-	listDrafts = func(string) ([]bd.Bead, error) { return []bd.Bead{{Parent: "ch1"}}, nil }
-	swapSeam(t, &tieDrafts, func(string, ...contract.Kind) error { return nil })
-	updateBead = func(id string, args []string) error {
-		if args[0] == "--remove-label" {
-			if failUnstamp {
-				return errors.New("bd: locked")
-			}
-			stamped = false
-			steps = append(steps, "unstamp")
-			return nil
-		}
-		notes = args[1]
-		steps = append(steps, "notes")
-		return nil
-	}
-	if _, _, err := surveyDone(bd.Bead{ID: "s1", Parent: "ch1", Notes: notes}); err == nil {
+	g := bdtest.New(t,
+		bd.Bead{ID: "ch1", Kind: contract.KindChart, Status: "open", Labels: []string{contract.LabelDefogged}},
+		bdtest.Claimed(bd.Bead{ID: "s1", Kind: contract.KindSurvey, Parent: "ch1"}),
+		bdtest.Draft("s1", bd.Bead{ID: "d1", Kind: contract.KindResearch, Parent: "ch1"}))
+	g.FailOn("RemoveLabel", "ch1", errors.New("bd: locked"))
+	if _, _, err := surveyDone(g.Bead("s1")); err == nil {
 		t.Fatal("first attempt: want the unstamp's error")
 	}
-	failUnstamp = false
-	done, reason, err := surveyDone(bd.Bead{ID: "s1", Parent: "ch1", Notes: notes})
+	g.Heal("RemoveLabel", "ch1")
+	done, reason, err := surveyDone(g.Bead("s1")) // the retry reads the Survey afresh, notes and all
 	if err != nil || !done || reason != "seeded: ch1" {
 		t.Fatalf("retry = %v, %q, %v; want true, \"seeded: ch1\", nil", done, reason, err)
 	}
-	if want := []string{"notes", "unstamp"}; !slices.Equal(steps, want) {
-		t.Errorf("steps = %q, want %q", steps, want)
+	calls := g.Calls()
+	notes := slices.IndexFunc(calls, func(c string) bool { return c == "AppendNotes s1" })
+	unstamp := slices.IndexFunc(calls, func(c string) bool { return c == "RemoveLabel ch1" })
+	if notes < 0 || unstamp < notes {
+		t.Errorf("calls = %q, want the notes line before the unstamp", calls)
 	}
-	if !bd.HasBodyLine(notes, line) || stamped {
-		t.Errorf("notes %q, stamped %v: want the line recorded and the stamp gone", notes, stamped)
+	if n := strings.Count(g.Bead("s1").Notes, line); n != 1 {
+		t.Errorf("notes %q hold the line %d times, want once", g.Bead("s1").Notes, n)
+	}
+	if g.Bead("ch1").HasLabel(contract.LabelDefogged) {
+		t.Error("the stamp is still on the Chart after the retry")
 	}
 }
 
@@ -511,7 +530,7 @@ func TestSurveyDoneRetryConverges(t *testing.T) {
 func TestHitlRunSettlesChartOnCleanExit(t *testing.T) {
 	origRun, origRemove := runAgent, removeWorktree
 	defer func() { runAgent, removeWorktree = origRun, origRemove }()
-	pub := []string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish s1 close s1"}
+	pub := []string{"closing /s,1,2 %7", "return /s,1,2 %7"}
 	for _, tc := range []struct {
 		name  string
 		chart string // the parent Chart's status
@@ -521,25 +540,21 @@ func TestHitlRunSettlesChartOnCleanExit(t *testing.T) {
 	}{
 		{"Chart closed without a Spec loses its branch", "closed", false, false, append(slices.Clip(pub), "delete chart/ch1")},
 		{"Chart closed with a Spec keeps its branch", "closed", true, false, pub},
-		{"open Chart keeps its branch", "open", false, false, []string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish s1"}},
+		{"open Chart keeps its branch", "open", false, false, pub},
 		{"closed Chart on the Survey's effort tree loses it after the backstop", "closed", false, true,
 			append(slices.Clip(pub), "integrate", "remove", "delete effort/s1", "delete chart/ch1")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eventlogtest.Capture(t)
-			steps := stubDrafts(t, nil)
-			stubBackstop(t, steps, 0, false, "closed", "open", "")
+			steps, g := stubDrafts(t, nil)
+			stubBackstop(t, g, steps, 0, false, "")
+			g.Seed(bdtest.Claimed(bd.Bead{ID: "s1", Kind: contract.KindSurvey, Parent: "ch1"}),
+				bd.Bead{ID: "ch1", Kind: contract.KindChart, Status: tc.chart})
+			if tc.spec {
+				g.Seed(bd.Bead{ID: "ch1.spec", Kind: contract.KindSpec, Status: "open", CausedBy: "ch1"})
+			}
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", "%7")
-			showBead = func(id string) (bd.Bead, error) {
-				if id == "ch1" {
-					return bd.Bead{ID: id, Kind: contract.KindChart, Status: tc.chart}, nil
-				}
-				return bd.Bead{ID: id, Kind: contract.KindSurvey, Status: "closed", Parent: "ch1"}, nil
-			}
-			successorOf = func(id string, want contract.Kind) (string, bool, error) {
-				return id + ".succ", tc.spec && id == "ch1" && want == contract.KindSpec, nil
-			}
 			deleteBranch = func(name string) error { *steps = append(*steps, "delete "+name); return nil }
 			runAgent = func([]string, <-chan struct{}) error { return nil }
 			removeWorktree = func(string) error { *steps = append(*steps, "remove"); return nil }
@@ -566,50 +581,54 @@ func TestHitlRunSettlesChartOnCleanExit(t *testing.T) {
 // closed one deletes nothing here (Spec mc-r832 D9). A non-clean exit or a drop's
 // hangup releases nothing (FR 9–10); a failed release fails the session (FR 11).
 func TestHitlRunSettlesOnCleanExit(t *testing.T) {
-	origRun, origRemove, origRelease := runAgent, removeWorktree, releaseClaim
-	defer func() { runAgent, removeWorktree, releaseClaim = origRun, origRemove, origRelease }()
-	pub := []string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish c1"}
+	origRun, origRemove := runAgent, removeWorktree
+	defer func() { runAgent, removeWorktree = origRun, origRemove }()
+	pub := []string{"closing /s,1,2 %7", "return /s,1,2 %7"}
 	for _, tc := range []struct {
-		name   string
-		kind   contract.Kind
-		status string
-		spec   bool  // a caused-by Spec succeeds the bead
-		tree   bool  // the session runs on its effort tree
-		relErr error // the release's failure
-		rc     int   // the agent's exit; -1 is a drop's hangup
-		want   int   // HitlRun's exit
-		steps  []string
+		name    string
+		kind    contract.Kind
+		status  string
+		spec    bool  // a caused-by Spec succeeds the bead
+		tree    bool  // the session runs on its effort tree
+		relErr  error // the release's failure
+		rc      int   // the agent's exit; -1 is a drop's hangup
+		want    int   // HitlRun's exit
+		steps   []string
+		unclaim bool // the claim is released
 	}{
-		{"closed Chart deletes nothing", contract.KindChart, "closed", false, false, nil, 0, 0, pub},
-		{"in_progress Signal is released", contract.KindSignal, "in_progress", false, false, nil, 0, 0, append(slices.Clip(pub), "release c1")},
-		{"in_progress grilling bead is released", contract.KindGrilling, "in_progress", false, false, nil, 0, 0, append(slices.Clip(pub), "release c1")},
-		{"closed Signal is not released", contract.KindSignal, "closed", false, false, nil, 0, 0, pub},
-		{"closed grilling bead keeps its chart", contract.KindGrilling, "closed", false, false, nil, 0, 0, pub},
-		{"in_progress Errand keeps its claim", contract.KindErrand, "in_progress", false, false, nil, 0, 0, pub},
-		{"in_progress Surgery keeps its claim", contract.KindSurgery, "in_progress", false, false, nil, 0, 0, pub},
-		{"in_progress Discussion keeps its claim", contract.KindDiscussion, "in_progress", false, false, nil, 0, 0, pub},
-		{"in_progress Checkup keeps its claim", contract.KindCheckup, "in_progress", false, false, nil, 0, 0, pub},
-		{"closed Checkup publishes and returns", contract.KindCheckup, "closed", false, false, nil, 0, 0, pub},
-		{"closed Discussion publishes and returns", contract.KindDiscussion, "closed", false, false, nil, 0, 0, pub},
+		{"closed Chart deletes nothing", contract.KindChart, "closed", false, false, nil, 0, 0, pub, false},
+		{"in_progress Signal is released", contract.KindSignal, "in_progress", false, false, nil, 0, 0, pub, true},
+		{"in_progress grilling bead is released", contract.KindGrilling, "in_progress", false, false, nil, 0, 0, pub, true},
+		{"closed Signal is not released", contract.KindSignal, "closed", false, false, nil, 0, 0, pub, false},
+		{"closed grilling bead keeps its chart", contract.KindGrilling, "closed", false, false, nil, 0, 0, pub, false},
+		{"in_progress Errand keeps its claim", contract.KindErrand, "in_progress", false, false, nil, 0, 0, pub, false},
+		{"in_progress Surgery keeps its claim", contract.KindSurgery, "in_progress", false, false, nil, 0, 0, pub, false},
+		{"in_progress Discussion keeps its claim", contract.KindDiscussion, "in_progress", false, false, nil, 0, 0, pub, false},
+		{"in_progress Checkup keeps its claim", contract.KindCheckup, "in_progress", false, false, nil, 0, 0, pub, false},
+		{"closed Checkup publishes and returns", contract.KindCheckup, "closed", false, false, nil, 0, 0, pub, false},
+		{"closed Discussion publishes and returns", contract.KindDiscussion, "closed", false, false, nil, 0, 0, pub, false},
 		{"in_progress Initiative is released", contract.KindInitiative, "in_progress", false, false, nil, 0, 0,
-			append(slices.Clip(pub), "release c1")},
+			pub, true},
 		{"failed release fails the session", contract.KindSignal, "in_progress", false, false, errors.New("bd: locked"), 0, 1,
-			append(slices.Clip(pub), "release c1")},
-		{"non-clean exit does nothing", contract.KindChart, "closed", false, false, nil, 3, 3, nil},
-		{"non-clean exit keeps a Signal's claim", contract.KindSignal, "in_progress", false, false, nil, 3, 3, nil},
-		{"hangup (drop) keeps a Signal's claim", contract.KindSignal, "in_progress", false, false, nil, -1, 0, nil},
+			pub, true},
+		{"non-clean exit does nothing", contract.KindChart, "closed", false, false, nil, 3, 3, nil, false},
+		{"non-clean exit keeps a Signal's claim", contract.KindSignal, "in_progress", false, false, nil, 3, 3, nil, false},
+		{"hangup (drop) keeps a Signal's claim", contract.KindSignal, "in_progress", false, false, nil, -1, 0, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eventlogtest.Capture(t)
-			steps := stubDrafts(t, nil)
-			stubBackstop(t, steps, 0, false, tc.status, "open", "")
+			steps, g := stubDrafts(t, nil)
+			stubBackstop(t, g, steps, 0, false, "")
+			c1 := bd.Bead{ID: "c1", Kind: tc.kind, Status: tc.status}
+			if tc.status == "in_progress" {
+				c1 = bdtest.Claimed(c1)
+			}
+			g.Seed(c1)
+			if tc.relErr != nil {
+				g.FailOn("Unclaim", "c1", tc.relErr)
+			}
 			t.Setenv("TMUX", "/s,1,2")
 			t.Setenv("TMUX_PANE", "%7")
-			showBead = func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Kind: tc.kind, Status: tc.status}, nil }
-			successorOf = func(id string, want contract.Kind) (string, bool, error) {
-				return id + ".succ", tc.spec && want == contract.KindSpec, nil
-			}
-			releaseClaim = func(id string) error { *steps = append(*steps, "release "+id); return tc.relErr }
 			deleteBranch = func(name string) error { *steps = append(*steps, "delete "+name); return nil }
 			runAgent = func([]string, <-chan struct{}) error {
 				switch tc.rc {
@@ -631,6 +650,12 @@ func TestHitlRunSettlesOnCleanExit(t *testing.T) {
 			if !slices.Equal(*steps, tc.steps) {
 				t.Errorf("steps = %q, want %q", *steps, tc.steps)
 			}
+			if tried := slices.Contains(g.Calls(), "Unclaim c1"); tried != tc.unclaim {
+				t.Errorf("release attempted = %v, want %v", tried, tc.unclaim)
+			}
+			if got := g.Bead("c1"); tc.unclaim && tc.relErr == nil && (got.Status != "open" || got.Assignee != "") {
+				t.Errorf("c1 = %s %q, want released", got.Status, got.Assignee)
+			}
 		})
 	}
 }
@@ -640,7 +665,7 @@ func TestHitlRunSettlesOnCleanExit(t *testing.T) {
 func TestHitlRunRealAgent(t *testing.T) {
 	origRemove := removeWorktree
 	defer func() { removeWorktree = origRemove }()
-	stubDrafts(t, nil)
+	stubDrafts(t, nil, "g")
 	for _, tc := range []struct {
 		script  string
 		rc      int
@@ -875,10 +900,11 @@ func assertEnvArg(t *testing.T, args []string) {
 	}
 }
 
-// writeEnvFile hands the launcher's env (minus TMUX/TMUX_PANE) to the pane's
-// hitl-run through a 0600 file under $XDG_RUNTIME_DIR; hitl-run applies it over
-// the stale server env (keeping tmux's TERM) and deletes it, and a missing file
-// fails the session instead of falling through (FR5).
+// writeEnvFile hands the launcher's env (minus TMUX, TMUX_PANE and the
+// launcher-only variables) to the pane's hitl-run through a 0600 file under
+// $XDG_RUNTIME_DIR; hitl-run applies it over the stale server env (keeping
+// tmux's TERM) and deletes it, and a missing file fails the session instead of
+// falling through (FR5).
 func TestEnvFileHandoff(t *testing.T) {
 	saved := os.Environ()
 	t.Cleanup(func() {
@@ -890,8 +916,7 @@ func TestEnvFileHandoff(t *testing.T) {
 	})
 	origRun := runAgent
 	defer func() { runAgent = origRun }()
-	stubDrafts(t, nil)
-	publish = func(string, []bd.Edge, *bd.Closing) ([]string, error) { return nil, nil } // no Drafts: nothing recorded
+	stubDrafts(t, nil, "g") // no Drafts: nothing recorded
 	capt := eventlogtest.Capture(t)
 	os.Setenv("TMUX_PANE", "") // no viewers to return on the test's own tmux; Cleanup restores
 
@@ -908,8 +933,17 @@ func TestEnvFileHandoff(t *testing.T) {
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 || filepath.Dir(path) != run {
 		t.Fatalf("env file %s: %v %v, want 0600 under %s", path, fi, err, run)
 	}
-	if b, _ := os.ReadFile(path); strings.Contains(string(b), "TMUX") {
-		t.Errorf("env file carries TMUX: %q", b)
+	// Entry by entry, by key equality: an unrelated variable whose name merely
+	// contains "TMUX" is fine. Report keys only, never a value or the file.
+	b, _ := os.ReadFile(path)
+	var bad []string
+	for _, kv := range strings.Split(string(b), "\x00") {
+		if k, _, _ := strings.Cut(kv, "="); k == "TMUX" || k == "TMUX_PANE" {
+			bad = append(bad, k)
+		}
+	}
+	if len(bad) > 0 {
+		t.Errorf("env file carries %s", strings.Join(bad, ", "))
 	}
 
 	// The pane: the server's stale env, tmux's TERM, the file's path.
@@ -963,7 +997,7 @@ func argvArg(t *testing.T, argv ...string) string {
 func TestArgvFileRoundTrip(t *testing.T) {
 	origRun := runAgent
 	defer func() { runAgent = origRun }()
-	stubDrafts(t, nil)
+	stubDrafts(t, nil, "g")
 	prompt := strings.Repeat("line \"one\"\n'two' ünï 日本語\n", 1500)
 	want := []string{"claude", "--settings", `{"a":"b"}`, prompt, "end;"}
 	run := t.TempDir()
@@ -1126,7 +1160,9 @@ func TestStartDeletesGoneSessionDrafts(t *testing.T) {
 	stubServer(t)
 	run := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", run)
-	calls := stubDrafts(t, errors.New("bd: locked"))
+	stubDrafts(t, nil)
+	g := dropGraph(t, "ws-sig")
+	g.FailOn("Delete", "*", errors.New("bd: locked"))
 	origRoot := git.RepoRoot
 	defer func() { git.RepoRoot = origRoot }()
 	git.RepoRoot = func() (string, error) { return "/repo/root", nil } // a Signal leaf runs from the root; no checkout needed
@@ -1135,8 +1171,8 @@ func TestStartDeletesGoneSessionDrafts(t *testing.T) {
 	if err == nil || err.Error() != "bd: locked" {
 		t.Fatalf("err = %v, want the delete's error, before any tmux", err)
 	}
-	if !slices.Equal(*calls, []string{"delete ws-sig"}) {
-		t.Errorf("calls = %q, want [delete ws-sig]", *calls)
+	if _, err := g.Show("d-ws-sig"); err != nil {
+		t.Errorf("a failed delete lost the Draft: %v", err)
 	}
 	if got := eventlogtest.Names(*capt); !slices.Equal(got, []string{"draft.failed"}) {
 		t.Errorf("events = %v, want [draft.failed]", got)
@@ -1284,11 +1320,17 @@ func TestMarkClosingRealTmux(t *testing.T) {
 	if !closing() {
 		t.Fatal("marked session does not read Closing")
 	}
+	if err := runTmux(sock, []string{"set-option", "-t", "=mc-c:", "@grace", "1760000000"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := runTmux(sock, unmarkArgs("mc-c")[1:]); err != nil {
 		t.Fatal(err)
 	}
 	if closing() {
 		t.Error("unmarked session still reads Closing")
+	}
+	if dl, _ := readGrace(sock, strings.TrimSpace(string(pane))); !dl.IsZero() {
+		t.Errorf("unmarked session still has @grace %v, want none", dl)
 	}
 }
 
@@ -1302,8 +1344,7 @@ func TestResume(t *testing.T) {
 	runAgent = func([]string, <-chan struct{}) error { return nil }
 	removed := ""
 	removeWorktree = func(wt string) error { removed = wt; return nil }
-	stubDrafts(t, nil)
-	publish = func(string, []bd.Edge, *bd.Closing) ([]string, error) { return nil, nil }
+	stubDrafts(t, nil, "g")
 	t.Setenv("TMUX_PANE", "") // no viewers to return on the test's own tmux
 	capt := eventlogtest.Capture(t)
 	if rc := HitlRun([]string{"--resume", "--bead=g", "--session=s1", "--worktree=/wt", argvArg(t, "claude", "--resume", "s1")}, meter(t)); rc != 0 {
@@ -1371,40 +1412,45 @@ func TestDropOrder(t *testing.T) {
 	stubServer(t)
 	var steps []string
 	var killErr error
-	killSession = func(_ string, args []string) error {
-		steps = append(steps, strings.Join(args, " "))
-		return killErr
-	}
 	gitRemoveWorktree = func(wt string) error { steps = append(steps, "remove "+wt); return nil }
-	var delErr error
-	stubDrafts(t, nil)
-	deleteDrafts = func(c string) ([]string, []bd.BranchOutcome, error) {
-		steps = append(steps, "delete-drafts "+c)
-		return nil, nil, delErr
+	g := dropGraph(t, "mc-a.2", "g")
+	// the kill-session stub reads the graph at its call, so the non-bd log proves the
+	// Drafts were still there when the session was killed and gone after
+	killSession = func(_ string, args []string) error {
+		_, err := g.Show("d-mc-a.2")
+		steps = append(steps, strings.Join(args, " ")+fmt.Sprintf(" drafts-alive=%v", err == nil))
+		return killErr
 	}
 
 	if err := Drop(bd.Bead{ID: "mc-a.2"}, Info{Worktree: "/wt"}); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"kill-session -t =mc-a_2", "delete-drafts mc-a.2", "remove /wt"}; !slices.Equal(steps, want) {
+	if want := []string{"kill-session -t =mc-a_2 drafts-alive=true", "remove /wt"}; !slices.Equal(steps, want) {
 		t.Errorf("steps = %q, want %q", steps, want)
 	}
+	dropped(t, g, "mc-a.2")
 
 	steps, killErr = nil, errors.New("no session")
-	if err := Drop(bd.Bead{ID: "g"}, Info{Worktree: "/wt"}); err == nil || !slices.Equal(steps, []string{"kill-session -t =g"}) {
+	if err := Drop(bd.Bead{ID: "g"}, Info{Worktree: "/wt"}); err == nil || len(steps) != 1 {
 		t.Errorf("a failed kill must remove nothing: err=%v steps=%q", err, steps)
+	}
+	if _, err := g.Show("d-g"); err != nil {
+		t.Errorf("a failed kill dropped the Drafts: %v", err)
 	}
 
 	steps, killErr = nil, nil
-	if err := Drop(bd.Bead{ID: "g"}, Info{}); err != nil || !slices.Equal(steps, []string{"kill-session -t =g", "delete-drafts g"}) {
+	if err := Drop(bd.Bead{ID: "g"}, Info{}); err != nil || len(steps) != 1 {
 		t.Errorf("repo-root leaf has no tree to remove: err=%v steps=%q", err, steps)
 	}
+	dropped(t, g, "g")
 
 	// A failed Draft delete still removes the tree: the session is gone, so a
 	// retried drop couldn't kill it again.
-	steps, delErr = nil, errors.New("bd: locked")
+	g.Seed(bdtest.Draft("g", bd.Bead{ID: "d-g", Kind: contract.KindCritique}))
+	g.FailOn("Delete", "*", errors.New("bd: locked"))
+	steps = nil
 	capt := eventlogtest.Capture(t)
-	if err := Drop(bd.Bead{ID: "g", Parent: "ch"}, Info{Worktree: "/wt"}); err == nil || !slices.Equal(steps, []string{"kill-session -t =g", "delete-drafts g", "remove /wt"}) {
+	if err := Drop(bd.Bead{ID: "g", Parent: "ch"}, Info{Worktree: "/wt"}); err == nil || !slices.Equal(steps, []string{"kill-session -t =g drafts-alive=false", "remove /wt"}) {
 		t.Errorf("failed delete: err=%v steps=%q", err, steps)
 	}
 	if got := eventlogtest.Names(*capt); !slices.Equal(got, []string{"draft.failed"}) {
@@ -1423,6 +1469,7 @@ func TestDropTreeAlreadyGone(t *testing.T) {
 	defer func() { killSession, gitRemoveWorktree = origKill, origRemove }()
 	stubServer(t)
 	stubDrafts(t, nil)
+	dropGraph(t, "g")
 	killSession = func(string, []string) error { return nil }
 	gitRemoveWorktree = func(string) error { return errors.New("not a working tree") }
 	if err := Drop(bd.Bead{ID: "g"}, Info{Worktree: t.TempDir() + "/gone"}); err != nil {
@@ -1543,11 +1590,11 @@ func assertBar(t *testing.T, args []string, left string) {
 }
 
 // assertUnmarks checks a spawn or respawn argv unsets the session's waiting bit,
-// Closing mark and Auto-exit deadline (ADR 0111: spawn and respawn start
-// disarmed), each as its own ;-chained command on session mc-a_2.
+// Closing mark, Auto-exit deadline and grace deadline (ADR 0111, ADR 0447 §3:
+// spawn and respawn start disarmed, with no deadline), each as its own ;-chained command on session mc-a_2.
 func assertUnmarks(t *testing.T, args []string) {
 	t.Helper()
-	for _, opt := range []string{"@waiting", "@closing", "@autofinish"} {
+	for _, opt := range []string{"@waiting", "@closing", "@autofinish", "@grace"} {
 		if !strings.Contains(" "+strings.Join(args, " ")+" ", " ; set-option -u -t =mc-a_2: "+opt+" ") {
 			t.Errorf("argv does not unset %s:\n%s", opt, strings.Join(args, " "))
 		}
@@ -1633,14 +1680,13 @@ func TestReturnArgs(t *testing.T) {
 // draft.deleted, on the bead's attrs.
 func TestDropDraftsRecordsBranches(t *testing.T) {
 	stubDrafts(t, nil)
-	deleteDrafts = func(string) ([]string, []bd.BranchOutcome, error) {
-		return []string{"mc-c"}, []bd.BranchOutcome{{Branch: "chart/mc-c"}}, nil
-	}
+	branchOf(t)
+	dropGraph(t, "mc-s").Seed(bdtest.Draft("mc-s", bd.Bead{ID: "mc-c", Kind: contract.KindChart}))
 	capt := eventlogtest.Capture(t)
-	if err := DropDrafts(bd.Bead{ID: "mc-s", Kind: contract.KindSignal}); err != nil {
+	if err := DropDrafts(bd.Bead{ID: "mc-s", Kind: contract.KindSignal}, bd.UnderClaim("mc-s")); err != nil {
 		t.Fatal(err)
 	}
-	if got := eventlogtest.Names(*capt); !slices.Equal(got, []string{"draft.deleted", "branch.deleted"}) {
+	if got := eventlogtest.Names(*capt); !slices.Equal(got, []string{"draft.deleted", "branch.kept"}) {
 		t.Fatalf("events = %v", got)
 	}
 	if a := (*capt)[1].Attrs; a["branch"] != "chart/mc-c" || a["bead"] != "mc-s" {
@@ -1651,11 +1697,10 @@ func TestDropDraftsRecordsBranches(t *testing.T) {
 // DropDraftsWith carries its extra attrs on draft.deleted and the branch events.
 func TestDropDraftsWithAddsAttrs(t *testing.T) {
 	stubDrafts(t, nil)
-	deleteDrafts = func(string) ([]string, []bd.BranchOutcome, error) {
-		return []string{"mc-c"}, []bd.BranchOutcome{{Branch: "chart/mc-c"}}, nil
-	}
+	branchOf(t)
+	dropGraph(t, "mc-s").Seed(bdtest.Draft("mc-s", bd.Bead{ID: "mc-c", Kind: contract.KindChart}))
 	capt := eventlogtest.Capture(t)
-	if err := DropDraftsWith(bd.Bead{ID: "mc-s", Kind: contract.KindSignal}, "target", "mc-t"); err != nil {
+	if err := DropDraftsWith(bd.Bead{ID: "mc-s", Kind: contract.KindSignal}, bd.UnderClaim("mc-s"), "target", "mc-t"); err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range *capt {
@@ -1673,8 +1718,8 @@ func TestDropDraftsWithAddsAttrs(t *testing.T) {
 // leaf, released first as still in_progress; a land step's detached tree never
 // integrates; a failed run keeps all.
 func TestHitlRunBackstopsEffortTree(t *testing.T) {
-	origRun, origRemove, origRelease := runAgent, removeWorktree, releaseClaim
-	defer func() { runAgent, removeWorktree, releaseClaim = origRun, origRemove, origRelease }()
+	origRun, origRemove := runAgent, removeWorktree
+	defer func() { runAgent, removeWorktree = origRun, origRemove }()
 	for _, tc := range []struct {
 		name  string
 		kind  contract.Kind
@@ -1686,28 +1731,25 @@ func TestHitlRunBackstopsEffortTree(t *testing.T) {
 		want           []string
 	}{
 		{"integrated", contract.KindSurgery, func([]string, <-chan struct{}) error { return nil }, 0, 0, false, false,
-			[]string{"publish sg", "integrate", "remove", "delete effort/sg"}},
+			[]string{"integrate", "remove", "delete effort/sg"}},
 		{"conflict keeps tree and branch", contract.KindSurgery, func([]string, <-chan struct{}) error { return nil }, 2, 0, true, true,
-			[]string{"publish sg", "integrate", "abort /tmp/mugicrew-wt-x/wt", "pause sg integrate-conflict"}},
+			[]string{"integrate", "abort /tmp/mugicrew-wt-x/wt"}},
 		{"transient keeps the branch", contract.KindSurgery, func([]string, <-chan struct{}) error { return nil }, 1, 0, false, true,
-			[]string{"publish sg", "integrate", "abort /tmp/mugicrew-wt-x/wt", "remove"}},
+			[]string{"integrate", "abort /tmp/mugicrew-wt-x/wt", "remove"}},
 		{"grilling integrates onto its chart", contract.KindGrilling, func([]string, <-chan struct{}) error { return nil }, 0, 0, false, false,
-			[]string{"publish sg", "release sg", "integrate", "remove", "delete effort/sg"}},
+			[]string{"integrate", "remove", "delete effort/sg"}},
 		{"land step's detached tree never integrates", contract.KindCheckpoint, func([]string, <-chan struct{}) error { return nil }, 0, 0, false, false,
-			[]string{"publish sg", "release sg", "remove"}},
+			[]string{"remove"}},
 		{"failed run keeps everything", contract.KindSurgery, func([]string, <-chan struct{}) error { return exec.Command("sh", "-c", "exit 3").Run() }, 0, 3, false, false,
 			nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evs := eventlogtest.Capture(t)
-			steps := stubDrafts(t, nil)
+			steps, g := stubDrafts(t, nil)
+			g.Seed(bdtest.Claimed(bd.Bead{ID: "sg", Kind: tc.kind, Parent: "cp"}))
 			returnViewers, markClosing = func(string, string) {}, func(string, string) {}
 			var did []string
-			stubBackstop(t, &did, tc.exit, tc.exit == 2, "in_progress", "open", "")
-			showBead = func(id string) (bd.Bead, error) {
-				return bd.Bead{ID: id, Kind: tc.kind, Status: "in_progress", Parent: "cp"}, nil
-			}
-			releaseClaim = func(id string) error { *steps = append(*steps, "release "+id); return nil }
+			stubBackstop(t, g, &did, tc.exit, tc.exit == 2, "")
 			runAgent = tc.agent
 			removeWorktree = func(string) error { did = append(did, "remove"); return nil }
 			if rc := HitlRun([]string{"--bead=sg", "--worktree=/tmp/mugicrew-wt-x/wt", argvArg(t, "claude")}, meter(t)); rc != tc.rc {
@@ -1715,6 +1757,13 @@ func TestHitlRunBackstopsEffortTree(t *testing.T) {
 			}
 			if got := append(slices.Clone(*steps), did...); !slices.Equal(got, tc.want) {
 				t.Errorf("steps = %q, want %q", got, tc.want)
+			}
+			released := tc.rc == 0 && (tc.kind == contract.KindGrilling || tc.kind == contract.KindCheckpoint)
+			if sg := g.Bead("sg"); (sg.Status == "open") != released {
+				t.Errorf("sg = %s, want released = %v", sg.Status, released)
+			}
+			if p := g.Bead("sg").HasLabel("paused:" + bd.PausedIntegrateConflict); p != (tc.exit == 2) {
+				t.Errorf("paused:integrate-conflict = %v, want %v", p, tc.exit == 2)
 			}
 			for _, e := range *evs {
 				if e.Name == "hitl.exited" && ((e.Attrs["stranded"] == true) != tc.stranded || (e.Attrs["kept"] == true) != tc.kept) {
@@ -1733,6 +1782,7 @@ func TestDropKeepsEffortBranch(t *testing.T) {
 	defer func() { killSession = origKill }()
 	stubServer(t)
 	stubDrafts(t, nil)
+	dropGraph(t, "sg", "sg2", "cf")
 	killSession = func(string, []string) error { return nil }
 	repo, wt := t.TempDir(), t.TempDir()+"/wt"
 	t.Chdir(repo)
@@ -2072,21 +2122,25 @@ func TestHitlRunDiscussionPublishesInitiativeDraft(t *testing.T) {
 	origRun := runAgent
 	defer func() { runAgent = origRun }()
 	eventlogtest.Capture(t)
-	steps := stubDrafts(t, nil)
-	stubBackstop(t, steps, 0, false, "in_progress", "open", "")
+	steps, g := stubDrafts(t, nil)
+	stubBackstop(t, g, steps, 0, false, "")
+	g.Seed(bdtest.Claimed(bd.Bead{ID: "c1", Kind: contract.KindDiscussion}),
+		bdtest.Draft("c1", bd.Bead{ID: "ini", Kind: contract.KindInitiative}), bdtest.Draft("c1", bd.Bead{ID: "sig", Kind: contract.KindSignal}))
 	t.Setenv("TMUX", "/s,1,2")
 	t.Setenv("TMUX_PANE", "%7")
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindDiscussion, Status: "in_progress"}, nil
-	}
-	listDrafts = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ini", Kind: contract.KindInitiative, Status: "deferred"}, {ID: "sig", Kind: contract.KindSignal, Status: "deferred"}}, nil
-	}
 	runAgent = func([]string, <-chan struct{}) error { return nil }
 	if rc := HitlRun([]string{"--bead=c1", "--session=s", argvArg(t, "claude")}, meter(t)); rc != 0 {
 		t.Fatalf("rc = %d", rc)
 	}
-	if want := []string{"closing /s,1,2 %7", "return /s,1,2 %7", "publish c1"}; !slices.Equal(*steps, want) {
+	if want := []string{"closing /s,1,2 %7", "return /s,1,2 %7"}; !slices.Equal(*steps, want) {
 		t.Errorf("steps = %q, want %q", *steps, want)
+	}
+	for _, id := range []string{"ini", "sig"} {
+		if d := g.Bead(id); d.Status != "open" {
+			t.Errorf("Draft %s is %s, want published", id, d.Status)
+		}
+	}
+	if c := g.Bead("c1"); c.Status != "in_progress" {
+		t.Errorf("Discussion is %s, want it left claimed and unclosed", c.Status)
 	}
 }

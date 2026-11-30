@@ -54,8 +54,15 @@ var _ contract.Crewmate = Jinbe{}
 // neighborhood (the loop hands only ID+Kind) and lands the Checkpoint or reverts
 // the Rollback's target — no harness call, both are pure Go. An unowned kind is a
 // loud error, mirroring Franky.Run.
+//
+// It runs under the dispatched bead's claim, which serializes the spawns and writes it names
+// (bd.UnderClaim). A hand-run mugicrew reconcile from a human shell holds no claim and is
+// outside that contract: it neither refuses nor claims, so an operator repair is never
+// blocked. The dispatch child of a Checkpoint or Landing runs the same verb under its
+// parent's claim and stays inside it (ADR 0423, mugicrew-hand-run-verbs-and-the-initiative-
+// ref-race…, §1).
 func (Jinbe) Run(_ contract.Ctx, bead contract.Bead) error {
-	b, err := showBead(bead.ID)
+	b, err := bd.Show(bead.ID)
 	if err != nil {
 		return err
 	}
@@ -79,24 +86,15 @@ func (Jinbe) Launch(_ contract.Ctx, bead contract.Bead) (contract.LaunchCommand,
 	return nil, fmt.Errorf("jinbe.Launch: kind %q is AFK (checkpoint land / rollback), not launchable — dispatched via Run", bead.Kind)
 }
 
-// Seams over the bd/git legs reconcileCheckpoint and reconcileRollback drive, so the approvedAtHead gate,
+// Seams over the git legs reconcileCheckpoint and reconcileRollback drive, so the approvedAtHead gate,
 // the land-trailer idempotency roll-forward, and the conflict-raise path are testable
 // with no live bd/git (mirrors franky/usopp's var seam). These alias the real package
 // funcs; the jinbe test swaps them.
 var (
-	showBead             = bd.Show
-	jiraKey              = bd.JiraKeyOf
-	closeBead            = bd.Close
-	forceClose           = bd.ForceClose
-	updateBody           = bd.Update
-	spawnChild           = bd.SpawnChildIfAbsent
-	spawnSignal          = bd.SpawnOffshootSignalIfAbsent
-	closedChildrenOfKind = bd.ClosedChildrenOfKindBeads
-	landBranch           = git.Land
-	landStrategy         = resolveLandStrategy
-	composeLanding       = git.Compose
-	openCritiques        = func(id string) ([]bd.Bead, error) { return bd.OpenChildrenOfKindBeads(id, contract.KindCritique) }
-	gateSpec             = func() cfglayer.GateSpec {
+	landBranch     = git.Land
+	landStrategy   = resolveLandStrategy
+	composeLanding = git.Compose
+	gateSpec       = func() cfglayer.GateSpec {
 		root, err := git.RepoRoot()
 		if err != nil {
 			return cfglayer.GateSpec{}
@@ -116,10 +114,9 @@ var (
 	contextGateSpec = cfglayer.ResolveContextGate
 	repoDirOf       = contexts.RepoDirOf
 	liveRepos       = contexts.Repos
-	strategyFor     = git.LandStrategyFor
 	pinnedGitlab    = git.Repo.PinnedGitlab
 	sameBaseLand    = git.LandSameBase
-	landingsOf      = bd.LandingsOf
+	pushLand        = git.LandPush
 	landedBase      = git.LandedBase
 	landedTip       = git.Repo.LandedTip
 	projectOf       = git.Repo.ForgeProject
@@ -133,11 +130,12 @@ var (
 	forgeTarget    = forge.TargetOf
 	forgeSource    = forge.SourceOf
 	fetchForge     = git.Repo.FetchMainline
+	fetchPush      = func(r git.Repo) (string, error) { return r.FetchMainlineFor(git.LandStrategyPush) }
 	approvedAtHead = git.ApprovedAtHead
 	branchHead     = git.Head
 	isAncestor     = git.IsAncestor
-	rollbackTarget = bd.RollbackTarget
 	revertCommit   = git.Revert
+	revertPushLeg  = git.RevertPush // the push strategy's revert (ADR 0456 §1.2)
 	revertOnto     = git.RevertOnto
 	pushRevertMR   = func(r git.Repo, id, trailer, pin string) (*git.LandPending, error) {
 		return r.PushRevertMR(id, trailer, pin)
@@ -145,27 +143,16 @@ var (
 	firstParent     = git.FirstParentOnMain
 	forgeCloseMR    = forge.CloseMR
 	forgeFindOpenMR = forge.FindOpenMR
-	specOf          = bd.SpecOf
-	spawnSuccessor  = bd.SpawnSuccessorIfAbsent
-	successorOf     = bd.SuccessorOf
 	cutBranch       = git.CutBranch
 	reapply         = git.Reapply
-	buildChildren   = bd.BuildChildren
 	probeBase       = git.Repo.ResolveProbeBase
 	probeConflict   = git.Repo.ProbeConflict
 	verifyRenumber  = git.Repo.VerifyRenumber
 	sequenceRules   = git.SequenceRules
 	repoHead        = func(r git.Repo) func(string) (string, error) { return r.Head }
-	reviewDue       = func(id string, atHead func(string, string) bool) (bool, error) { return bd.ReviewDue(id, nil, atHead) }
-	membersDrained  = func(id string) (bool, error) { return bd.MembersDrained(id, nil) }
-	openBlockers    = bd.OpenBlockers
-	openPivots      = bd.OpenPivots
-	initiativeOf    = bd.InitiativeOf
+	effortRefs      = git.EffortRefs // the git read of effort refs the drain and review gates take, so they never read the worktree's refs under a test
 	postLandClashes = git.PostLandClashesAt
 	commitEmpty     = git.IsEmptyCommit
-	mergeShaOf      = bd.MergeShaOf
-	subtreeIDs      = bd.SubtreeIDs
-	causedBy        = bd.CausedBy
 )
 
 // Seams of the Forge Review arm (forgereview.go) and the close leg (threads.go).
@@ -184,12 +171,26 @@ var (
 	}
 	newestByTrailer = git.Repo.NewestByTrailer
 	hasBranch       = git.Repo.HasBranch
-	childrenOfKind  = bd.ChildrenOfKind
-	supersede       = bd.Supersede
-	blockedOn       = bd.GateTargets // the beads a bead blocks (blocks edges up)
-	addBlocks       = bd.Blocks
 	clock           = time.Now
 )
+
+// reviewDue is bd.ReviewDue over the effort refs effortRefs reads.
+func reviewDue(id string, atHead func(string, string) bool) (bool, error) {
+	efforts, err := effortRefs()
+	if err != nil {
+		return false, err
+	}
+	return bd.ReviewDue(id, efforts, atHead)
+}
+
+// membersDrained is bd.MembersDrained over the effort refs effortRefs reads.
+func membersDrained(id string) (bool, error) {
+	efforts, err := effortRefs()
+	if err != nil {
+		return false, err
+	}
+	return bd.MembersDrained(id, efforts)
+}
 
 // checkpointBranch is the branch a Checkpoint lands from (ADR 0010 §3: checkpoint/<id>)
 // and checkpointTrailer the land trailer its squash commit carries (ADR 0010 §2:
@@ -218,6 +219,13 @@ func checkpointTrailer(id string) string { return git.TrailerFor(string(contract
 //  3. Spawn the Landing (SpawnChildIfAbsent: one open at a time), in succession to
 //     the at-head Approval and carrying its pin, and leave the Checkpoint open. The
 //     Landing lands it (reconcileLanding) and the next pass closes it (step 1).
+//
+// It runs under the Checkpoint's claim: every spawn it makes (the Landing, the Review,
+// the Conflict, the carried Approval, the Remnant) names bd.UnderClaim(<the Checkpoint>)
+// as container, predecessor or creator. The foreign-land hold Errand is filed through
+// bd.HoldForeign under the land lock instead (ADR 0450, mugicrew-the-foreign-land-hold-
+// errand-guard…). A hand-run mugicrew
+// reconcile holds no claim and is outside that contract (see Jinbe.Run).
 func reconcileCheckpoint(cp bd.Bead) error {
 	if sha, landed, err := contexts.Landed(cp, checkpointTrailer(cp.ID), landedBase); err != nil {
 		if foreign := (*git.ForeignLanding)(nil); errors.As(err, &foreign) {
@@ -237,15 +245,16 @@ func reconcileCheckpoint(cp bd.Bead) error {
 	if drained, err := membersDrained(cp.ID); err != nil || !drained {
 		return err
 	}
-	if held, err := openBlockers(cp.ID); err != nil || len(held) > 0 {
+	if held, err := bd.OpenBlockers(cp.ID); err != nil || len(held) > 0 {
 		return err
 	}
 	pin, _ := git.ParseCommit(approval.Description)
-	_, _, err = spawnChild(cp.ID, bd.Successor{
+	_, _, err = bd.SpawnChildIfAbsent(cp.ID, bd.Successor{
 		Kind:        contract.KindLanding,
 		Title:       cp.Title,
 		Description: git.CommitPin(pin),
 		CausedBy:    approval.ID,
+		Serializer:  bd.UnderClaim(cp.ID),
 	})
 	return err
 }
@@ -258,7 +267,7 @@ func reconcileCheckpoint(cp bd.Bead) error {
 // itself, force-closed over any open blocker — always the Landing first (ADR 0145 §3),
 // so a container never closes over an open Landing.
 func closeLanded(container bd.Bead, branch, sha string) error {
-	landings, err := landingsOf(container.ID)
+	landings, err := bd.LandingsOf(container.ID)
 	if err != nil {
 		return err
 	}
@@ -279,11 +288,11 @@ func closeLanded(container bd.Bead, branch, sha string) error {
 				}
 			}
 			if err := finalCloseOut(l, container, branch, sha, lg); err != nil {
-				return holdRateLimited(evBead, "land.rate_limited", err, lg.attrs)
+				return holdRateLimitedWith(writeUnclosedSharedMarker, evBead, "land.rate_limited", err, lg.attrs)
 			}
 		}
 		err = closeLandedMR(evBead, branch, lg) // before any bead closes, so a failure retries
-		if herr := holdRateLimited(evBead, "land.rate_limited", err, lg.attrs); err != nil {
+		if herr := holdRateLimitedWith(writeUnclosedSharedMarker, evBead, "land.rate_limited", err, lg.attrs); err != nil {
 			// a held 429 returns nil before anything closes; the next tick retries (ADR 0185 §8)
 			return herr
 		}
@@ -295,11 +304,11 @@ func closeLanded(container bd.Bead, branch, sha string) error {
 				return err
 			}
 		}
-		if err = fileRemnant(container, branch, sha, l, hasLanding, lg); err != nil {
+		if err = fileRemnant(container, branch, sha, l, hasLanding, container.ID, lg); err != nil {
 			return err
 		}
 	}
-	if err := bd.CloseLandings(landings, sha, closeBead); err != nil {
+	if err := bd.CloseLandings(landings, sha, bd.Close); err != nil {
 		return err
 	}
 	if err := closeWaitingApprovals(container.ID); err != nil {
@@ -313,7 +322,7 @@ func closeLanded(container bd.Bead, branch, sha string) error {
 	}
 	// a landed container closes over any open blocker: a Remnant's running children
 	// and pivot, or a Hold Errand whose guide session is live
-	return forceClose(container.ID, bd.LandedReason+" "+sha)
+	return bd.ForceClose(container.ID, bd.LandedReason+" "+sha)
 }
 
 // mintRenumber files the renumber Checkpoint when container, landed at sha on the
@@ -321,6 +330,12 @@ func closeLanded(container bd.Bead, branch, sha string) error {
 // earlier side files nothing. Run before the container closes, so a closed landed
 // container implies its check ran.
 func mintRenumber(container bd.Bead, sha string) error {
+	return mintRenumberUnder(container, sha, container.ID)
+}
+
+// mintRenumberUnder is mintRenumber with its spawns serialized by the claim on claimID: the
+// dispatched bead's, which is the Landing's when its leg mints for a landed Chart.
+func mintRenumberUnder(container bd.Bead, sha, claimID string) error {
 	merge, err := mergeBehindEmptyLand(container, sha)
 	if err != nil {
 		return err
@@ -329,9 +344,11 @@ func mintRenumber(container bd.Bead, sha string) error {
 	if err != nil {
 		return err
 	}
+	claim := bd.UnderClaim(claimID)
 	_, err = nami.MintRenumber(container, sha, clashes, nami.RenumberSeams{
-		SpawnSuccessor: spawnSuccessor, CutBranch: cutBranch, BuildChildren: buildChildren,
-		SpawnBuild: spawnChild, InitiativeOf: initiativeOf, SubtreeIDs: subtreeIDs, CausedBy: causedBy,
+		SpawnSuccessor: nami.UnderClaim(claim, bd.SpawnSuccessorIfAbsent),
+		CutBranch:      cutBranch, BuildChildren: bd.BuildChildren,
+		SpawnBuild: nami.UnderClaim(claim, bd.SpawnChildIfAbsent), InitiativeOf: bd.InitiativeOf, SubtreeIDs: bd.SubtreeIDs, CausedBy: bd.CausedBy,
 	})
 	return err
 }
@@ -345,7 +362,7 @@ func mergeBehindEmptyLand(container bd.Bead, sha string) (string, error) {
 	if err != nil || !empty {
 		return "", err
 	}
-	merge, why, err := mergeShaOf(container.ID)
+	merge, why, err := bd.MergeShaOf(container.ID)
 	if err != nil {
 		return "", err
 	}
@@ -375,9 +392,80 @@ func mergeBehindEmptyLand(container bd.Bead, sha string) (string, error) {
 // A Forge 429 anywhere in the attempt (the MR read, the write leg, the pipeline retry,
 // jobs or trace reads) leaves the Landing open and is logged once per Landing, not
 // returned each tick (Spec FR 35).
+//
+// Claim contract: the dispatched Landing's claim serializes the spawns only it makes (the
+// trailerless hold Errand, the Conflicts and the gate Critiques), as creator
+// (bd.UnderClaim(<the Landing>)). The foreign-land hold Errand is filed through
+// bd.HoldForeign under the land lock instead (ADR 0450, mugicrew-the-foreign-land-hold-
+// errand-guard…). The bodies a landed container and its open
+// Landing both write (the container's Anchor: pin, the stale-pin offshoot Signal's guard)
+// run under the land lock instead, through editShared and bd.SpawnOffshootSignalLocked, taken only after
+// lg.land and the other git operations have returned. The Landing's own body (its MR: and
+// MR link: lines, MR status:, Checked:, Retried:, Held: and Rate limited:) and an MR Watch's
+// body the Landing writes (MR link:, the MR facts) take the same route, and cp's MR Watch is
+// spawned inside the land lock under its token. A hand-run mugicrew reconcile on a
+// Landing holds no claim and is outside the contract (ADR 0423, mugicrew-hand-run-verbs-
+// and-the-initiative-ref-race…, §1).
 func reconcileLanding(l bd.Bead) error {
 	nested, err := reconcileLandingOnce(l)
-	return holdRateLimited(l, "land.rate_limited", err, nested)
+	if err, handled := holdNoAnswer(l, err, nested); handled {
+		return err
+	}
+	return holdRateLimitedWith(writeUnclosedSharedMarker, l, "land.rate_limited", err, nested)
+}
+
+// landsThroughGate is whether a land strategy lands through the gated sequence: local and push.
+// gitlab lands through its MR, so a new strategy falls out of both until it is placed here.
+func landsThroughGate(name string) bool {
+	return name == git.LandStrategyLocal || name == git.LandStrategyPush
+}
+
+// holdNoAnswer is the push strategy's wait (ADR 0456 §2): a remote that gives no answer at the
+// tick's fetch or at the push, or a push killed at its deadline (unknown), leaves the Landing
+// open and returns nil, so it retries every tick and never feeds the failing pause. It logs one
+// land.no_answer per wait, deduped by the Landing's No answer: line, which the first tick that
+// gets any answer drops. handled is false when err is not a push no-answer (err is then the
+// caller's to return, the line already dropped); git's stderr is never parsed.
+func holdNoAnswer(l bd.Bead, err error, nested []any) (_ error, handled bool) {
+	return holdNoAnswerWith(writeUnclosedSharedMarker, l, err, nested)
+}
+
+// isPushNoAnswer reports whether err is a push's no-answer or killed-unknown outcome.
+func isPushNoAnswer(err error) bool {
+	var na *git.RemoteNoAnswer
+	var unk *git.PushUnknown
+	return errors.As(err, &na) || errors.As(err, &unk)
+}
+
+// holdNoAnswerWith is holdNoAnswer writing its marker through write: a Landing's multi-writer
+// body takes writeUnclosedSharedMarker, a Rollback's own body its claim's writeMarker.
+func holdNoAnswerWith(write func(bd.Bead, func(string) string), l bd.Bead, err error, nested []any) (_ error, handled bool) {
+	logged := bd.HasBodyLine(l.Description, noAnswerLine)
+	var attrs []any
+	var na *git.RemoteNoAnswer
+	var unk *git.PushUnknown
+	switch {
+	case errors.As(err, &na):
+		attrs = []any{"remote", na.Remote, "stage", na.Stage, "stderr", na.Stderr, "killed", false}
+	case errors.As(err, &unk):
+		attrs = []any{"remote", unk.Remote, "stage", git.StagePush, "stderr", unk.Stderr, "killed", true}
+	}
+	if attrs != nil {
+		if name, _, serr := landStrategy(); serr != nil || name != git.LandStrategyPush {
+			attrs = nil // gitlab's fetch keeps its ordinary land.failed
+		}
+	}
+	if attrs == nil {
+		if logged {
+			write(l, func(body string) string { return bd.RemoveBodyLine(body, noAnswerPrefix) })
+		}
+		return err, false
+	}
+	if !logged {
+		slog.Warn("land.no_answer", append(append(eventlog.BeadAttrs(l), attrs...), nested...)...)
+		write(l, func(body string) string { return setBodyLine(body, noAnswerPrefix, noAnswerLine) })
+	}
+	return nil, true
 }
 
 // holdRateLimited returns err unless it is a Forge 429, which it logs once per bead
@@ -385,11 +473,17 @@ func reconcileLanding(l bd.Bead) error {
 // "Once" is the bead's Rate limited: line, set on the first 429 and dropped by the first
 // outcome that isn't one, so it holds across ticks' processes. nested is the
 // context/repo/into attrs the attempt resolved (Spec FR 30), nil for a Workspace one (FR 33).
-func holdRateLimited(b bd.Bead, event string, err error, nested []any) error {
+func holdRateLimited(b bd.Bead, ser bd.Serializer, event string, err error, nested []any) error {
+	return holdRateLimitedWith(func(b bd.Bead, edit func(string) string) { writeMarker(b, ser, edit) }, b, event, err, nested)
+}
+
+// holdRateLimitedWith is holdRateLimited writing its marker through write: writeMarker for a
+// bead one handler writes, writeSharedMarker for a multi-writer body.
+func holdRateLimitedWith(write func(bd.Bead, func(string) string), b bd.Bead, event string, err error, nested []any) error {
 	logged := bd.HasBodyLine(b.Description, rateLimitedLine)
 	if !errors.Is(err, forge.ErrRateLimited) {
 		if logged {
-			writeMarker(b, func(body string) string { return bd.RemoveBodyLine(body, rateLimitedPrefix) })
+			write(b, func(body string) string { return bd.RemoveBodyLine(body, rateLimitedPrefix) })
 		}
 		return err
 	}
@@ -398,7 +492,7 @@ func holdRateLimited(b bd.Bead, event string, err error, nested []any) error {
 	}
 	attrs := append(eventlog.BeadAttrs(b), "mr", git.RecordedMR(b.Description))
 	slog.Warn(event, append(attrs, nested...)...)
-	writeMarker(b, func(body string) string { return setBodyLine(body, rateLimitedPrefix, rateLimitedLine) })
+	write(b, func(body string) string { return setBodyLine(body, rateLimitedPrefix, rateLimitedLine) })
 	return nil
 }
 
@@ -407,14 +501,44 @@ func holdRateLimited(b bd.Bead, event string, err error, nested []any) error {
 const (
 	rateLimitedPrefix = "Rate limited: "
 	rateLimitedLine   = "Rate limited: logged"
+	noAnswerPrefix    = bd.NoAnswerPrefix
+	noAnswerLine      = bd.NoAnswerLine
 	strandedPrefix    = "Stranded: "
 	strandedLine      = "Stranded: logged"
 )
 
 // writeMarker applies edit to b's current body, not the tick-start copy earlier arms may
 // have made stale. A failed read or write only warns: the next tick logs again and retries.
-func writeMarker(b bd.Bead, edit func(body string) string) {
-	if err := bd.EditBody(showBead, updateBody, b.ID, edit); err != nil {
+//
+// A Rollback passes UnderClaim(<itself>), its body's one writer: the re-read
+// writes nothing once the Rollback is closed, so a cleanup after its close leaves the body
+// as the pass closed it (ADR 0430, mugicrew-jinbe-s-multi-writer-bodies-take-the-land-lock…, §2).
+func writeMarker(b bd.Bead, ser bd.Serializer, edit func(body string) string) {
+	if err := editMarker(b.ID, ser, edit); err != nil {
+		slog.Warn("land.dedup_write_failed", append(eventlog.BeadAttrs(b), "err", err)...)
+	}
+}
+
+// editMarker is writeMarker's read-then-write: a Show and a SetDescription under ser that
+// skips a closed bead and an edit that changes nothing.
+func editMarker(id string, ser bd.Serializer, edit func(body string) string) error {
+	cur, err := bd.Show(id)
+	if err != nil || !cur.Unclosed() {
+		return err
+	}
+	next := edit(cur.Description)
+	if next == cur.Description {
+		return nil
+	}
+	return bd.SetDescription(id, next, ser)
+}
+
+// writeSharedMarker is writeMarker for a multi-writer body (the container's): the edit runs
+// through editShared, under the land lock. The Landing's and an MR Watch's bodies go through
+// writeUnclosedSharedMarker instead. A failed lock, read
+// or write only warns, as writeMarker's does.
+func writeSharedMarker(b bd.Bead, edit func(body string) string) {
+	if _, err := editShared(b.ID, changed(edit)); err != nil {
 		slog.Warn("land.dedup_write_failed", append(eventlog.BeadAttrs(b), "err", err)...)
 	}
 }
@@ -424,7 +548,7 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 	if !l.Open() {
 		return nil, nil
 	}
-	cp, err := showBead(l.Parent)
+	cp, err := bd.Show(l.Parent)
 	if err != nil {
 		return nested, err
 	}
@@ -441,9 +565,14 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 		return nested, err
 	}
 	nested = lg.attrs
-	var base string // the fetched Forge mainline, gitlab only
-	if name == git.LandStrategyGitlab {
+	var base string // the fetched mainline, gitlab and push (local fetches nothing)
+	switch name {
+	case git.LandStrategyGitlab:
 		if base, err = fetchForge(lg.repo); err != nil {
+			return nested, err
+		}
+	case git.LandStrategyPush: // helper-free: the user's own git config is the credential
+		if base, err = fetchPush(lg.repo); err != nil {
 			return nested, err
 		}
 	}
@@ -468,23 +597,23 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 		// squash or a Land MR GitLab cannot merge (ADR 0358); one with any commit ahead
 		// lands through the trailer squash / its MR below. The pin is written first, then
 		// the stale MR closes, then the Landing, so a partial failure retries cleanly.
-		tip := base // the fetched Forge mainline under gitlab
+		tip := base // the fetched mainline under gitlab and push
 		if name == git.LandStrategyLocal {
 			if tip, err = probeBase(lg.repo); err != nil {
 				return nested, err
 			}
 		}
 		if contexts.AncestorIn(lg.repo, isAncestor)(pin, tip) {
-			if err := setLine(&cp, "Anchor:", git.AnchorPin(tip)); err != nil {
+			if err := setLineShared(&cp, "Anchor:", git.AnchorPin(tip)); err != nil {
 				return nested, err
 			}
-			if name == git.LandStrategyLocal {
+			if landsThroughGate(name) { // local and push record the pin land; push pushes nothing
 				eventlog.RecordLand(l, branch, tip, nil, lg.attrs...)
 			}
 			return nested, pinLandedClose(l, branch, tip, name, lg)
 		}
 	}
-	key, err := jiraKey(cp) // computed per Landing, never stored
+	key, err := bd.JiraKeyOf(cp) // computed per Landing, never stored
 	if err != nil {
 		return nested, err
 	}
@@ -513,18 +642,18 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 			body = contract.ChartSummary(cp.Description)
 		}
 	}
-	if name == git.LandStrategyLocal { // gitlab overwrites strategy with pinnedGitlab below
-		if strategy, err = strategyFor(name, lg.tree, subject, body); err != nil {
-			return nested, err
-		}
-	}
 	if name == git.LandStrategyGitlab {
 		if done, err := mirrorMR(l, cp, branch, trailer, lg, base); done || err != nil {
 			return nested, err
 		}
 	}
-	if cp.Kind == contract.KindCheckpoint && name == git.LandStrategyLocal {
-		return nested, gatedLand(l, cp, branch, trailer, pin, body, subject, lg)
+	if landsThroughGate(name) { // local and push: a Checkpoint's and a Chart's land alike (ADR 0443)
+		write, freshen := lg.sameBase, func() error { return nil }
+		if name == git.LandStrategyPush {
+			write = lg.push
+			freshen = func() error { _, err := fetchPush(lg.repo); return err }
+		}
+		return nested, gatedLand(l, cp, branch, trailer, pin, body, subject, lg, write, freshen)
 	}
 	if name == git.LandStrategyGitlab {
 		// push and stamp the Landing's pin, not whatever the branch is by the lock (FR 9)
@@ -548,11 +677,15 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 	return nested, landed(l, cp, sha, err, lg)
 }
 
-// landedClose closes a Landing whose trailer is on mainline at sha; under gitlab a
-// Chart's stale-pin squash also files its offshoot Signal first.
+// landedClose closes a Landing whose trailer is on mainline at sha. Under gitlab a
+// Workspace Chart first mints its Renumber Checkpoint and files its Remnant of any work
+// the early merge stranded (ADR 0434), before the Landing closes landed:, so an error in
+// either leaves it open to retry; a nested Chart keeps its stale-pin offshoot Signal,
+// and a Checkpoint's strand check is closeLanded's Remnant.
 func landedClose(l, cp bd.Bead, branch, sha, strategy string, lg legs) error {
 	if strategy == git.LandStrategyGitlab {
-		if cp.Kind != contract.KindCheckpoint || lg.repo != "" { // a Workspace Checkpoint's strand check is closeLanded's Remnant; a nested one has none
+		chart := cp.Kind == contract.KindChart
+		if lg.repo != "" || !chart && cp.Kind != contract.KindCheckpoint {
 			if err := flagStalePin(l, cp, branch, sha, lg); err != nil {
 				return err
 			}
@@ -564,6 +697,14 @@ func landedClose(l, cp bd.Bead, branch, sha, strategy string, lg legs) error {
 			return err
 		}
 		landOutcome(lg, l, eventlog.LandLanded, git.RecordedMR(l.Description), "sha", sha)
+		if chart && lg.repo == "" {
+			if err := mintRenumberUnder(cp, sha, l.ID); err != nil {
+				return err
+			}
+			if err := fileRemnant(cp, branch, sha, l, true, l.ID, lg); err != nil {
+				return err
+			}
+		}
 	}
 	return closeIfOpen(l, landedReason+" "+sha)
 }
@@ -609,7 +750,7 @@ func closeLandedMRNoted(b bd.Bead, branch string, lg legs, note string) error {
 // pruneClosed drops the entries of m, keyed by bead id, whose bead is no longer open.
 func pruneClosed(m *sync.Map) {
 	m.Range(func(k, _ any) bool {
-		if b, err := showBead(k.(string)); err == nil && !b.Open() {
+		if b, err := bd.Show(k.(string)); err == nil && !b.Open() {
 			m.Delete(k)
 		}
 		return true
@@ -646,7 +787,7 @@ func mirrorMR(l, cp bd.Bead, branch, trailer string, lg legs, base string) (done
 		} else if !errors.Is(err, git.ErrNotLanded) {
 			return true, err // a failed read says nothing about the trailer
 		}
-		return true, holdTrailerless(cp, l.ID, lg.repo, mrNaming{lg.mrPath, mr.WebURL, "merge request", "MR"}, git.TrailerFor(string(cp.Kind), cp.ID), iid, cmp.Or(mr.MergeCommitSHA, mr.SquashCommitSHA))
+		return true, holdTrailerless(cp, bd.UnderClaim(l.ID), l.ID, lg.repo, mrNaming{lg.mrPath, mr.WebURL, "merge request", "MR"}, git.TrailerFor(string(cp.Kind), cp.ID), iid, cmp.Or(mr.MergeCommitSHA, mr.SquashCommitSHA))
 	}
 	if mr.State == forge.StateOpened {
 		if err := forgeReviewArm(cp, &l, lg, mr); err != nil { // first: an open Forge Review holds the land, and a 429 is held by reconcileLanding
@@ -690,7 +831,7 @@ func mirrorMR(l, cp bd.Bead, branch, trailer string, lg legs, base string) (done
 	do := fmt.Sprintf("reopen or merge MR %s on the Forge at the MR link, or run `mugicrew withdraw %s`. "+
 		"If it was already merged and the Check fails, stamp the trailer: %s "+
 		"The next Landing reuses a reopened MR or opens a fresh one.", ref, cp.ID, stamp)
-	if err := holdClosedMR(cp, l.ID, lg, mr, lead, do); err != nil {
+	if err := holdClosedMR(cp, l.ID, bd.UnderClaim(l.ID), lg, mr, lead, do); err != nil {
 		return true, err
 	}
 	landOutcome(lg, l, eventlog.LandClosed, iid)
@@ -700,8 +841,9 @@ func mirrorMR(l, cp bd.Bead, branch, trailer string, lg legs, base string) (done
 // holdClosedMR is the closed-MR arm's Hold (ADR 0185 §4): one Brook Task, idempotent on
 // (container, MR iid), blocking cp until a human reopens the closed MR mr or withdraws cp.
 // lead opens the Errand body and do is its step's instruction. raiser is the closed
-// Landing that files it ("" for the MR Watch's closed Draft, which has none).
-func holdClosedMR(cp bd.Bead, raiser string, lg legs, mr *forge.MR, lead, do string) error {
+// Landing that files it ("" for the MR Watch's closed Draft, which has none). ser is the
+// Landing's or MR Watch's claim, which serializes the create.
+func holdClosedMR(cp bd.Bead, raiser string, ser bd.Serializer, lg legs, mr *forge.MR, lead, do string) error {
 	ref := git.MRRef(lg.mrPath, mr.IID)
 	body := bd.ErrandBody(lead,
 		[]string{fmt.Sprintf("Closed MR: !%d", mr.IID), git.MRLinkLine(mr.WebURL)},
@@ -711,7 +853,7 @@ func holdClosedMR(cp bd.Bead, raiser string, lg legs, mr *forge.MR, lead, do str
 			Do:      do,
 			Check:   fmt.Sprintf("`mugicrew probe mr '%s'` prints `opened`, or `mugicrew probe landed %s` prints `landed`, or `bd show %s` shows it closed.", ref, cp.ID, cp.ID),
 		}}, "")
-	_, _, err := holdErrand(cp, fmt.Sprintf("Closed MR: !%d\n", mr.IID), "merge request "+ref+" was closed", body, raiser)
+	_, _, err := holdErrand(cp, ser, fmt.Sprintf("Closed MR: !%d\n", mr.IID), "merge request "+ref+" was closed", body, raiser)
 	return err
 }
 
@@ -737,7 +879,7 @@ func conflictArm(l *bd.Bead, cp bd.Bead, branch, trailer string, mr *forge.MR, l
 		case err != nil:
 			return true, err
 		default:
-			return false, recordChecked(l, base)
+			return false, recordChecked(l, sharedForm, base)
 		}
 	default:
 		return false, nil
@@ -758,17 +900,17 @@ func backfillMRLink(l *bd.Bead, cp bd.Bead, iid int, mr *forge.MR) {
 		return
 	}
 	line := git.MRLinkLine(mr.WebURL)
-	if err := setLine(l, git.MRLinkKey, line); err != nil {
+	if err := setLineShared(l, git.MRLinkKey, line); err != nil {
 		slog.Warn("land.mr_link_write_failed", append(eventlog.BeadAttrs(*l), "err", err)...)
 	}
-	watches, err := childrenOfKind(cp.ID, contract.KindMRWatch)
+	watches, err := bd.ChildrenOfKind(cp.ID, contract.KindMRWatch)
 	if err != nil {
 		slog.Warn("land.mr_link_write_failed", append(eventlog.BeadAttrs(*l), "err", err)...)
 		return
 	}
 	for _, w := range watches {
 		if w.Open() && git.RecordedMR(w.Description) == iid {
-			if err := setLine(&w, git.MRLinkKey, line); err != nil {
+			if err := setLineShared(&w, git.MRLinkKey, line); err != nil {
 				slog.Warn("land.mr_link_write_failed", append(eventlog.BeadAttrs(w), "err", err)...)
 			}
 		}
@@ -786,12 +928,10 @@ func recordMRStatus(l *bd.Bead, raw string) {
 	if old, _ := git.ParseLine(l.Description, "MR status:"); old == raw {
 		return
 	}
-	body := setBodyLine(l.Description, "MR status: ", "MR status: "+raw)
-	if err := updateBody(l.ID, []string{"--description", body}); err != nil {
+	err := sharedForm(l, func(body string) string { return setBodyLine(body, "MR status: ", "MR status: "+raw) })
+	if err != nil {
 		slog.Warn("land.mr_status_write_failed", append(eventlog.BeadAttrs(*l), "err", err)...)
-		return
 	}
-	l.Description = body
 }
 
 // checkedBase is the sha of the Landing's "Checked: <base sha>" line, "" when it has none.
@@ -801,13 +941,11 @@ func checkedBase(body string) string {
 }
 
 // recordChecked sets the Landing's "Checked: <base>" line, replacing a stale one.
-func recordChecked(l *bd.Bead, base string) error {
-	body := setBodyLine(l.Description, "Checked: ", "Checked: "+base)
-	if err := updateBody(l.ID, []string{"--description", body}); err != nil {
-		return err
-	}
-	l.Description = body // later arms of this tick (the retry record) build on it, not the stale body
-	return nil
+//
+// form writes it; l's body is kept current, so later arms of this tick (the retry record)
+// build on it, not the stale body.
+func recordChecked(l *bd.Bead, form bodyForm, base string) error {
+	return form(l, func(body string) string { return setBodyLine(body, "Checked: ", "Checked: "+base) })
 }
 
 // traceLines is how much of a failed job's trace a Critique or Errand carries (ADR 0188 §6).
@@ -825,17 +963,17 @@ func retriedPipeline(body string, id int) bool {
 // retryPipeline is the first-failure leg of ADR 0188 for b, a Landing or a Rollback: retry
 // the pipeline, run record (its event), then record the retry on b's body. The retry POST
 // precedes the record, so a crash between them retries twice at worst, never zero times.
-func retryPipeline(p forge.Project, b *bd.Bead, pl forge.Pipeline, record func()) error {
+func retryPipeline(p forge.Project, b *bd.Bead, form bodyForm, pl forge.Pipeline, record func()) error {
 	if err := forgeRetry(p, pl.ID); err != nil {
 		return err
 	}
 	record()
-	body := bd.AppendBodyLine(b.Description, retriedLine(pl.ID))
-	if err := updateBody(b.ID, []string{"--description", body}); err != nil {
-		return err
-	}
-	b.Description = body
-	return nil
+	return form(b, func(body string) string {
+		if retriedPipeline(body, pl.ID) {
+			return body
+		}
+		return bd.AppendBodyLine(body, retriedLine(pl.ID))
+	})
 }
 
 // hasBodyLine is whether the body holds line as a whole line, wherever it sits.
@@ -855,8 +993,8 @@ func heldPipeline(body string, pl forge.Pipeline) bool {
 	return hasBodyLine(body, heldLine(pl))
 }
 
-func holdPipeline(l bd.Bead, pl forge.Pipeline) error {
-	return updateBody(l.ID, []string{"--description", setBodyLine(l.Description, "Held: ", heldLine(pl))})
+func holdPipeline(l bd.Bead, form bodyForm, pl forge.Pipeline) error {
+	return form(&l, func(body string) string { return setBodyLine(body, "Held: ", heldLine(pl)) })
 }
 
 // setBodyLine is body with every line starting prefix replaced by line, appended when
@@ -897,7 +1035,7 @@ func ranOnHead(p forge.Project, mr *forge.MR) (bool, error) {
 // at worst, never silently zero times.
 func pipelineFailed(l, cp bd.Bead, lg legs, pl forge.Pipeline) (bool, error) {
 	if !retriedPipeline(l.Description, pl.ID) {
-		return true, retryPipeline(lg.proj, &l, pl, func() {
+		return true, retryPipeline(lg.proj, &l, sharedForm, pl, func() {
 			landOutcome(lg, l, eventlog.LandRetried, git.RecordedMR(l.Description), "pipeline", pl.ID)
 		})
 	}
@@ -905,7 +1043,7 @@ func pipelineFailed(l, cp bd.Bead, lg legs, pl forge.Pipeline) (bool, error) {
 		return true, nil // its Errand was filed; a Forge retry moves updated_at and resumes the arm
 	}
 	pipelineKey := pipelineLine(pl.ID) + "\n"
-	held, err := openBlockers(cp.ID) // an infra Errand already filed for this pipeline: skip the jobs and traces
+	held, err := bd.OpenBlockers(cp.ID) // an infra Errand already filed for this pipeline: skip the jobs and traces
 	if err != nil {
 		return true, err
 	}
@@ -928,16 +1066,16 @@ func pipelineFailed(l, cp bd.Bead, lg legs, pl forge.Pipeline) (bool, error) {
 	ref := git.MRRef(lg.mrPath, iid)
 	errandFacts := pipelineErrandFacts(ref, git.RecordedMRLink(l.Description), facts)
 	if infra {
-		if _, _, err := holdErrand(cp, pipelineKey, title, bd.ErrandBody(
+		if _, _, err := holdErrand(cp, bd.UnderClaim(l.ID), pipelineKey, title, bd.ErrandBody(
 			infraErrandLead+" the runner, not the code, failed.", errandFacts,
 			[]bd.ErrandStep{infraRetryStep(ref, pl.ID, cp.ID, false)}, tails), l.ID); err != nil {
 			return true, err
 		}
 		landOutcome(lg, l, eventlog.LandPipelineFailed, git.RecordedMR(l.Description), "pipeline", pl.ID, "infra", true)
-		return true, holdPipeline(l, pl)
+		return true, holdPipeline(l, sharedForm, pl)
 	}
 	if cp.Kind == contract.KindChart {
-		if _, _, err := holdErrand(cp, pipelineKey, title, bd.ErrandBody(
+		if _, _, err := holdErrand(cp, bd.UnderClaim(l.ID), pipelineKey, title, bd.ErrandBody(
 			"The retried pipeline failed on this Chart's branch; main or the CI config is likely broken.", errandFacts,
 			chartPipelineSteps(ref, pl), tails), l.ID); err != nil {
 			return true, err
@@ -1037,7 +1175,7 @@ func failedTitle(id int, path string, iid int) string {
 // Idempotent on (Tip, Pipeline: <id>).
 func fileCritique(l, cp bd.Bead, p forge.Project, pl forge.Pipeline, title, details string) error {
 	tip, _ := git.ParseCommit(l.Description)
-	open, err := openCritiques(cp.ID)
+	open, err := bd.OpenChildrenOfKindBeads(cp.ID, contract.KindCritique)
 	if err != nil {
 		return err
 	}
@@ -1054,11 +1192,12 @@ func fileCritique(l, cp bd.Bead, p forge.Project, pl forge.Pipeline, title, deta
 		}
 		pins += git.BasePin(base) + "\n"
 	}
-	_, _, err = spawnChild(cp.ID, bd.Successor{
+	_, _, err = bd.SpawnChildIfAbsent(cp.ID, bd.Successor{
 		Kind:           contract.KindCritique,
 		Title:          title,
 		Description:    "The Merge Request pipeline failed after one retry. Franky fixes it test-first; the tip moves and a fresh Review, Approval and Landing follow.\n" + pins + details,
 		DiscoveredFrom: l.ID,
+		Serializer:     bd.UnderClaim(l.ID),
 	})
 	return err
 }
@@ -1066,8 +1205,8 @@ func fileCritique(l, cp bd.Bead, p forge.Project, pl forge.Pipeline, title, deta
 // holdErrand files the Brook-owned Errand blocking cp, idempotent on key, titled
 // "<container>: <what>". raiser is the Landing whose failure files it ("" for none; ADR 0401).
 // created is false when the hold was already filed.
-func holdErrand(cp bd.Bead, key, what, body, raiser string) (id string, created bool, err error) {
-	return bd.SpawnBlockingErrand(cp.ID, key, cp.Title+": "+what, body, raiser)
+func holdErrand(cp bd.Bead, ser bd.Serializer, key, what, body, raiser string) (id string, created bool, err error) {
+	return bd.SpawnBlockingErrandUnder(cp.ID, key, cp.Title+": "+what, body, raiser, ser)
 }
 
 // mrNaming is how holdTrailerless names and links the MR it holds on: its nested project
@@ -1082,7 +1221,7 @@ type mrNaming struct{ path, webURL, noun, label string }
 // Rollback's. raiser is the open Landing under the merged MR ("" on a Rollback, which has
 // none; ADR 0401). Returns the error that fails the tick once, on the call that files the hold; an
 // already-filed hold returns nil.
-func holdTrailerless(cp bd.Bead, raiser string, repo git.Repo, mr mrNaming, trailer string, iid int, sha string) error {
+func holdTrailerless(cp bd.Bead, ser bd.Serializer, raiser string, repo git.Repo, mr mrNaming, trailer string, iid int, sha string) error {
 	path, webURL, noun, label := mr.path, mr.webURL, mr.noun, mr.label
 	ref := git.MRRef(path, iid)
 	revert := strings.HasPrefix(trailer, "Reverts-")
@@ -1114,7 +1253,7 @@ func holdTrailerless(cp bd.Bead, raiser string, repo git.Repo, mr mrNaming, trai
 	}
 	steps := []bd.ErrandStep{{Title: "Stamp the trailer on the Forge's " + main + ".", Markers: []string{"irreversible"}, Do: do, Check: check}}
 	body := bd.ErrandBody(fmt.Sprintf("%s %s for %s was merged at %s, but no %q trailer reached mainline.", label, ref, cp.ID, sha, trailer), facts, steps, "")
-	_, created, err := holdErrand(cp, fmt.Sprintf("Merged MR: !%d\n", iid), fmt.Sprintf("%s %s merged without its trailer", noun, ref), body, raiser)
+	_, created, err := holdErrand(cp, ser, fmt.Sprintf("Merged MR: !%d\n", iid), fmt.Sprintf("%s %s merged without its trailer", noun, ref), body, raiser)
 	if err != nil {
 		return err
 	}
@@ -1151,9 +1290,10 @@ func projectOfMRLink(webURL, fallback string) string {
 	return fallback
 }
 
-// flagStalePin is nami.FlagStalePin over Jinbe's seams.
+// flagStalePin is nami.FlagStalePin over Jinbe's seams. It files the Signal under the land
+// lock, the guard a landed container and its open Landing both reach (bd.SpawnOffshootSignalLocked).
 func flagStalePin(l, cp bd.Bead, branch, sha string, lg legs) error {
-	return nami.FlagStalePin(l, cp, branch, sha, func(sha string) (string, bool) { return landedTip(lg.repo, sha) }, lg.head, contexts.AncestorIn(lg.repo, isAncestor), spawnSignal)
+	return nami.FlagStalePin(l, cp, branch, sha, func(sha string) (string, bool) { return landedTip(lg.repo, sha) }, lg.head, contexts.AncestorIn(lg.repo, isAncestor), bd.SpawnOffshootSignalLocked)
 }
 
 // finalCloseOut is the landed Landing's last close-out pass (ADR 0319 (a-filed-comment-is-closed-out…)), before its
@@ -1185,18 +1325,19 @@ func landedHead(repo git.Repo, sha string) string {
 // MR: line, so later ticks and Landings know which MR this attempt was (Spec FR 12). A
 // non-empty webURL is recorded beside it as "MR link:", likewise once.
 func recordMR(l bd.Bead, path string, iid int, webURL string) error {
-	return setMRLines(&l, path, iid, webURL)
+	return setMRLines(&l, setLineShared, path, iid, webURL)
 }
 
-// setMRLines sets b's "MR:" line and, for a non-empty webURL, its "MR link:" line.
-func setMRLines(b *bd.Bead, path string, iid int, webURL string) error {
-	if err := setLine(b, "MR:", git.MRLine(path, iid)); err != nil {
+// setMRLines sets b's "MR:" line and, for a non-empty webURL, its "MR link:" line, each
+// through set: the write form is the caller's (the Landing's is setLineShared).
+func setMRLines(b *bd.Bead, set lineSetter, path string, iid int, webURL string) error {
+	if err := set(b, "MR:", git.MRLine(path, iid)); err != nil {
 		return err
 	}
 	if webURL == "" {
 		return nil
 	}
-	return setLine(b, git.MRLinkKey, git.MRLinkLine(webURL))
+	return set(b, git.MRLinkKey, git.MRLinkLine(webURL))
 }
 
 // OpenApprovalMR opens container's MR for its Approval under gitlab (Spec FR 7, 31): it
@@ -1216,7 +1357,7 @@ func OpenApprovalMR(container, approval bd.Bead, draft bool) error {
 	if !ok { // a nil here reads as success: the Approval would publish with no MR: line and be re-run every tick
 		return fmt.Errorf("jinbe.OpenApprovalMR: %s's repo stamp has drifted from the live repos (ADR 0157): no MR opened", container.ID)
 	}
-	key, err := jiraKey(container)
+	key, err := bd.JiraKeyOf(container)
 	if err != nil {
 		return err
 	}
@@ -1238,7 +1379,11 @@ func OpenApprovalMR(container, approval bd.Bead, draft bool) error {
 	if err := spawnMRWatch(container, lg, pending.MR, pending.WebURL); err != nil {
 		return err
 	}
-	return setMRLines(&approval, lg.mrPath, pending.MR, pending.WebURL)
+	// The Approval's body has a second writer, the MR Watch's closeApprovalApproved once the MR:
+	// line makes it AwaitingUndraft, so the lines go through the land lock (ADR 0430 §1) rather
+	// than the Approval's claim: two serializers on one body would let one write lose the other.
+	// spawnMRWatch has released the lock by here; the lock is not reentrant.
+	return setMRLines(&approval, setLineShared, lg.mrPath, pending.MR, pending.WebURL)
 }
 
 // ApprovalMRDraft reads container's open MR for the re-approval rule (Spec FR 19–24): open is
@@ -1269,6 +1414,7 @@ type legs struct {
 	head       func(ref string) (string, error)
 	compose    func(branch, trailer, packet, subject string) (composed, base, pin string, err error)
 	sameBase   func(composed, base, pin string) git.LandStrategy
+	push       func(composed, base, pin string) git.LandStrategy // the push strategy's write leg
 	land       func(branch, trailer string, st git.LandStrategy) (string, error)
 	gate       func() cfglayer.GateSpec // read only on the gated path
 	gateBuild  func(landingID, rev, attr string) (string, error)
@@ -1320,7 +1466,7 @@ func legsFor(cp bd.Bead, gitlab bool) (lg legs, ok bool, err error) {
 	}
 	if r == "" {
 		return legs{landedBase: landedBase, head: branchHead, compose: composeLanding, sameBase: sameBaseLand,
-			land: landBranch, gate: gateSpec, gateBuild: gateBuild, proj: proj,
+			land: landBranch, push: pushLand, gate: gateSpec, gateBuild: gateBuild, proj: proj,
 			gateCmd: func(cmd string) error {
 				top, err := git.TopLevelOf(".")
 				if err != nil {
@@ -1343,7 +1489,7 @@ func legsFor(cp bd.Bead, gitlab bool) (lg legs, ok bool, err error) {
 	tree := git.Repo(filepath.Join(root, dir))
 	return legs{proj: proj, mrPath: proj.Path(),
 		repo: r, dir: dir, tree: tree, landedBase: r.LandedBase, head: r.Head,
-		compose: tree.Compose, sameBase: tree.LandSameBase, land: r.Land,
+		compose: tree.Compose, sameBase: tree.LandSameBase, push: tree.LandPush, land: r.Land,
 		gate:      func() cfglayer.GateSpec { return contextGateSpec(root, bd.ContextOf(cp)) },
 		gateCmd:   func(cmd string) error { return gateCommand(string(tree), cmd) },
 		resetTree: func() error { return resetLandTree(string(tree)) },
@@ -1387,14 +1533,22 @@ func landed(l, cp bd.Bead, sha string, err error, lg legs) error {
 // moves under it before it gives up for this tick (ADR 0150).
 const maxGateAttempts = 3
 
-// gatedLand lands a Checkpoint under the local strategy only after its composed
+// gatedLand lands a Checkpoint or a Chart (ADR 0443) under the local strategy only after its composed
 // squash passed the nix build, and moves main to exactly that commit (ADR 0150,
 // 0151). Per attempt: compose; gate build; same-base land. A moved base re-runs the
 // attempt; a moved pin closes the Landing obsolete; an infra failure is returned
 // with the Landing open. Nothing is remembered across ticks.
-func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg legs) error {
+//
+// write is the strategy's write leg (lg.sameBase under local, lg.push under push, ADR 0456
+// §5, which pushes the squash before local main moves). freshen fetches and fast-forwards
+// local main so a retry composes and gates on the fetched tip; the caller's own fetch just
+// made attempt 1's, so attempt 1 skips it. A moved base (the remote's, or the fetch's)
+// re-runs the attempt under the same bound.
+func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg legs,
+	write func(composed, base, pin string) git.LandStrategy, freshen func() error) error {
 	var lastBase, lastComposed string
 	spec := lg.gate()
+	fu := gateFollowUpFor(cp)
 	ranCmd := false
 	for attempt := 1; attempt <= maxGateAttempts; attempt++ {
 		if ranCmd { // a command gate may have dirtied the tree; the nix gate never writes it
@@ -1402,6 +1556,11 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 				eventlog.RecordGate("gate.infra", l, pin, lastBase, lastComposed, attempt,
 					"dur_ms", int64(0), "err", "cannot prepare the land tree: "+err.Error(), "timeout", false)
 				return &looplock.InfraError{Err: err}
+			}
+		}
+		if attempt > 1 { // a retry composes on a fresh fetched tip
+			if err := freshen(); err != nil {
+				return err
 			}
 		}
 		composed, base, composedPin, err := lg.compose(branch, trailer, packet, subject)
@@ -1420,13 +1579,13 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 			gate("gate.infra", "dur_ms", int64(0), "err", spec.Err.Error(), "timeout", false)
 			return spec.Err
 		}
-		if dup, err := gateCritiqueOpen(cp.ID, base, pin); err != nil {
+		if dup, err := fu.open(cp, base, pin); err != nil {
 			return err
 		} else if dup {
 			if spec.Kind == cfglayer.GateCommand {
-				gate("gate.failed", "dur_ms", int64(0), "critique", "deduped")
+				gate("gate.failed", "dur_ms", int64(0), fu.key, "deduped")
 			} else {
-				gate("gate.failed", "dur_ms", int64(0), "drv", "", "critique", "deduped")
+				gate("gate.failed", "dur_ms", int64(0), "drv", "", fu.key, "deduped")
 			}
 			return closeIfOpen(l, "obsolete: build failed")
 		}
@@ -1440,7 +1599,7 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 			err := lg.gateCmd(spec.Value)
 			ms := time.Since(start).Milliseconds()
 			if err != nil {
-				return gateOutcome(l, cp, err, base, pin, spec, lg, ms, gate)
+				return gateOutcome(l, cp, fu, err, base, pin, spec, lg, ms, gate)
 			}
 			gate("gate.passed", "dur_ms", ms)
 		default:
@@ -1449,19 +1608,25 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 			out, err := lg.gateBuild(l.ID, composed, spec.Value)
 			ms := time.Since(start).Milliseconds()
 			if err != nil {
-				return gateOutcome(l, cp, err, base, pin, spec, lg, ms, gate)
+				return gateOutcome(l, cp, fu, err, base, pin, spec, lg, ms, gate)
 			}
 			gate("gate.passed", "dur_ms", ms, "out", out)
 		}
-		sha, err := lg.land(branch, trailer, lg.sameBase(composed, base, pin))
+		sha, err := lg.land(branch, trailer, write(composed, base, pin))
 		var baseMoved *git.BaseMoved
 		var pinMoved *git.PinMoved
+		var refused *git.PushRefused
 		switch {
+		case isPushNoAnswer(err):
+			return err // holdNoAnswer logs the one land.no_answer; no land.failed per tick
 		case errors.As(err, &baseMoved):
 			continue
 		case errors.As(err, &pinMoved):
 			eventlog.RecordLand(l, branch, "", err, lg.attrs...)
 			return closeIfOpen(l, "obsolete: branch advanced without landing")
+		case errors.As(err, &refused):
+			eventlog.RecordLand(l, branch, "", err, lg.attrs...)
+			return holdPushRefused(l, cp, refused)
 		}
 		eventlog.RecordLand(l, branch, sha, err, lg.attrs...)
 		return landed(l, cp, sha, err, lg)
@@ -1470,10 +1635,47 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 	return nil
 }
 
+// holdPushRefused is the push refused outcome (ADR 0456 §3): a remote that answered and
+// refused the push (a hook, a protected branch, no write permission) is not pushed again
+// each tick. The container is held on one Push refused: <remote> Hold Errand, born
+// discovered-from the Landing, its body carrying the remote's reason verbatim; the
+// Landing then closes obsolete. A refusal after a closed hold files a fresh hold related
+// to the closed one. The hold is filed before the close, so a failed close retries into
+// the same open hold.
+func holdPushRefused(l, cp bd.Bead, e *git.PushRefused) error {
+	if err := filePushRefusedHold(cp, l.ID, bd.UnderClaim(l.ID), e); err != nil {
+		return err
+	}
+	return closeIfOpen(l, "obsolete: push refused")
+}
+
+// filePushRefusedHold files the Push refused: <remote> Hold Errand blocking container,
+// idempotent on the key, born discovered-from raiser ("" for none: a Rollback is its own
+// container). Landing and Rollback share it.
+func filePushRefusedHold(container bd.Bead, raiser string, ser bd.Serializer, e *git.PushRefused) error {
+	cp := container
+	key := keyPushRefused + e.Remote + "\n"
+	diag := "```\n" + strings.TrimRight(e.Reason, "\n") + "\n```"
+	if s := strings.TrimRight(e.Stderr, "\n"); s != "" {
+		diag += "\n\ngit's stderr:\n\n```\n" + s + "\n```"
+	}
+	body := bd.ErrandBody(
+		fmt.Sprintf("Remote %s refused the push of %s; the land is held, not retried.", e.Remote, cp.ID),
+		[]string{keyPushRefused + e.Remote},
+		[]bd.ErrandStep{{
+			Title: "Fix what the remote refused.",
+			Do:    fmt.Sprintf("read the remote's reason below and change %s so it accepts the push: a hook, a protected branch or your write permission.", e.Remote),
+			Ask:   "can the remote now accept a push to its main?",
+		}}, diag)
+	_, _, err := bd.SpawnBlockingErrandUnder(cp.ID, key, cp.Title+": remote "+e.Remote+" refused the push", body, raiser, ser)
+	return err
+}
+
 // gateOutcome handles a failed gate build: an infra failure is logged and
-// returned (the Landing stays open); a builder failure spawns a Critique and
-// closes the Landing obsolete.
-func gateOutcome(l, cp bd.Bead, err error, base, pin string, spec cfglayer.GateSpec, lg legs, ms int64, gate func(string, ...any)) error {
+// returned (the Landing stays open); a builder failure files its follow-up (a
+// Checkpoint's Critique, a Chart's gate-failed chart-conflict) and closes the
+// Landing obsolete.
+func gateOutcome(l, cp bd.Bead, fu gateFollowUp, err error, base, pin string, spec cfglayer.GateSpec, lg legs, ms int64, gate func(string, ...any)) error {
 	var infra *looplock.InfraError
 	if errors.As(err, &infra) {
 		why := infra.Tail // already capped by looplock
@@ -1486,36 +1688,135 @@ func gateOutcome(l, cp bd.Bead, err error, base, pin string, spec cfglayer.GateS
 	if !errors.As(err, &builder) {
 		return err
 	}
-	// ponytail: spawnChild dedupes on ANY open Critique, so one pinned to another
+	// ponytail: SpawnChildIfAbsent dedupes on ANY open Critique, so one pinned to another
 	// base absorbs this failure and no base-pinned Critique is filed. Accepted: a
 	// held Checkpoint (the verdict's land-held cause) is not re-gated while Critiques are open;
 	// spawn with a pin match if that proves reachable.
 	cmdGate := spec.Kind == cfglayer.GateCommand
-	title := "Checkpoint " + cp.ID + " fails the pinned nix build"
-	if cmdGate {
-		title = "Checkpoint " + cp.ID + " fails the pinned gate command"
-	}
-	id, _, cerr := spawnChild(cp.ID, bd.Successor{
-		Kind:           contract.KindCritique,
-		Title:          title,
-		Description:    gateCritiqueBody(builder, base, pin, spec, lg),
-		DiscoveredFrom: l.ID,
-	})
+	id, created, cerr := fu.file(l, cp, builder, base, pin, spec, lg)
 	if cerr != nil {
 		return cerr
 	}
+	if !created { // an open follow-up of another pin swallowed this failure: no bead was filed
+		id = gateAbsorbed
+	}
 	if cmdGate {
-		gate("gate.failed", "dur_ms", ms, "exit", builder.Exit, "critique", id)
+		gate("gate.failed", "dur_ms", ms, "exit", builder.Exit, fu.key, id)
 	} else {
-		gate("gate.failed", "dur_ms", ms, "drv", builder.Drv, "critique", id)
+		gate("gate.failed", "dur_ms", ms, "drv", builder.Drv, fu.key, id)
 	}
 	return closeIfOpen(l, "obsolete: build failed")
 }
 
+// gateAbsorbed is the gate.failed follow-up field's value when an open follow-up
+// already on the container swallowed the failure, so the gate filed no bead.
+const gateAbsorbed = "absorbed"
+
+// gateFollowUp is what a failed gate files for a container kind: a Checkpoint's
+// Critique or a Chart's gate-failed chart-conflict (ADR 0443). key names the
+// gate.failed event field; open reports an open follow-up at (base, tip); file files
+// one and reports whether it was created.
+type gateFollowUp struct {
+	key  string
+	open func(cp bd.Bead, base, tip string) (bool, error)
+	file func(l, cp bd.Bead, e *looplock.BuilderError, base, tip string, spec cfglayer.GateSpec, lg legs) (string, bool, error)
+}
+
+func gateFollowUpFor(cp bd.Bead) gateFollowUp {
+	if cp.Kind == contract.KindChart {
+		return gateFollowUp{key: "chart_conflict", open: chartGateFailureOpen, file: fileChartGateFailure}
+	}
+	return gateFollowUp{key: "critique", open: gateCritiqueOpen, file: fileCheckpointGateFailure}
+}
+
+// chartGateFailureOpen reports whether the Chart already has an open gate-failed
+// chart-conflict at this base and tip.
+func chartGateFailureOpen(cp bd.Bead, base, tip string) (bool, error) {
+	open, err := bd.OpenChildrenOfKindBeads(cp.ID, contract.KindChartConflict)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range open {
+		b, bok := git.ParseBase(c.Description)
+		t, tok := git.ParseTip(c.Description)
+		if nami.BodyVariant(c.Description) == nami.ConflictGateFailed && bok && tok && b == base && t == tip {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// fileChartGateFailure files the Chart's gate-failed chart-conflict through
+// spawnConflict, so the unclaimed-requested-rebase supersede applies; its open-child
+// guard yields to any open chart-conflict, whatever its variant (ADR 0443).
+func fileChartGateFailure(l, cp bd.Bead, e *looplock.BuilderError, base, tip string, spec cfglayer.GateSpec, lg legs) (string, bool, error) {
+	return spawnConflict(cp.ID, bd.Successor{
+		Kind:           contract.KindChartConflict,
+		Title:          nami.GateFailedChartConflictTitle(cp.Title),
+		Description:    nami.GateFailedChartConflictBody(cp.ID, base, tip, gateEvidence(gateRan(e, spec, lg))),
+		DiscoveredFrom: l.ID,
+		Serializer:     bd.UnderClaim(l.ID),
+	})
+}
+
+func fileCheckpointGateFailure(l, cp bd.Bead, e *looplock.BuilderError, base, tip string, spec cfglayer.GateSpec, lg legs) (string, bool, error) {
+	title := "Checkpoint " + cp.ID + " fails the pinned nix build"
+	if spec.Kind == cfglayer.GateCommand {
+		title = "Checkpoint " + cp.ID + " fails the pinned gate command"
+	}
+	return bd.SpawnChildIfAbsent(cp.ID, bd.Successor{
+		Kind:           contract.KindCritique,
+		Title:          title,
+		Description:    gateCritiqueBody(e, base, tip, spec, lg),
+		DiscoveredFrom: l.ID,
+		Serializer:     bd.UnderClaim(l.ID), // the Landing's claim serializes its Critique, as creator
+	})
+}
+
+// gateRanInfo is the gate a failed land ran and how it failed, for the evidence both a
+// Checkpoint's gate Critique and a Chart's gate-failed chart-conflict carry. Pure data.
+type gateRanInfo struct {
+	Command string // the gate command; "" for a nix gate
+	Attr    string // the nix attr built; "" for a command gate
+	Exit    int    // a command gate's non-zero exit code
+	Drv     string // the failing .drv of a nix gate, "" if stderr names none
+	Log     string // the last 80 lines of the failing output
+	Dir     string // a nested repo's dir from the Workspace root; "" for a Workspace land
+}
+
+// gateEvidence is the Exit:/Drv: line, the fenced log tail and the Repro: line of a
+// failed land gate: rebase the tip onto the base in a scratch tree, then rerun the gate
+// at the repo root, or the nested repo's root for a nested land. Pure.
+func gateEvidence(g gateRanInfo) string {
+	where := "the repo root"
+	if g.Dir != "" {
+		where = "the root of the nested repo `" + g.Dir + "` (git -C " + g.Dir + ")"
+	}
+	log := "\n```\n" + strings.TrimRight(g.Log, "\n") + "\n```\n"
+	if g.Command != "" {
+		return "Exit: " + strconv.Itoa(g.Exit) + log +
+			"Repro: rebase the tip onto the base in a scratch tree, then run `sh -c '" + g.Command + "'` at " + where + ", in the loop's environment.\n"
+	}
+	return "Drv: " + g.Drv + log +
+		"Repro: rebase the tip onto the base in a scratch tree, then run `nix build .#" + g.Attr + " -L` at " + where + ".\n"
+}
+
+// gateRan is the failed gate's evidence for a body: the gate that ran, how it failed,
+// and, for a nested land, the child's dir.
+func gateRan(e *looplock.BuilderError, spec cfglayer.GateSpec, lg legs) gateRanInfo {
+	g := gateRanInfo{Exit: e.Exit, Drv: e.Drv, Log: e.Log, Dir: lg.dir}
+	if spec.Kind == cfglayer.GateCommand {
+		g.Command = spec.Value
+	} else {
+		g.Attr = spec.Value
+	}
+	return g
+}
+
 // gateCritiqueOpen reports whether cp already has an open Critique pinned to this
 // base and tip: the same failing build, already fix work for Franky.
-func gateCritiqueOpen(cpID, base, tip string) (bool, error) {
-	open, err := openCritiques(cpID)
+func gateCritiqueOpen(cp bd.Bead, base, tip string) (bool, error) {
+	open, err := bd.OpenChildrenOfKindBeads(cp.ID, contract.KindCritique)
 	if err != nil {
 		return false, err
 	}
@@ -1534,21 +1835,12 @@ func gateCritiqueOpen(cpID, base, tip string) (bool, error) {
 // log tail and a repro. spec is the gate that ran; lg names, for a nested land,
 // the child's dir.
 func gateCritiqueBody(e *looplock.BuilderError, base, tip string, spec cfglayer.GateSpec, lg legs) string {
-	where := "the repo root"
-	if lg.dir != "" {
-		where = "the root of the nested repo `" + lg.dir + "` (git -C " + lg.dir + ")"
-	}
+	what := "The gate build of #" + spec.Value + " failed"
 	if spec.Kind == cfglayer.GateCommand {
-		return "The gate command `" + spec.Value + "` exited " + strconv.Itoa(e.Exit) + " on the composed squash of this Checkpoint. Franky rebases onto the pinned base, then fixes test-first.\n" +
-			git.BasePin(base) + "\n" + git.TipPin(tip) + "\n" +
-			"Exit: " + strconv.Itoa(e.Exit) + "\n```\n" + strings.TrimRight(e.Log, "\n") + "\n```\n" +
-			"Repro: rebase the tip onto the base in a scratch tree, then run `sh -c '" + spec.Value + "'` at " + where + ", in the loop's environment.\n"
+		what = "The gate command `" + spec.Value + "` exited " + strconv.Itoa(e.Exit)
 	}
-	attr := spec.Value
-	return "The gate build of #" + attr + " failed on the composed squash of this Checkpoint. Franky rebases onto the pinned base, then fixes test-first.\n" +
-		git.BasePin(base) + "\n" + git.TipPin(tip) + "\n" +
-		"Drv: " + e.Drv + "\n```\n" + strings.TrimRight(e.Log, "\n") + "\n```\n" +
-		"Repro: rebase the tip onto the base in a scratch tree, then run `nix build .#" + attr + " -L` at " + where + ".\n"
+	return what + " on the composed squash of this Checkpoint. Franky rebases onto the pinned base, then fixes test-first.\n" +
+		git.BasePin(base) + "\n" + git.TipPin(tip) + "\n" + gateEvidence(gateRan(e, spec, lg))
 }
 
 // resolveLandStrategy reads land_strategy from the cwd's repo root. An unusable
@@ -1589,9 +1881,30 @@ func landStrategyAt(root string) (string, git.LandStrategy, error) {
 //     "handed off: <successor>", or "fix-forward: <successor>" when fixing forward. A fix-forward leaves no
 //     Reverts-Checkpoint: trailer, so its resume keys on the successor instead: once
 //     spawned it pins the decision (pinnedFixForward) and the revert is not retried.
+//
+// Claim contract: the dispatched Rollback's claim is its one serializer. Every spawn (the
+// successor Checkpoint and its Build, the hold Errands) and every write to the Rollback's
+// own body (the Commit:, Checked:, MR: and Rebuilt-from: lines, Retried:, Held:, and the
+// Rate limited: and Stranded: markers) runs under bd.UnderClaim(<the Rollback>); the body
+// has no other writer, so it takes no land lock. A hand-run mugicrew reconcile on a
+// Rollback is outside the contract (ADR 0423, mugicrew-hand-run-verbs-and-the-initiative-ref-race…).
+// A Rollback closed by its pass keeps its body: the marker cleanup skips a closed bead.
 func reconcileRollback(rb bd.Bead) error {
 	nested, err := reconcileRollbackOnce(rb)
-	return holdRateLimited(rb, "revert.rate_limited", err, nested)
+	claim := bd.UnderClaim(rb.ID)
+	if bd.HasBodyLine(rb.Description, noAnswerLine) { // reconcileRollbackOnce may have dropped it: read the body it left
+		if cur, serr := bd.Show(rb.ID); serr == nil {
+			rb = cur
+		}
+	}
+	if err, handled := holdNoAnswerWith(func(b bd.Bead, edit func(string) string) { writeMarker(b, claim, edit) }, rb, err, nested); handled {
+		return err
+	}
+	var refused *git.PushRefused
+	if errors.As(err, &refused) {
+		return filePushRefusedHold(rb, "", claim, refused) // held, not failed: the Errand's close retries
+	}
+	return holdRateLimited(rb, bd.UnderClaim(rb.ID), "revert.rate_limited", err, nested)
 }
 
 // reconcileRollbackOnce returns the legs' nested attrs once resolved (nil for a Workspace target).
@@ -1599,14 +1912,14 @@ func reconcileRollbackOnce(rb bd.Bead) ([]any, error) {
 	if !rb.Open() {
 		return nil, nil // closed only at handoff (or as invalid): done, never re-hand-off
 	}
-	target, ok, err := rollbackTarget(rb.ID)
+	target, ok, err := bd.RollbackTarget(rb.ID)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return closeInvalidRollback(rb, rb, "invalid: no related Checkpoint")
 	}
-	cp, err := showBead(target)
+	cp, err := bd.Show(target)
 	if err != nil {
 		return nil, err
 	}
@@ -1637,6 +1950,15 @@ func reconcileRollbackOnce(rb bd.Bead) ([]any, error) {
 	}
 	var base string // the fetched Forge mainline, gitlab only
 	var proj forge.Project
+	if name == git.LandStrategyPush { // before the landed read, so it sees a land another clone made
+		if _, err := fetchPush(lg.repo); err != nil {
+			return lg.attrs, err
+		}
+		revert = revertPushLeg
+		if r != "" {
+			revert = r.RevertPush
+		}
+	}
 	if name == git.LandStrategyGitlab {
 		if proj, err = resolveProject(r); err != nil {
 			return lg.attrs, err
@@ -1666,9 +1988,17 @@ func reconcileRollbackOnce(rb bd.Bead) ([]any, error) {
 	var sha string
 	if conflict == nil {
 		sha, err = revert(squash, git.RevertsTrailer(string(contract.KindCheckpoint), target))
-		eventlog.RecordRevert(rb, target, squash, sha, err, lg.attrs...)
+		if !isPushNoAnswer(err) { // a wait's no-answer is logged once by holdNoAnswer, not per tick
+			eventlog.RecordRevert(rb, target, squash, sha, err, lg.attrs...)
+		}
 		if err != nil && !errors.As(err, &conflict) {
 			return lg.attrs, err
+		}
+	}
+	if bd.HasBodyLine(rb.Description, noAnswerLine) { // the remote answered: the wait ends before the Build copies the body
+		writeMarker(rb, bd.UnderClaim(rb.ID), func(body string) string { return bd.RemoveBodyLine(body, noAnswerPrefix) })
+		if cur, err := bd.Show(rb.ID); err == nil {
+			rb = cur
 		}
 	}
 	successor, err := handOff(rb, cp, squash, sha, conflict, lg.cut, lg.seed)
@@ -1696,6 +2026,7 @@ func reconcileRollbackOnce(rb bd.Bead) ([]any, error) {
 //  3. Else build the revert on base (or reuse the Commit: pin), push it to
 //     rollback/<id>, open or reuse the MR and record it.
 func reconcileGitlabRollback(rb, cp bd.Bead, lg rbLeg, squash, base string) error {
+	claim := bd.UnderClaim(rb.ID) // the Rollback's claim serializes every write of this pass
 	target := cp.ID
 	reverts := git.RevertsTrailer(string(contract.KindCheckpoint), target)
 	iid := git.RecordedMR(rb.Description)
@@ -1745,10 +2076,10 @@ func reconcileGitlabRollback(rb, cp bd.Bead, lg rbLeg, squash, base string) erro
 		if err != nil {
 			return err
 		}
-		if err := setLine(&rb, "Commit:", git.CommitPin(pin)); err != nil {
+		if err := setLine(&rb, claim, "Commit:", git.CommitPin(pin)); err != nil {
 			return err
 		}
-		if err := setLine(&rb, "Checked:", "Checked: "+base); err != nil { // the base the pin was built on: no trial until main moves
+		if err := setLine(&rb, claim, "Checked:", "Checked: "+base); err != nil { // the base the pin was built on: no trial until main moves
 			return err
 		}
 	}
@@ -1756,7 +2087,7 @@ func reconcileGitlabRollback(rb, cp bd.Bead, lg rbLeg, squash, base string) erro
 	if err != nil {
 		return err
 	}
-	if err := setMRLines(&rb, lg.mrPath, p.MR, p.WebURL); err != nil {
+	if err := setMRLines(&rb, lineVia(claim), lg.mrPath, p.MR, p.WebURL); err != nil {
 		return err
 	}
 	eventlog.RecordRevertPending(rb, target, p.MR, p.Pushed, p.Opened, pin, lg.attrs...)
@@ -1768,6 +2099,7 @@ func reconcileGitlabRollback(rb, cp bd.Bead, lg rbLeg, squash, base string) erro
 // the fix-forward); an open MR rebuilds on a conflict, retries a red pipeline once and
 // holds on an Errand for a real failure. The Landing-shaped mirrorMR arms are not reused.
 func revertMRArms(rb, cp bd.Bead, lg rbLeg, squash, base, reverts string, iid int, pin string) error {
+	claim := bd.UnderClaim(rb.ID) // the Rollback's claim serializes every write of this pass
 	mr, err := forgeMR(lg.proj, iid)
 	if err != nil {
 		return err
@@ -1781,7 +2113,7 @@ func revertMRArms(rb, cp bd.Bead, lg rbLeg, squash, base, reverts string, iid in
 		if _, err := lg.landedBase(reverts); !errors.Is(err, git.ErrNotLanded) {
 			return err // landed: the next tick hands off
 		}
-		return holdTrailerless(rb, "", lg.repo, mrNaming{lg.mrPath, mr.WebURL, "revert merge request", "Revert MR"}, reverts, iid, cmp.Or(mr.MergeCommitSHA, mr.SquashCommitSHA))
+		return holdTrailerless(rb, claim, "", lg.repo, mrNaming{lg.mrPath, mr.WebURL, "revert merge request", "Revert MR"}, reverts, iid, cmp.Or(mr.MergeCommitSHA, mr.SquashCommitSHA))
 	case forge.StateClosed:
 		conflict, err := pinnedFixForward(rb.ID)
 		if err != nil {
@@ -1790,11 +2122,11 @@ func revertMRArms(rb, cp bd.Bead, lg rbLeg, squash, base, reverts string, iid in
 		if conflict != nil {
 			return fixForwardRevert(rb, cp, lg, squash, iid, conflict) // Jinbe's own crash between spawn and close
 		}
-		if _, ok, err := successorOf(rb.ID, contract.KindCheckpoint); err != nil || ok {
+		if _, ok, err := bd.SuccessorOf(rb.ID, contract.KindCheckpoint); err != nil || ok {
 			if ok {
 				if !bd.HasBodyLine(rb.Description, strandedLine) {
 					eventlog.RecordRevertStranded(rb, iid, lg.attrs...)
-					writeMarker(rb, func(body string) string { return setBodyLine(body, strandedPrefix, strandedLine) })
+					writeMarker(rb, claim, func(body string) string { return setBodyLine(body, strandedPrefix, strandedLine) })
 				}
 			}
 			return err // a successor without a fix-forward pin is not ours to abandon
@@ -1826,7 +2158,7 @@ func revertMRArms(rb, cp bd.Bead, lg rbLeg, squash, base, reverts string, iid in
 		case built:
 			conflicted = false
 		case !conflicted:
-			if err := recordChecked(&rb, base); err != nil {
+			if err := recordChecked(&rb, viaSer(claim), base); err != nil {
 				return err
 			}
 		}
@@ -1865,7 +2197,7 @@ func rebuildRevert(rb, cp bd.Bead, lg rbLeg, squash, base, reverts string, iid i
 		return fixForwardRevert(rb, cp, lg, squash, iid, rc)
 	}
 	body := setBodyLine(setBodyLine(setBodyLine(rb.Description, "Commit:", git.CommitPin(next)), "Checked:", "Checked: "+base), "Rebuilt-from:", "Rebuilt-from: "+pin)
-	if err := updateBody(rb.ID, []string{"--description", body}); err != nil {
+	if err := bd.SetDescription(rb.ID, body, bd.UnderClaim(rb.ID)); err != nil {
 		return err
 	}
 	rb.Description = body
@@ -1911,8 +2243,9 @@ func fixForwardRevert(rb, cp bd.Bead, lg rbLeg, squash string, iid int, conflict
 // with the pipeline URL and failing jobs' tails, and records Held: so a closed Errand does
 // not re-file for the same run.
 func revertPipelineFailed(rb *bd.Bead, lg rbLeg, iid int, pl forge.Pipeline) error {
+	claim := bd.UnderClaim(rb.ID) // the Rollback's claim serializes every write of this pass
 	if !retriedPipeline(rb.Description, pl.ID) {
-		return retryPipeline(lg.proj, rb, pl, func() { eventlog.RecordRevertRetried(*rb, iid, pl.ID, lg.attrs...) })
+		return retryPipeline(lg.proj, rb, viaSer(claim), pl, func() { eventlog.RecordRevertRetried(*rb, iid, pl.ID, lg.attrs...) })
 	}
 	jobs, err := forgeJobs(lg.proj, pl.ID)
 	if err != nil {
@@ -1938,18 +2271,35 @@ func revertPipelineFailed(rb *bd.Bead, lg rbLeg, iid int, pl forge.Pipeline) err
 				Check:   fmt.Sprintf("`mugicrew probe mr '%s'` prints `merged` or `closed`.", ref),
 			}}, tails)
 	}
-	errand, _, err := holdErrand(*rb, pipelineLine(pl.ID)+"\n", failedTitle(pl.ID, lg.mrPath, iid), body, "")
+	errand, _, err := holdErrand(*rb, claim, pipelineLine(pl.ID)+"\n", failedTitle(pl.ID, lg.mrPath, iid), body, "")
 	if err != nil {
 		return err
 	}
 	eventlog.RecordRevertPipelineFailed(*rb, iid, pl.ID, infra, errand, lg.attrs...)
-	return holdPipeline(*rb, pl)
+	return holdPipeline(*rb, viaSer(claim), pl)
+}
+
+// setLineShared is setLine for a multi-writer body (the container's, the Landing's, an MR
+// Watch's): the line is added through editShared, under the land lock, over the body re-read
+// inside it, so a line another handler wrote since b was read survives. b's body is kept
+// current. It is never called while the land lock is held.
+func setLineShared(b *bd.Bead, key, line string) error {
+	body, err := editShared(b.ID, func(cur string) (string, bool) {
+		if _, ok := git.ParseLine(cur, key); ok {
+			return cur, false
+		}
+		return bd.AppendBodyLine(cur, line), true
+	})
+	if err == nil {
+		b.Description = body
+	}
+	return err
 }
 
 // setLine is bd.SetLineIfUnset on b, keeping b's body current so a second pin written
 // in the same tick does not drop the first.
-func setLine(b *bd.Bead, key, line string) error {
-	body, err := bd.SetLineIfUnset(updateBody, b.ID, b.Description, key, line)
+func setLine(b *bd.Bead, ser bd.Serializer, key, line string) error {
+	body, err := bd.SetLineIfUnset(b.ID, b.Description, key, line, ser)
 	if err == nil {
 		b.Description = body
 	}
@@ -2047,6 +2397,7 @@ func handOff(rb, rolledBack bd.Bead, squash, revert string, conflict *git.Revert
 	cutBranch func(name, base string) (bool, error), reapply func(branch, revert string) (string, error)) (string, error) {
 	target := rolledBack.ID
 	dec := decidingBead(rb, rolledBack)
+	claim := bd.UnderClaim(rb.ID) // the Rollback's claim serializes the successor and its Build
 	desc := "Successor of " + target + ", reverted on main by Rollback " + rb.ID + " (ADR 0048 (mugicrew-rollback-successor))."
 	if conflict != nil {
 		desc = "Successor of " + target + ", fixing forward for Rollback " + rb.ID + ": its revert conflicted, main is unchanged (ADR 0049 (mugicrew-rollback-revert…)).\n" +
@@ -2054,18 +2405,18 @@ func handOff(rb, rolledBack bd.Bead, squash, revert string, conflict *git.Revert
 	}
 	// The Spec line is required by Spec §4 ("its body states the Spec") for a
 	// human or agent reading the body; Go readers still derive it with bd.SpecOf.
-	spec, ok, err := specOf(target)
+	spec, ok, err := bd.SpecOf(target)
 	if err != nil {
 		return "", err
 	}
 	if ok {
 		desc += "\nSpec: " + spec
 	}
-	parent, err := initiativeOf(rolledBack)
+	parent, err := bd.InitiativeOf(rolledBack)
 	if err != nil {
 		return "", err
 	}
-	cp, _, err := spawnSuccessor(rb.ID, bd.Successor{
+	cp, _, err := bd.SpawnSuccessorIfAbsent(rb.ID, bd.Successor{
 		Kind:        contract.KindCheckpoint,
 		Container:   true,
 		Title:       "Rollback of " + target,
@@ -2073,6 +2424,7 @@ func handOff(rb, rolledBack bd.Bead, squash, revert string, conflict *git.Revert
 		Parent:      parent,
 		Context:     cmp.Or(bd.ContextOf(dec), bd.ContextOf(rb)),
 		Repo:        bd.RepoStampOf(dec),
+		Serializer:  claim,
 	})
 	if err != nil {
 		return "", err
@@ -2092,13 +2444,14 @@ func handOff(rb, rolledBack bd.Bead, squash, revert string, conflict *git.Revert
 	}
 	// Any Build, open or closed: SpawnChildIfAbsent alone guards only an OPEN one, and
 	// Franky may finish the Build before a crashed pass resumes.
-	if n, err := buildChildren(cp); err != nil || n > 0 {
+	if n, err := bd.BuildChildren(cp); err != nil || n > 0 {
 		return cp, err
 	}
-	_, _, err = spawnChild(cp, bd.Successor{
+	_, _, err = bd.SpawnChildIfAbsent(cp, bd.Successor{
 		Kind:        contract.KindBuild,
 		Title:       "Fix what " + target + " broke on main",
 		Description: body,
+		Serializer:  claim,
 	})
 	return cp, err
 }
@@ -2132,11 +2485,11 @@ func fixForwardBody(rollbackBody, squash string, paths []string) string {
 // successor cut for fixing forward.
 // No successor, or a clean-revert one (no Fix-forward: pin), returns nil: decide afresh.
 func pinnedFixForward(rbID string) (*git.RevertConflict, error) {
-	succ, ok, err := successorOf(rbID, contract.KindCheckpoint)
+	succ, ok, err := bd.SuccessorOf(rbID, contract.KindCheckpoint)
 	if err != nil || !ok {
 		return nil, err
 	}
-	b, err := showBead(succ)
+	b, err := bd.Show(succ)
 	if err != nil {
 		return nil, err
 	}
@@ -2184,10 +2537,11 @@ func spawnReviewIfDue(cp bd.Bead) error {
 		return err
 	}
 	rev := reviewSuccessor(cp.ID)
+	rev.Serializer = bd.UnderClaim(cp.ID)
 	if note != "" {
 		rev.Description += "\n" + note
 	}
-	_, _, err = spawnChild(cp.ID, rev)
+	_, _, err = bd.SpawnChildIfAbsent(cp.ID, rev)
 	return err
 }
 
@@ -2201,7 +2555,7 @@ func spawnReviewIfDue(cp bd.Bead) error {
 // failure is an error with nothing spawned: the check keeps no memo, and the next tick
 // retries.
 func carryRenumber(cp bd.Bead, repo git.Repo, base string, head func(string) (string, error)) (carried bool, note string, err error) {
-	kids, err := childrenOfKind(cp.ID, contract.KindApproval)
+	kids, err := bd.ChildrenOfKind(cp.ID, contract.KindApproval)
 	if err != nil {
 		return false, "", err
 	}
@@ -2237,16 +2591,17 @@ func carryRenumber(cp bd.Bead, repo git.Repo, base string, head func(string) (st
 	for i, r := range v.Renames {
 		renames[i] = bd.Rename{Path: r.Path, Old: r.Old, New: r.New}
 	}
-	id, _, err := spawnChild(cp.ID, bd.Successor{
+	id, _, err := bd.SpawnChildIfAbsent(cp.ID, bd.Successor{
 		Kind:        contract.KindApproval,
 		Title:       cp.Title,
 		Description: bd.CarriedApprovalBody(last.Title, newHead, "", oldPin, renames),
 		CausedBy:    last.ID,
+		Serializer:  bd.UnderClaim(cp.ID),
 	})
 	if err != nil {
 		return false, "", err
 	}
-	return true, "", closeBead(id, bd.ApprovedReason)
+	return true, "", bd.Close(id, bd.ApprovedReason)
 }
 
 // healCarried closes a carried Approval left open at head by a crash between its spawn and
@@ -2254,14 +2609,14 @@ func carryRenumber(cp bd.Bead, repo git.Repo, base string, head func(string) (st
 // head would otherwise make the Review not due and wait forever.
 // ponytail: reads the Approval children each tick a Checkpoint is not due.
 func healCarried(cp bd.Bead) error {
-	kids, err := childrenOfKind(cp.ID, contract.KindApproval)
+	kids, err := bd.ChildrenOfKind(cp.ID, contract.KindApproval)
 	if err != nil {
 		return err
 	}
 	atHead := contexts.AtHead(cp, approvedAtHead)
 	for _, k := range kids {
 		if k.Open() && bd.IsCarriedApproval(k.Description) && atHead(k.Description, checkpointBranch(cp.ID)) {
-			if err := closeBead(k.ID, bd.ApprovedReason); err != nil {
+			if err := bd.Close(k.ID, bd.ApprovedReason); err != nil {
 				return err
 			}
 		}
@@ -2289,7 +2644,7 @@ func reviewSuccessor(checkpointID string) bd.Successor {
 // at the tip (all pins behind it, a post-approval commit moved HEAD) is nil, and
 // a drained Checkpoint then gets a fresh Review (Spec FR 31).
 func checkpointApproval(cp bd.Bead) (*bd.Bead, error) {
-	approvals, err := closedChildrenOfKind(cp.ID, contract.KindApproval)
+	approvals, err := bd.ClosedChildrenOfKindBeads(cp.ID, contract.KindApproval)
 	if err != nil {
 		return nil, err
 	}
@@ -2307,7 +2662,7 @@ func checkpointApproval(cp bd.Bead) (*bd.Bead, error) {
 // (an obsoleted stale one carries an old pin) and reads the tip in the Chart's repo through
 // contexts.AtHead. A Landing lands only at its pin, so at the land this is the Landing's Approval.
 func ChartApproval(chart bd.Bead) (*bd.Bead, error) {
-	approvals, err := closedChildrenOfKind(chart.ID, contract.KindApproval)
+	approvals, err := bd.ClosedChildrenOfKindBeads(chart.ID, contract.KindApproval)
 	if err != nil {
 		return nil, err
 	}
@@ -2333,6 +2688,10 @@ func ChartApproval(chart bd.Bead) (*bd.Bead, error) {
 // conflict is now a bead, not a propagated error.
 func fileConflict(cp bd.Bead, base string, clashes []string, head func(string) (string, error), landing string) error {
 	preReview := landing == ""
+	ser := bd.UnderClaim(landing) // the raising Landing's claim serializes its Conflict, as creator
+	if preReview {
+		ser = bd.UnderClaim(cp.ID) // the pre-review probe runs under the Checkpoint's claim
+	}
 	tip, err := head("refs/heads/" + git.BranchName(string(cp.Kind), cp.ID))
 	if err != nil {
 		return err
@@ -2342,12 +2701,14 @@ func fileConflict(cp bd.Bead, base string, clashes []string, head func(string) (
 		if len(clashes) > 0 {
 			variant = nami.ConflictNumberClash
 		}
-		return spawnConflict(cp.ID, bd.Successor{
+		_, _, err := spawnConflict(cp.ID, bd.Successor{
 			Kind:           contract.KindChartConflict,
 			Title:          cp.Title + " conflicts with main",
 			Description:    nami.ChartConflictBody(cp.ID, base, tip, variant, clashes),
 			DiscoveredFrom: landing,
+			Serializer:     ser,
 		})
+		return err
 	}
 	where, after := "Checkpoint-land ", "the Checkpoint re-lands"
 	if preReview {
@@ -2358,9 +2719,9 @@ func fileConflict(cp bd.Bead, base string, clashes []string, head func(string) (
 		// a renumber Checkpoint's own beads widen to the container it was minted for (ADR 0225 §5)
 		// only a renumber Checkpoint (caused-by a container) widens; skip the subtree reads otherwise
 		var beads []string
-		_, _, widened, err := nami.RenumberPred(cp.ID, causedBy)
+		_, _, widened, err := nami.RenumberPred(cp.ID, bd.CausedBy)
 		if err == nil && widened {
-			beads, _, err = nami.RenumberScope(cp, subtreeIDs, causedBy)
+			beads, _, err = nami.RenumberScope(cp, bd.SubtreeIDs, bd.CausedBy)
 		}
 		if err != nil {
 			return err
@@ -2373,13 +2734,15 @@ func fileConflict(cp bd.Bead, base string, clashes []string, head func(string) (
 	if preReview {
 		body = "Found before review: " + body
 	}
-	return spawnConflict(cp.ID, bd.Successor{
+	_, _, err = spawnConflict(cp.ID, bd.Successor{
 		Kind:           contract.KindConflict,
 		Container:      false,
 		Title:          "Checkpoint " + cp.ID + " conflicts with main",
 		Description:    body + git.BasePin(base) + "\n" + git.TipPin(tip),
 		DiscoveredFrom: landing,
+		Serializer:     ser,
 	})
+	return err
 }
 
 // spawnConflict files a real Conflict (s.Kind: conflict or chart-conflict) under the
@@ -2389,10 +2752,10 @@ func fileConflict(cp bd.Bead, base string, clashes []string, head func(string) (
 // Re-runs converge: a crash between close and file leaves no open child; one between
 // file and edges is repaired from the closed request, the latest superseded for this title
 // with no other Conflict filed after it. ponytail: that scan reads the kind's children each call.
-func spawnConflict(containerID string, s bd.Successor) error {
-	kids, err := childrenOfKind(containerID, s.Kind)
+func spawnConflict(containerID string, s bd.Successor) (string, bool, error) {
+	kids, err := bd.ChildrenOfKind(containerID, s.Kind)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	reason := "superseded: " + s.Title
 	var old *bd.Bead
@@ -2403,8 +2766,8 @@ func spawnConflict(containerID string, s bd.Successor) error {
 		}
 		switch {
 		case k.Status == "open":
-			if err := closeBead(k.ID, reason); err != nil {
-				return err
+			if err := bd.Close(k.ID, reason); err != nil {
+				return "", false, err
 			}
 			kids[i].Status, kids[i].CloseReason, kids[i].Closed = "closed", reason, time.Now()
 			old, closedNow = &kids[i], true
@@ -2412,30 +2775,33 @@ func spawnConflict(containerID string, s bd.Successor) error {
 			old = &kids[i]
 		}
 	}
-	id, created, err := spawnChild(containerID, s)
+	if s.Serializer == nil { // a Landing's Conflict keeps the Landing's claim
+		s.Serializer = bd.UnderClaim(containerID)
+	}
+	id, created, err := bd.SpawnChildIfAbsent(containerID, s)
 	if err != nil || old == nil {
-		return err
+		return id, created, err
 	}
 	if !created && !filedRightAfter(*old, id, kids) {
-		return nil
+		return id, created, nil
 	}
 	if created && !closedNow && !noneSince(*old, id, kids) { // an older request: its edges were handed on long ago
-		return nil
+		return id, created, nil
 	}
 	// the Builds a human's rebase request held keep waiting for the rewrite that will happen
-	deps, err := blockedOn(old.ID)
+	deps, err := bd.GateTargets(old.ID)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	for _, d := range deps {
 		if !d.Open() {
 			continue
 		}
-		if err := addBlocks(d.ID, id); err != nil {
-			return err
+		if err := bd.Blocks(d.ID, id); err != nil {
+			return "", false, err
 		}
 	}
-	return supersede(old.ID, id)
+	return id, created, bd.Supersede(old.ID, id)
 }
 
 // filedRightAfter reports whether id, an open Conflict the open-child guard returned, is
@@ -2464,7 +2830,7 @@ func noneSince(old bd.Bead, id string, kids []bd.Bead) bool {
 // close guards).
 func closeIfOpen(b bd.Bead, reason string) error {
 	if b.Open() {
-		return closeBead(b.ID, reason)
+		return bd.Close(b.ID, reason)
 	}
 	return nil
 }

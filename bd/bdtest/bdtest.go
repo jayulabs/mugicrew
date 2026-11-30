@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +37,9 @@ type Fake struct {
 	fail     map[string]error    // "verb id" (or "verb *") → injected error
 	calls    []string
 	minted   int
+	closedIn []string // ids closed through the fake, in close order; a reopen drops its id
+	madeIn   []string // ids created through the fake, in creation order
+	graphDir string   // the seeded graph dir GraphDir answers; "" is no graph
 }
 
 // New seeds a graph with beads and makes it bd's core until the test ends. It pins the bd
@@ -55,6 +60,19 @@ func (f *Fake) Seed(beads ...bd.Bead) {
 		b = clone(b)
 		f.beads[b.ID] = &b
 	}
+}
+
+// Replace makes the graph exactly beads, so a mirror can drop a bead the model dropped
+// (Seed only adds). It drops comments, supersedes edges and the created-by-run and
+// closed-by-run lists; FailOn faults and Calls stay.
+func (f *Fake) Replace(beads ...bd.Bead) {
+	f.mu.Lock()
+	f.beads = map[string]*bd.Bead{}
+	f.comments = map[string][]bd.Comment{}
+	f.supers = map[string][]string{}
+	f.closedIn, f.madeIn = nil, nil
+	f.mu.Unlock()
+	f.Seed(beads...)
 }
 
 // Claimed is b as this process holds it: in_progress, assigned to Actor.
@@ -258,6 +276,47 @@ func (f *Fake) Ready() ([]bd.Bead, error) {
 	return out, nil
 }
 
+// SearchClosed matches a case-insensitive substring of title or id among closed beads, as
+// bd search <word> -s closed does; it never returns an open bead.
+func (f *Fake) SearchClosed(word string) ([]bd.Bead, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("SearchClosed", word); err != nil {
+		return nil, err
+	}
+	w := strings.ToLower(word)
+	var out []bd.Bead
+	for _, id := range sortedKeys(f.beads) {
+		b := f.beads[id]
+		if b.Status == "closed" && (strings.Contains(strings.ToLower(b.Title), w) || strings.Contains(strings.ToLower(b.ID), w)) {
+			out = append(out, clone(*b))
+		}
+	}
+	return out, nil
+}
+
+// SetGraphDir seeds the graph dir GraphDir answers (a .beads path). A root at or under its
+// parent resolves to it; any other root, and every root while unseeded, is a *bd.NoGraphError.
+func (f *Fake) SetGraphDir(dir string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.graphDir = dir
+}
+
+// GraphDir is bd where --json on the seeded graph: the seeded dir for a root inside the
+// graph's repo, else a *bd.NoGraphError.
+func (f *Fake) GraphDir(root string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.graphDir != "" {
+		base := filepath.Dir(f.graphDir)
+		if rel, err := filepath.Rel(base, root); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return f.graphDir, nil
+		}
+	}
+	return "", &bd.NoGraphError{Dir: root}
+}
+
 // edgesFrom is b's outgoing edges as (target, type) pairs.
 func edgesFrom(b *bd.Bead) [][2]string {
 	var es [][2]string
@@ -320,6 +379,50 @@ func (f *Fake) Edges(id string, dir bd.Dir, typ string) ([]bd.EdgeRow, error) {
 		}
 	}
 	return rows, nil
+}
+
+// Skeleton answers the skeleton read from the beads: every edge Edges walks (supersedes
+// included) and every bead's kind, status, type, times and close reason. A closed bead whose
+// Closed is zero is reported as closed just now, so a fixture needing a recently closed bead
+// needs no Closed field; a test about a window sets Closed itself (ADR 0442 §11).
+func (f *Fake) Skeleton() (bd.Skeleton, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("Skeleton"); err != nil {
+		return bd.Skeleton{}, err
+	}
+	var sk bd.Skeleton
+	for _, id := range sortedKeys(f.beads) {
+		b := f.beads[id]
+		kind := b.Kind
+		if kind == "" {
+			for _, l := range b.Labels {
+				if k, ok := strings.CutPrefix(l, "kind:"); ok {
+					kind = contract.Kind(k)
+					break
+				}
+			}
+		}
+		typ := "task"
+		switch {
+		case b.Event:
+			typ = "event"
+		case b.Container:
+			typ = "epic"
+		}
+		closed := b.Closed
+		if b.Status == "closed" && closed.IsZero() {
+			closed = time.Now()
+		}
+		sk.Beads = append(sk.Beads, bd.SkeletonBead{ID: id, Kind: kind, Status: b.Status, Type: typ, Created: b.Created, Closed: closed, CloseReason: b.CloseReason})
+		for _, e := range edgesFrom(b) {
+			sk.Edges = append(sk.Edges, bd.SkeletonEdge{From: id, To: e[0], Type: e[1]})
+		}
+		for _, to := range f.supers[id] {
+			sk.Edges = append(sk.Edges, bd.SkeletonEdge{From: id, To: to, Type: "supersedes"})
+		}
+	}
+	return sk, nil
 }
 
 func (f *Fake) Comments(id string) ([]bd.Comment, error) {
@@ -463,6 +566,14 @@ func (f *Fake) addEdge(from, to, typ string) error {
 	return nil
 }
 
+// unlay drops every blocks edge an incoming create laid onto other beads toward id, so a
+// refused create leaves nothing behind.
+func (f *Fake) unlay(id string) {
+	for _, b := range f.beads {
+		b.BlockedBy = slices.DeleteFunc(b.BlockedBy, func(x string) bool { return x == id })
+	}
+}
+
 // Create mints a bead; the contract suite seeds its graphs with it.
 func (f *Fake) Create(s bd.CreateSpec) (string, error) {
 	f.mu.Lock()
@@ -483,6 +594,17 @@ func (f *Fake) Create(s bd.CreateSpec) (string, error) {
 			return "", notFound(d.To)
 		}
 	}
+	for _, e := range s.Incoming {
+		if e.To != "" {
+			return "", fmt.Errorf("bdtest: create incoming %s -> %s: To must be empty", e.From, e.To)
+		}
+		if e.Type != "blocks" {
+			return "", fmt.Errorf("bdtest: create incoming from %s: type %q refused, only blocks", e.From, e.Type)
+		}
+		if _, ok := f.beads[e.From]; !ok {
+			return "", notFound(e.From)
+		}
+	}
 	minted, kids := f.minted, f.children[s.Parent]
 	f.minted++
 	id := "bdct-" + strconv.Itoa(f.minted)
@@ -496,7 +618,7 @@ func (f *Fake) Create(s bd.CreateSpec) (string, error) {
 		}
 	}
 	b := bd.Bead{ID: id, Status: "open", Title: s.Title, Description: s.Description,
-		Parent: s.Parent, Labels: slices.Clone(s.Labels), ExternalRef: s.ExternalRef, Container: s.Type == "epic"}
+		Parent: s.Parent, Labels: slices.Clone(s.Labels), ExternalRef: s.ExternalRef, Container: s.Type == "epic", Metadata: maps.Clone(s.Metadata)}
 	b.Priority = 2 // bd's default when a create names none
 	if s.Priority != nil {
 		b.Priority = *s.Priority
@@ -510,13 +632,24 @@ func (f *Fake) Create(s bd.CreateSpec) (string, error) {
 		}
 	}
 	f.beads[b.ID] = &b
-	for _, d := range s.Deps { // the edge rules AddEdge runs, bar the dotted-ID pre-check (create --deps skips it)
+	f.madeIn = append(f.madeIn, b.ID)
+	type laid struct{ from, to, typ string }
+	var edges []laid
+	for _, d := range s.Deps {
 		typ := d.Type
 		if typ == "" {
 			typ = "blocks"
 		}
-		if err := f.addEdge(b.ID, d.To, typ); err != nil { // a refused Dep leaves no bead
+		edges = append(edges, laid{b.ID, d.To, typ})
+	}
+	for _, e := range s.Incoming { // from → new (blocks): the source depends on the new bead
+		edges = append(edges, laid{e.From, b.ID, "blocks"})
+	}
+	for _, e := range edges { // the edge rules AddEdge runs, bar the dotted-ID pre-check (create --deps skips it)
+		if err := f.addEdge(e.from, e.to, e.typ); err != nil { // a refused edge leaves no bead
+			f.unlay(b.ID)
 			delete(f.beads, b.ID)
+			f.madeIn = f.madeIn[:len(f.madeIn)-1]
 			f.minted = minted
 			if s.Parent != "" {
 				f.children[s.Parent] = kids
@@ -569,6 +702,34 @@ func (f *Fake) Close(ids []string, reason string, force bool) error {
 	return f.closeIDs(ids, reason)
 }
 
+// ClosedByRun is the beads closed through the fake, oldest close first, as the graph holds them
+// now; a bead seeded closed is not among them, and a reopened one drops out. It reads the end
+// state in the order it was reached, for a test whose subject is what got closed and when.
+func (f *Fake) ClosedByRun() []bd.Bead {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.DeleteFunc(f.snapshot(f.closedIn), func(b bd.Bead) bool { return b.Status != "closed" })
+}
+
+// CreatedByRun is the beads created through the fake, in creation order, as the graph holds
+// them now; a seeded bead is not among them.
+func (f *Fake) CreatedByRun() []bd.Bead {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshot(f.madeIn)
+}
+
+// snapshot is the beads ids name, in order, skipping any since deleted, under f.mu.
+func (f *Fake) snapshot(ids []string) []bd.Bead {
+	var out []bd.Bead
+	for _, id := range ids {
+		if b, ok := f.beads[id]; ok {
+			out = append(out, clone(*b))
+		}
+	}
+	return out
+}
+
 // openChildren counts id's children that are not closed, under f.mu.
 func (f *Fake) openChildren(id string) int {
 	n := 0
@@ -589,7 +750,11 @@ func (f *Fake) closeIDs(ids []string, reason string) error {
 	}
 	for _, id := range ids {
 		b := f.beads[id]
-		b.Status, b.CloseReason = "closed", reason // the assignee stays, as bd keeps it
+		if b.Status == "closed" { // real bd's second close is a no-op: the first reason stands, plain or forced
+			continue
+		}
+		b.Status, b.CloseReason, b.Closed = "closed", reason, time.Now() // the assignee stays, as bd keeps it
+		f.closedIn = append(slices.DeleteFunc(f.closedIn, func(x string) bool { return x == id }), id)
 	}
 	return nil
 }
@@ -629,6 +794,25 @@ func (f *Fake) AddComment(id, text string) error {
 		return notFound(id)
 	}
 	f.comments[id] = append(f.comments[id], bd.Comment{Author: Actor, Text: text})
+	return nil
+}
+
+// AppendNotes adds line to the bead's notes, newline-separated from what is there.
+func (f *Fake) AppendNotes(id, line string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("AppendNotes", id); err != nil {
+		return err
+	}
+	b, ok := f.beads[id]
+	if !ok {
+		return noIssueMatching(id)
+	}
+	if b.Notes == "" {
+		b.Notes = line
+	} else {
+		b.Notes += "\n" + line
+	}
 	return nil
 }
 
@@ -795,6 +979,7 @@ func (f *Fake) serialized(verb string, s bd.Serializer) error {
 		if !s.Live() {
 			why = "the " + s.Name + " hold token is no longer live"
 		}
+	case bd.AcceptedRaceSer: // unserialized on purpose (ADR 0438 §3): no check
 	}
 	if why == "" {
 		return nil
@@ -817,6 +1002,44 @@ func (f *Fake) SetField(id string, fl bd.Field, v string, s bd.Serializer) error
 	if !ok {
 		return notFound(id)
 	}
+	return applyField(b, fl, v)
+}
+
+// SetFields applies every field or none: each is applied to a copy of the bead, which
+// replaces it only when all were accepted. It needs a live Serializer, as SetField does.
+func (f *Fake) SetFields(id string, fs []bd.FieldValue, s bd.Serializer) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("SetFields", id); err != nil {
+		return err
+	}
+	if err := f.serialized("SetFields "+id, s); err != nil {
+		return err
+	}
+	b, ok := f.beads[id]
+	if !ok {
+		return notFound(id)
+	}
+	if len(fs) == 0 {
+		return fmt.Errorf("bdtest: SetFields %s: no fields to write", id)
+	}
+	cp := clone(*b)
+	seen := map[bd.Field]bool{}
+	for _, fv := range fs {
+		if seen[fv.Field] {
+			return fmt.Errorf("bdtest: SetFields %s: field %q named twice", id, fv.Field)
+		}
+		seen[fv.Field] = true
+		if err := applyField(&cp, fv.Field, fv.Value); err != nil {
+			return err
+		}
+	}
+	*b = cp
+	return nil
+}
+
+// applyField writes one whole field into b, refusing a value or field it cannot model.
+func applyField(b *bd.Bead, fl bd.Field, v string) error {
 	switch fl {
 	case bd.Description:
 		b.Description = v
@@ -835,10 +1058,36 @@ func (f *Fake) SetField(id string, fl bd.Field, v string, s bd.Serializer) error
 		if err := json.Unmarshal([]byte(v), &m); err != nil {
 			return fmt.Errorf("bdtest: metadata %q: %w", v, err)
 		}
-		b.Metadata = m
+		// bd merges metadata shallowly on update and never removes a key.
+		merged := maps.Clone(b.Metadata)
+		if merged == nil {
+			merged = bd.Meta{}
+		}
+		maps.Copy(merged, m)
+		b.Metadata = merged
 	default:
 		return fmt.Errorf("bdtest: field %q not modelled", fl)
 	}
+	return nil
+}
+
+// UnsetMetadata deletes only that metadata key; it needs a live Serializer.
+func (f *Fake) UnsetMetadata(id, key string, s bd.Serializer) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("UnsetMetadata", id); err != nil {
+		return err
+	}
+	if err := f.serialized("UnsetMetadata "+id, s); err != nil {
+		return err
+	}
+	b, ok := f.beads[id]
+	if !ok {
+		return notFound(id)
+	}
+	m := maps.Clone(b.Metadata)
+	delete(m, key)
+	b.Metadata = m
 	return nil
 }
 
@@ -880,6 +1129,7 @@ func (f *Fake) Reopen(id string, s bd.Serializer) error {
 	}
 	if b.Status == "closed" {
 		b.Status, b.CloseReason, b.Closed = "open", "", time.Time{}
+		f.closedIn = slices.DeleteFunc(f.closedIn, func(x string) bool { return x == id })
 	}
 	return nil
 }

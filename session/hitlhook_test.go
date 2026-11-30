@@ -14,7 +14,7 @@ import (
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 )
 
-// The edge rules (ADR 0099 §4, Spec D4): the hook event and the current
+// The edge rules (ADR 0099 §4 as amended by ADR 0447 §1, Spec D1): the hook event and the current
 // bit give the new bit; bad JSON and unknown events leave it as it is.
 func TestWaitEdge(t *testing.T) {
 	for _, tc := range []struct {
@@ -22,7 +22,12 @@ func TestWaitEdge(t *testing.T) {
 		cur, want Waiting
 	}{
 		{`{"hook_event_name":"Stop"}`, NotWaiting, WaitTurn},
-		{`{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`, NotWaiting, WaitTurn},
+		{`{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`, NotWaiting, NotWaiting},
+		{`{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`, WaitTurn, NotWaiting},
+		{`{"hook_event_name":"Stop","session_crons":[{"id":"c1"}]}`, NotWaiting, NotWaiting},
+		{`{"hook_event_name":"Stop","session_crons":[{"id":"c1"}]}`, WaitAsk, NotWaiting}, // a stale ask is cleared
+		{`{"hook_event_name":"Stop","background_tasks":[],"session_crons":[]}`, NotWaiting, WaitTurn},
+		{`{"hook_event_name":"StopFailure","background_tasks":[{"id":"b1"}]}`, NotWaiting, WaitTurn},
 		{`{"hook_event_name":"StopFailure"}`, WaitAsk, WaitTurn},
 		{`{"hook_event_name":"PermissionRequest"}`, NotWaiting, WaitAsk},
 		{`{"hook_event_name":"PermissionRequest","agent_id":"sub-1"}`, WaitTurn, WaitAsk},
@@ -41,9 +46,71 @@ func TestWaitEdge(t *testing.T) {
 		{`{"hook_event_name":"PreToolUse"}`, WaitAsk, WaitAsk},
 		{`not json`, WaitTurn, WaitTurn},
 	} {
-		if got := waitEdge([]byte(tc.event), tc.cur); got != tc.want {
+		if got := waitEdge([]byte(tc.event), tc.cur, func() time.Duration { return 5 * time.Minute }); got != tc.want {
 			t.Errorf("waitEdge(%s, %q) = %q, want %q", tc.event, tc.cur, got, tc.want)
 		}
+	}
+}
+
+// With background_grace at zero (off) a Stop with pending work sets turn again
+// (ADR 0099 §4 restored), and the setting is read only on a Stop with pending work.
+func TestWaitEdgeGraceOffAndRead(t *testing.T) {
+	off := func() time.Duration { return 0 }
+	for _, ev := range []string{
+		`{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`,
+		`{"hook_event_name":"Stop","session_crons":[{"id":"c1"}]}`,
+	} {
+		if got := waitEdge([]byte(ev), NotWaiting, off); got != WaitTurn {
+			t.Errorf("waitEdge(%s, off) = %q, want turn", ev, got)
+		}
+	}
+	never := func() time.Duration { t.Error("setting read"); return time.Minute }
+	for _, ev := range []string{
+		`{"hook_event_name":"Stop"}`, `{"hook_event_name":"StopFailure","background_tasks":[{"id":"b1"}]}`,
+		`{"hook_event_name":"UserPromptSubmit"}`, `{"hook_event_name":"PermissionRequest"}`, `not json`,
+	} {
+		waitEdge([]byte(ev), WaitTurn, never)
+	}
+}
+
+// The @grace edges (ADR 0447 §2): a Stop with pending work records now plus the
+// setting, read only then; a zero setting, a clean Stop, a StopFailure and a
+// reply unset; an ask, a tool run, anything else and bad JSON keep.
+func TestGraceEdge(t *testing.T) {
+	const keep, unset = -1, 0
+	const g = 5 * time.Minute
+	for _, tc := range []struct {
+		name, event string
+		setting     time.Duration
+		want        time.Duration
+		read        bool
+	}{
+		{"pending task", `{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`, g, g, true},
+		{"pending cron", `{"hook_event_name":"Stop","session_crons":[{"id":"c1"}]}`, g, g, true},
+		{"pending, period zero", `{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`, 0, unset, true},
+		{"nothing pending", `{"hook_event_name":"Stop","background_tasks":[],"session_crons":[]}`, g, unset, false},
+		{"bare Stop", `{"hook_event_name":"Stop"}`, g, unset, false},
+		{"StopFailure", `{"hook_event_name":"StopFailure","background_tasks":[{"id":"b1"}]}`, g, unset, false},
+		{"reply", `{"hook_event_name":"UserPromptSubmit"}`, g, unset, false},
+		{"permission", `{"hook_event_name":"PermissionRequest"}`, g, keep, false},
+		{"elicitation", `{"hook_event_name":"Notification","notification_type":"elicitation_dialog"}`, g, keep, false},
+		{"elicitation url", `{"hook_event_name":"Notification","notification_type":"elicitation_url_dialog"}`, g, keep, false},
+		{"tool run", `{"hook_event_name":"PostToolUse"}`, g, keep, false},
+		{"tool run failure", `{"hook_event_name":"PostToolUseFailure"}`, g, keep, false},
+		{"subagent stop", `{"hook_event_name":"SubagentStop"}`, g, keep, false},
+		{"bad JSON", `not json`, g, keep, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := false
+			got := time.Duration(keep)
+			d, ok := graceEdge([]byte(tc.event), func() time.Duration { read = true; return tc.setting })
+			if ok {
+				got = d
+			}
+			if got != tc.want || read != tc.read {
+				t.Errorf("graceEdge = %v (change %v, read %v), want %v (read %v)", d, ok, read, tc.want, tc.read)
+			}
+		})
 	}
 }
 
@@ -95,7 +162,7 @@ func TestAutoExitEdge(t *testing.T) {
 func TestHitlRunExportsPane(t *testing.T) {
 	origRun := runAgent
 	defer func() { runAgent = origRun }()
-	stubDrafts(t, nil)
+	stubDrafts(t, nil, "g")
 	for _, tc := range []struct {
 		name, tmux, pane, want string
 	}{
@@ -150,7 +217,7 @@ func TestHitlHookRealTmux(t *testing.T) {
 		{"PermissionRequest", WaitAsk},
 		{"PostToolUseFailure", NotWaiting},
 	} {
-		HitlHook(strings.NewReader(`{"hook_event_name":"`+step.event+`"}`), noAutoExit)
+		HitlHook(strings.NewReader(`{"hook_event_name":"`+step.event+`"}`), noAutoExit, noGrace)
 		s, err := Sessions()
 		if err != nil {
 			t.Fatal(err)
@@ -163,6 +230,72 @@ func TestHitlHookRealTmux(t *testing.T) {
 
 // noAutoExit is an auto_exit setting that is never read.
 func noAutoExit(string) time.Duration { panic("setting read") }
+
+// noGrace is a background_grace setting that is never read.
+func noGrace(string) time.Duration { panic("setting read") }
+
+// hitl-hook against real tmux: a Stop with pending work leaves @waiting unset and
+// records @grace from the setting read for the pane's socket; a reply unsets @grace;
+// a StopFailure sets turn and unsets it; an ask keeps it.
+func TestHitlHookGraceRealTmux(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not on PATH")
+	}
+	sock := filepath.Join(t.TempDir(), "s.sock")
+	origSock := socket
+	socket = func() (string, error) { return sock, nil }
+	t.Cleanup(func() { socket = origSock; tmuxCmd(sock, "kill-server").Run() })
+	pane, err := tmuxCmd(sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-g", "-P", "-F", "#{pane_id}",
+		";", "set-option", "-t", "=mc-g:", "@bead", "mc-g").CombinedOutput()
+	if err != nil {
+		t.Fatalf("tmux new-session: %v: %s", err, pane)
+	}
+	t.Setenv(paneVar, sock+","+strings.TrimSpace(string(pane)))
+	opt := func(name string) string {
+		out, err := tmuxCmd(sock, "show-options", "-v", "-t", "=mc-g:", name).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	var readSock string
+	grace := func(s string) time.Duration { readSock = s; return time.Hour }
+	hook := func(ev string) { HitlHook(strings.NewReader(ev), noAutoExit, grace) }
+
+	before := time.Now()
+	hook(`{"hook_event_name":"Stop","background_tasks":[{"id":"b1"}]}`)
+	if readSock != sock {
+		t.Errorf("setting read for socket %q, want the pane's %q", readSock, sock)
+	}
+	s, err := Sessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s["mc-g"].Waiting; got != NotWaiting {
+		t.Errorf("waiting after a Stop with pending work = %q, want unset", got)
+	}
+	n, _ := strconv.ParseInt(opt("@grace"), 10, 64)
+	if dl := time.Unix(n, 0); dl.Before(before.Add(time.Hour).Truncate(time.Second)) || dl.After(time.Now().Add(time.Hour)) {
+		t.Fatalf("@grace = %q, want about now+1h", opt("@grace"))
+	}
+	hook(`{"hook_event_name":"PermissionRequest"}`)
+	hook(`{"hook_event_name":"PostToolUse"}`)
+	if opt("@grace") == "" {
+		t.Error("@grace dropped by an ask or a tool run, want kept")
+	}
+	hook(`{"hook_event_name":"UserPromptSubmit"}`)
+	if got := opt("@grace"); got != "" {
+		t.Errorf("@grace after a reply = %q, want unset", got)
+	}
+	hook(`{"hook_event_name":"Stop","session_crons":[{"id":"c1"}]}`)
+	hook(`{"hook_event_name":"StopFailure","background_tasks":[{"id":"b1"}]}`)
+	if got := opt("@grace"); got != "" {
+		t.Errorf("@grace after a StopFailure = %q, want unset", got)
+	}
+	if s, _ := Sessions(); s["mc-g"].Waiting != WaitTurn {
+		t.Errorf("waiting after a StopFailure = %q, want turn", s["mc-g"].Waiting)
+	}
+}
 
 // hitl-hook against real tmux: a closing-line Stop writes a deadline of now plus
 // the setting to @autofinish, a reply unsets it, and Sessions() reads both.
@@ -192,14 +325,14 @@ func TestHitlHookAutoExitRealTmux(t *testing.T) {
 	before := time.Now()
 	var readSock string
 	HitlHook(strings.NewReader(`{"hook_event_name":"Stop","cwd":"/nonexistent","last_assistant_message":"**The work for this session is finished.**"}`),
-		func(s string) time.Duration { readSock = s; return time.Hour })
+		func(s string) time.Duration { readSock = s; return time.Hour }, noGrace)
 	if readSock != sock {
 		t.Errorf("setting read for socket %q, want the pane's %q", readSock, sock)
 	}
 	if got := deadline(); got.Before(before.Add(time.Hour).Truncate(time.Second)) || got.After(time.Now().Add(time.Hour)) {
 		t.Fatalf("armed deadline = %v, want about now+1h", got)
 	}
-	HitlHook(strings.NewReader(`{"hook_event_name":"UserPromptSubmit"}`), noAutoExit)
+	HitlHook(strings.NewReader(`{"hook_event_name":"UserPromptSubmit"}`), noAutoExit, noGrace)
 	if got := deadline(); !got.IsZero() {
 		t.Errorf("deadline after a reply = %v, want disarmed", got)
 	}

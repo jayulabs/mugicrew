@@ -10,7 +10,7 @@ import (
 func TestFormHintClickEqualsItsKey(t *testing.T) {
 	sg := func(at, title string) func(*testing.T) Model {
 		return func(t *testing.T) Model {
-			m, _ := fileModel(t, false)
+			m := fileModel(t, false)
 			m = sgTo(t, m, at)
 			if title != "" {
 				m = typeText(t, m, title)
@@ -70,7 +70,7 @@ func TestFormHintClickEqualsItsKey(t *testing.T) {
 func TestFormHintInertAndHover(t *testing.T) {
 	for name, m := range map[string]Model{
 		"form":    mouseForm(t),
-		"surgery": func() Model { m, _ := fileModel(t, false); return m.WithMouse(true) }(),
+		"surgery": func() Model { m := fileModel(t, false); return m.WithMouse(true) }(),
 	} {
 		x, y := findHint(t, m, "tab")
 		before := m.View()

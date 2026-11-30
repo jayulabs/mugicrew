@@ -358,9 +358,7 @@ func TestWithThemePaintsFirstViewInPreset(t *testing.T) {
 func TestBeadDetailFollowsAppliedTheme(t *testing.T) {
 	forceANSI256(t)
 	t.Cleanup(func() { applyTheme(darkPalette) })
-	orig := listOpen
-	t.Cleanup(func() { listOpen = orig })
-	listOpen = func() ([]bd.Bead, error) { return mdBeads(), nil }
+	graph(t).Seed(mdBeads()...)
 	dark, err := BeadDetail(nil, nil, "md", 60)
 	if err != nil {
 		t.Fatal(err)

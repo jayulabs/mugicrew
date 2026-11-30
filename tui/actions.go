@@ -112,7 +112,7 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		if s.State == session.Exited {
 			ctx := m.ctx
 			return m.startLaunch(b, bg, func() launchDoneMsg {
-				if err := refuseLegacy(); err != nil {
+				if err := bd.RefuseLegacyTasks(""); err != nil {
 					return launchDoneMsg{b: b, resume: true, refused: true, err: err}
 				}
 				pctx, err := resumeCtx(ctx, b, s.Profile)
@@ -171,7 +171,7 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 func (m Model) launchNow(b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 	ctx, crew := m.ctx, m.crew
 	return m.startLaunch(b, bg, func() launchDoneMsg {
-		if err := refuseLegacy(); err != nil { // before the claim: a refusal acts on nothing
+		if err := bd.RefuseLegacyTasks(""); err != nil { // before the claim: a refusal acts on nothing
 			return launchDoneMsg{b: b, refused: true, err: err}
 		}
 		pctx, profile, err := launchCtx(ctx, b) // before the claim: a refusal neither claims nor pauses
@@ -196,7 +196,7 @@ func (m Model) launchNow(b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		resume := (b.Kind == contract.KindErrand || b.Kind == contract.KindDiscussion || b.Kind == contract.KindCheckup) && b.Status == "in_progress"
 		claim := b.Kind != contract.KindSurgery && !resume
 		if claim {
-			if err := hitlClaim(b.ID); err != nil {
+			if err := bd.Claim(b.ID); err != nil {
 				var held *bd.HeldError
 				switch {
 				case errors.As(err, &held):
@@ -210,7 +210,7 @@ func (m Model) launchNow(b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		d, _ := route.Route(b) // startSession routes too: a route error never reaches the busy check
 		err = startSession(b, c)
 		if err != nil && claim {
-			_ = hitlUnclaim(b.ID) // ponytail: a failed release strands the claim; bd unclaim by hand
+			_ = bd.Unclaim(b.ID) // ponytail: a failed release strands the claim; bd unclaim by hand
 		}
 		msg := launchDoneMsg{b: b, context: contexts.Owner(b, d.Container), branch: d.Branch, err: err}
 		if _, busy := contexts.Busy(msg.owner(), err, d.Branch); busy {
@@ -573,7 +573,7 @@ func (m Model) transcript(id string) (tea.Model, tea.Cmd) {
 func (m Model) runNowGo(bead bd.Bead, force bool) (tea.Model, tea.Cmd) {
 	crews, ctx := m.crew, m.ctx
 	return m.startAct(bead.ID, "dispatching", func() writeDoneMsg {
-		if err := refuseLegacy(); err != nil {
+		if err := bd.RefuseLegacyTasks(""); err != nil {
 			return writeDoneMsg{bead.ID, func(m Model) (tea.Model, tea.Cmd) {
 				m.setStatus(err.Error())
 				return m, nil
@@ -606,9 +606,9 @@ func (m Model) togglePause(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 		m.setStatus(b.ID + ": closed beads are never dispatched")
 		return m, nil
 	}
-	id, verb, doing, write, done, why := b.ID, "pause", "pausing", pauseBead, "paused "+b.ID, ""
+	id, verb, doing, write, done, why := b.ID, "pause", "pausing", bd.Pause, "paused "+b.ID, ""
 	if bd.PausedBy(b, bd.PausedManual) {
-		verb, doing, write, done = "unpause", "unpausing", unpauseBead, "unpaused "+b.ID
+		verb, doing, write, done = "unpause", "unpausing", bd.Unpause, "unpaused "+b.ID
 		if anc := g.inheritedPause(&b); anc != "" {
 			why = " — still paused via " + anc
 		} else if b.Kind == contract.KindInitiative {
@@ -653,8 +653,9 @@ type prioFlashMsg struct {
 const minPriority, maxPriority = 0, 4
 
 // bumpPriority moves b's priority by d (-1 raises, +1 lowers) with one background
-// `bd update <id> --priority N`, then reloads (ADR 0098 §4). Past P0/P4 or on a
-// closed bead nothing is written and the status says why.
+// SetField of the priority, an accepted race that never waits behind a land (ADR 0438 §2),
+// then reloads (ADR 0098 §4). Past P0/P4 or on a closed bead nothing is written and the
+// status says why.
 func (m Model) bumpPriority(b bd.Bead, d int) (tea.Model, tea.Cmd) {
 	if b.Status == "closed" {
 		m.setStatus(b.Title + " is closed — priority unchanged")
@@ -667,7 +668,7 @@ func (m Model) bumpPriority(b bd.Bead, d int) (tea.Model, tea.Cmd) {
 	}
 	id := b.ID
 	return m.startAct(id, "updating", func() writeDoneMsg {
-		err := updateBead(id, []string{"--priority", strconv.Itoa(p)})
+		err := bd.SetField(id, bd.Priority, strconv.Itoa(p), bd.AcceptedRace("0438", "2: priority bump"))
 		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
 			// Echo on the bead as it is now, so a press before the reload steps from p.
 			echo := fmt.Sprintf("%s → P%d", id, p)
@@ -681,7 +682,7 @@ func (m Model) bumpPriority(b bd.Bead, d int) (tea.Model, tea.Cmd) {
 					echo += fmt.Sprintf("; still dispatches as P%d %s", eff, g.inheritSource(src))
 					m.prioFlash, m.prioFlashSeq = id, m.prioFlashSeq+1
 					seq := m.prioFlashSeq
-					flash = tea.Tick(prioFlashFor, func(time.Time) tea.Msg { return prioFlashMsg{id, seq} })
+					flash = timerCmd(prioFlashFor, func(time.Time) tea.Msg { return prioFlashMsg{id, seq} })
 				}
 			}
 			next, cmd := m.doneOrErr("priority", echo, err)

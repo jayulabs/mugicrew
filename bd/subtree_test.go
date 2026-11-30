@@ -1,8 +1,8 @@
 package bd
 
 import (
+	"maps"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -16,61 +16,52 @@ var subtreeFixture = map[string][2]string{
 	"T": {"", "task"}, "T.1": {"T", "task"}, "S": {"", "task"},
 }
 
-// subtreeRows is what E returns on the fixture, computed by hand-listed rule: R =
-// coalesce(grandparent, parent, X); rows R (+type), its children, its grandchildren.
-func subtreeRows(x string) [][]string {
-	if _, ok := subtreeFixture[x]; !ok {
-		return nil
-	}
-	parent := func(i string) string { return subtreeFixture[i][0] }
-	r := x
-	if p := parent(x); p != "" {
-		r = p
-		if g := parent(p); g != "" {
-			r = g
+// subtreeSkeleton is the fixture as a skeleton: one parent-child edge per child.
+func subtreeSkeleton() Skeleton {
+	var sk Skeleton
+	for _, id := range slices.Sorted(maps.Keys(subtreeFixture)) {
+		f := subtreeFixture[id]
+		sk.Beads = append(sk.Beads, SkeletonBead{ID: id, Status: "closed", Type: f[1]})
+		if f[0] != "" {
+			sk.Edges = append(sk.Edges, SkeletonEdge{From: id, To: f[0], Type: "parent-child"})
 		}
 	}
-	rows := [][]string{{r, subtreeFixture[r][1]}}
-	for _, id := range slices.Sorted(func(y func(string) bool) {
-		for k := range subtreeFixture {
-			if !y(k) {
-				return
-			}
-		}
-	}) {
-		if p := parent(id); p == r || (p != "" && parent(p) == r) {
-			rows = append(rows, []string{id, ""})
-		}
+	return sk
+}
+
+// skelCore is a Core whose Skeleton is sk and whose List answers an id read from subtreeFixture,
+// recording the ids asked for. Any other read is the embedded nil Core's panic: the five reads
+// touch no other bd.
+type skelCore struct {
+	Core
+	sk      Skeleton
+	fetched []string
+}
+
+func (c *skelCore) Skeleton() (Skeleton, error) { return c.sk, nil }
+
+func (c *skelCore) List(q Query) ([]Bead, error) {
+	c.fetched = q.IDs
+	var out []Bead
+	for _, id := range q.IDs {
+		out = append(out, Bead{ID: id, Status: "closed", Parent: subtreeFixture[id][0]})
 	}
-	return rows
+	return out, nil
+}
+
+func useSkeleton(t *testing.T, c Core) {
+	t.Helper()
+	old := core
+	t.Cleanup(func() { core = old })
+	core = c
 }
 
 func runSubtree(t *testing.T, x string, snapshot map[string]Bead) (Subtree, bool, []string, error) {
 	t.Helper()
-	orun := run
-	t.Cleanup(func() { run = orun })
-	var fetched []string
-	run = func(args ...string) (string, error) {
-		if args[0] == "sql" {
-			if q := args[len(args)-1]; !strings.Contains(q, "'"+x+"'") {
-				t.Errorf("E does not name %s: %s", x, q)
-			}
-			var sb strings.Builder
-			sb.WriteString("id,issue_type\n")
-			for _, r := range subtreeRows(x) {
-				sb.WriteString(r[0] + "," + r[1] + "\n")
-			}
-			return sb.String(), nil
-		}
-		fetched = strings.Split(args[5], ",")
-		var js []string
-		for _, id := range fetched {
-			js = append(js, `{"id":"`+id+`","status":"closed","parent":"`+subtreeFixture[id][0]+`"}`)
-		}
-		return "[" + strings.Join(js, ",") + "]", nil
-	}
+	c := &skelCore{sk: subtreeSkeleton()}
+	useSkeleton(t, c)
 	st, ok, err := ListSubtree(x, snapshot)
-	return st, ok, fetched, err
+	return st, ok, c.fetched, err
 }
 
 func TestListSubtreeHeads(t *testing.T) {
@@ -147,12 +138,5 @@ func TestSubtreeStraysFlagsChainNotEndingAtHead(t *testing.T) {
 	got := strays("H", []string{"H", "a", "b", "x"}, fetched, nil)
 	if !slices.Equal(got, []string{"x"}) {
 		t.Errorf("strays = %v", got)
-	}
-}
-
-func TestSubtreeQueryQuotesID(t *testing.T) {
-	q := subtreeQuery("a'b")
-	if !strings.Contains(q, "'a''b'") || strings.Contains(q, "%[") || strings.Contains(q, "with ") {
-		t.Errorf("query = %s", q)
 	}
 }

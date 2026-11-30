@@ -33,7 +33,7 @@ func TestEnterOnLiveAFKRowRefuses(t *testing.T) {
 		t.Errorf("live hints %q name enter", h)
 	}
 	m, cmd := at(t, m, "live", enterKey())
-	if cmd != nil || statusOf(m) != "live is running — t shows it · x aborts it" || len(*opened) != 0 || has(*calls, "readyFrontier") {
+	if cmd != nil || statusOf(m) != "live is running — t shows it · x aborts it" || len(*opened) != 0 || has(*calls, "claimBead") {
 		t.Errorf("cmd=%v status=%q opened=%v calls=%v", cmd != nil, statusOf(m), *opened, *calls)
 	}
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/jira"
 )
@@ -96,16 +97,20 @@ func TestNewMenuRowsOpenForms(t *testing.T) {
 }
 
 func TestNewMenuDiscussionRow(t *testing.T) {
-	var titles []string
-	old := newDiscussion
-	newDiscussion = func(title, _ string) (string, error) { titles = append(titles, title); return "d1", nil }
-	defer func() { newDiscussion = old }()
-	_, cmd := send(t, press(t, graphModel(t, 120, 30), runeKey("n")), runeKey("d"))
-	if cmd == nil {
-		t.Fatal("n d started nothing")
+	m, cmd := send(t, press(t, graphModel(t, 120, 30), runeKey("n")), runeKey("d"))
+	if titles := filedOf(t, contract.KindDiscussion); cmd != nil || len(titles) != 0 || len(m.modals) == 0 || m.modals[len(m.modals)-1].title != "New Discussion" {
+		t.Fatalf("n d: want the form and nothing filed, got cmd %v, filed %v", cmd != nil, titles)
 	}
-	if msg, ok := cmd().(discussionCreatedMsg); !ok || msg.err != nil || len(titles) != 1 || !strings.HasPrefix(titles[0], "Discussion ") {
-		t.Errorf("n d: titles %v", titles)
+	m = typeText(t, m, " Plan ")
+	_, cmd = send(t, m, enterKey())
+	if cmd == nil {
+		t.Fatal("enter started nothing")
+	}
+	if msg, ok := cmd().(discussionCreatedMsg); !ok || msg.err != nil {
+		t.Errorf("n d enter: %+v", msg)
+	}
+	if got := filedOf(t, contract.KindDiscussion); len(got) != 1 || got[0].Title != "Plan" {
+		t.Errorf("n d enter filed %+v, want one discussion titled Plan", got)
 	}
 }
 

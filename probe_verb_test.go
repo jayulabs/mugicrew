@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
@@ -21,18 +26,13 @@ var probeWS = forge.Project{Host: "gl.example.com", ID: "ns%2Fp"}
 func fakeProbeForge(t *testing.T, strategy string, mrs map[string]string, open map[string]string, pipelines map[string]string) {
 	t.Helper()
 	oStrat, oProj, oGet, oFind, oPl, oMain := git.LandStrategyName, forgeProject, getMR, probeFindOpenMR, probeGetPipeline, probeMainPipeline
-	oShow, oRepoOf, oRepoProj := probeShow, probeRepoOf, probeRepoProject
+	oRepoOf, oRepoProj := probeRepoOf, probeRepoProject
 	t.Cleanup(func() {
 		git.LandStrategyName, forgeProject, getMR, probeFindOpenMR, probeGetPipeline, probeMainPipeline = oStrat, oProj, oGet, oFind, oPl, oMain
-		probeShow, probeRepoOf, probeRepoProject = oShow, oRepoOf, oRepoProj
+		probeRepoOf, probeRepoProject = oRepoOf, oRepoProj
 	})
-	// a bead named "nest-*" lives in the nested context repo, which has its own Forge project
-	probeShow = func(id string) (bd.Bead, error) {
-		if strings.HasPrefix(id, "nest-") {
-			return bd.Bead{ID: id, Labels: []string{"context:nest"}}, nil
-		}
-		return bd.Bead{ID: id}, nil
-	}
+	// the beads the branches name; nest-cp lives in the nested context repo, which has its own Forge project
+	bdtest.New(t, bd.Bead{ID: "x"}, bd.Bead{ID: "none"}, bd.Bead{ID: "nest-cp", Labels: []string{"context:nest"}})
 	probeRepoOf = func(b bd.Bead) git.Repo {
 		if bd.ContextOf(b) == "nest" {
 			return "/ws/nest"
@@ -146,22 +146,15 @@ func TestProbeNeedsAForge(t *testing.T) {
 // the refs read and the fetches made.
 func fakeProbeLand(t *testing.T, strategy string, beads map[string]bd.Bead, landed map[string]error) (fetches, reads *[]string) {
 	t.Helper()
-	oStrat, oShow, oTgt, oRepoOf, oRepos, oFetch, oRemote, oLanded, oScan, oMain :=
-		git.LandStrategyName, probeShow, probeRollbackTarget, probeRepoOf, probeRepos, probeFetch, probeForgeRemote, probeLandedOn, probeForeignScan, probeMainline
+	oStrat, oRepoOf, oRepos, oFetch, oRemote, oLanded, oScan, oMain :=
+		git.LandStrategyName, probeRepoOf, probeRepos, probeFetch, probeForgeRemote, probeLandedOn, probeForeignScan, probeMainline
 	t.Cleanup(func() {
-		git.LandStrategyName, probeShow, probeRollbackTarget, probeRepoOf, probeRepos, probeFetch, probeForgeRemote, probeLandedOn, probeForeignScan, probeMainline =
-			oStrat, oShow, oTgt, oRepoOf, oRepos, oFetch, oRemote, oLanded, oScan, oMain
+		git.LandStrategyName, probeRepoOf, probeRepos, probeFetch, probeForgeRemote, probeLandedOn, probeForeignScan, probeMainline =
+			oStrat, oRepoOf, oRepos, oFetch, oRemote, oLanded, oScan, oMain
 	})
 	fetches, reads = new([]string), new([]string)
 	git.LandStrategyName = func() (string, error) { return strategy, nil }
-	probeShow = func(id string) (bd.Bead, error) {
-		b, ok := beads[id]
-		if !ok {
-			return bd.Bead{}, errors.New("no such bead " + id)
-		}
-		return b, nil
-	}
-	probeRollbackTarget = func(id string) (string, bool, error) { return "mc-cp", id == "mc-rb", nil }
+	bdtest.New(t, slices.Collect(maps.Values(beads))...)
 	probeRepoOf = func(b bd.Bead) git.Repo {
 		if bd.ContextOf(b) == "nest" {
 			return "/ws/nest"
@@ -197,7 +190,7 @@ func TestProbeLandedAndForeign(t *testing.T) {
 		"mc-no":  {ID: "mc-no", Kind: contract.KindCheckpoint},
 		"mc-fo":  {ID: "mc-fo", Kind: contract.KindCheckpoint},
 		"mc-ne":  {ID: "mc-ne", Kind: contract.KindCheckpoint, Labels: []string{"context:nest"}},
-		"mc-rb":  {ID: "mc-rb", Kind: contract.KindRollback},
+		"mc-rb":  {ID: "mc-rb", Kind: contract.KindRollback, Related: []string{"mc-cp"}},
 		"mc-tsk": {ID: "mc-tsk", Kind: contract.KindBuild},
 	}
 	landed := map[string]error{
@@ -266,4 +259,65 @@ func TestProbeLandedAndForeignErrors(t *testing.T) {
 			t.Errorf("probe %v = %q, %v; want an error and no output", args, out.String(), err)
 		}
 	}
+}
+
+func TestProbeLandedAndForeignUnderPushFetchHelperFreeAndFallBackWithWarning(t *testing.T) {
+	fetches, reads := fakeProbeLand(t, git.LandStrategyPush, map[string]bd.Bead{"mc-cp": {ID: "mc-cp", Kind: contract.KindCheckpoint}}, nil)
+	var pushFetches []string
+	var answer error
+	oPush := probeFetchPush
+	t.Cleanup(func() { probeFetchPush = oPush })
+	probeFetchPush = func(r git.Repo, remote string) (string, error) {
+		pushFetches = append(pushFetches, string(r)+"@"+remote)
+		if answer != nil {
+			return "", answer
+		}
+		return "refs/remotes/origin/main", nil
+	}
+	var out bytes.Buffer
+	if err := runProbe([]string{"landed", "mc-cp"}, &out); err != nil || out.String() != "landed\n" {
+		t.Fatalf("probe landed = %q, %v", out.String(), err)
+	}
+	if len(*fetches) != 0 || len(pushFetches) != 1 || (*reads)[0] != " refs/remotes/origin/main Checkpoint: mc-cp" {
+		t.Errorf("glab fetches %q push fetches %q reads %q; want the helper-free fetch and the tracking ref", *fetches, pushFetches, *reads)
+	}
+
+	answer = &git.RemoteNoAnswer{Remote: "origin", Stage: "fetch", Stderr: "gone"}
+	*reads = nil
+	out.Reset()
+	var warned bytes.Buffer
+	oldWarn := probeWarn
+	probeWarn = &warned
+	t.Cleanup(func() { probeWarn = oldWarn })
+	if err := runProbe([]string{"foreign"}, &out); err != nil || out.String() != "none\n" {
+		t.Errorf("probe foreign with no answer = %q, %v; want success", out.String(), err)
+	}
+	if len(*reads) != 1 || (*reads)[0] != " main scan" || !strings.Contains(warned.String(), "origin") {
+		t.Errorf("reads %q warning %q; want local main and a warning naming origin", *reads, warned.String())
+	}
+}
+
+func TestProbeMRAndPipelineAreRefusedUnderPush(t *testing.T) {
+	fakeProbeForge(t, git.LandStrategyPush, nil, nil, nil)
+	for _, args := range [][]string{{"mr", "!1"}, {"pipeline", "!1", "--main"}} {
+		err := runProbe(args, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "land_strategy=push") {
+			t.Errorf("probe %v under push = %v; want a refusal naming push", args, err)
+		}
+	}
+}
+
+func captureStderr(t *testing.T, f func()) string {
+	t.Helper()
+	old := os.Stderr
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wr
+	f()
+	wr.Close()
+	os.Stderr = old
+	b, _ := io.ReadAll(rd)
+	return string(b)
 }

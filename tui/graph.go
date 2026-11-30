@@ -382,6 +382,7 @@ func jumpTo[R any](rows []R, i, d int, head func(R) bool) int {
 // graphData is the slice of the shell's live data the Graph reads: the shell hands
 // it over before every update and view, so the tab never holds a stale copy.
 type graphData struct {
+	actRow        bool // set on a copy while drawing an Actionable row: a dead bead then reads ✕ and names its key (ADR 0439 §4)
 	beads         []bd.Bead
 	live          map[string]bool
 	orphans       map[string]bool // the Orphaned-claim reading: in_progress AFK id → orphaned

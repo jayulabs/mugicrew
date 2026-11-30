@@ -355,3 +355,20 @@ func TestSetFieldStripsOnlyTheTitle(t *testing.T) {
 		t.Errorf("title = %q, want a strip-to-nothing title kept", b.Title)
 	}
 }
+
+// SearchClosed on a seeded fake picks the longest word, filters the rest client-side and
+// returns only closed hits, with no CLI call.
+func TestSearchClosedOverCore(t *testing.T) {
+	f := bdtest.New(t,
+		bd.Bead{ID: "t-1", Title: "Fix login bug", Status: "closed", Parent: "t-0"},
+		bd.Bead{ID: "t-2", Title: "Fix logout", Status: "closed"},
+		bd.Bead{ID: "t-3", Title: "Fix login bug open", Status: "open"},
+	)
+	got, err := bd.SearchClosed("fix BUG login")
+	if err != nil || len(got) != 1 || got[0].ID != "t-1" || got[0].Parent != "t-0" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if i := f.CallIndex(func(c string) bool { return c == "SearchClosed login" }); i < 0 {
+		t.Errorf("calls = %v; want a search on the longest word", f.Calls())
+	}
+}

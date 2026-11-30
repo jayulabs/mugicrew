@@ -100,10 +100,11 @@ func TestNestedLaunchPrefix2RealTmux(t *testing.T) {
 				}
 				cmd := []string{"env"}
 				if tc.unnested {
-					cmd = append(cmd, "-u", "TMUX", "-u", "TMUX_PANE")
+					// A stale inherited flag, on any host.
+					cmd = append(cmd, "-u", "TMUX", "-u", "TMUX_PANE", NestedEnv+"=1")
 				}
 				cmd = append(cmd, launcherSock+"="+in, launcherExe+"="+exe, "XDG_RUNTIME_DIR="+dir,
-					os.Args[0], "-test.run=^TestLauncherHelper$")
+					os.Args[0])
 				tm(out, "respawn-pane", "-k", "-t", "="+term+":", strings.Join(cmd, " "))
 				want := i + 1
 				for deadline := time.Now().Add(10 * time.Second); len(strings.Fields(tm(in, "list-clients", "-F", "#{session_name}"))) != want; time.Sleep(50 * time.Millisecond) {
@@ -121,8 +122,18 @@ func TestNestedLaunchPrefix2RealTmux(t *testing.T) {
 			}
 			for _, f := range files {
 				b, _ := os.ReadFile(f)
-				if has := slices.Contains(strings.Split(string(b), "\x00"), NestedEnv+"=1"); has == tc.unnested {
-					t.Errorf("%s carries %s = %v, want %v", filepath.Base(f), NestedEnv, has, !tc.unnested)
+				var vals []string
+				for _, e := range strings.Split(string(b), "\x00") {
+					if k, v, _ := strings.Cut(e, "="); k == NestedEnv {
+						vals = append(vals, v)
+					}
+				}
+				want := []string{"1"}
+				if tc.unnested {
+					want = nil
+				}
+				if !slices.Equal(vals, want) { // names and values of this flag only, never the file
+					t.Errorf("%s carries %d %s entries %q, want %q", filepath.Base(f), len(vals), NestedEnv, vals, want)
 				}
 			}
 			bindings := 0

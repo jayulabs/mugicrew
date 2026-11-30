@@ -32,6 +32,7 @@ func TestJiraKeyOfWalk(t *testing.T) {
 		{"non-jira ref ignored", "cp", chain, func(m map[string]Bead) { m["sig"] = m["gh"]; delete(m, "ini") }, ""},
 		{"missing edge stops", "cp", map[string]string{"cp/spec": "sp"}, func(m map[string]Bead) { delete(m, "ini") }, ""},
 		{"parent not an initiative", "cp", nil, func(m map[string]Bead) { m["ini"] = Bead{ID: "ini", ExternalRef: "jira-X-1"} }, ""},
+		{"respin chart reaches the signal of its landed chart", "rc", map[string]string{"rc/signal": "sig"}, func(m map[string]Bead) { m["rc"] = Bead{ID: "rc", Kind: contract.KindChart}; delete(m, "ini") }, "SIG-1"},
 		{"cycle terminates", "cp", map[string]string{"cp/spec": "sp", "sp/chart": "cp"}, func(m map[string]Bead) { delete(m, "ini") }, ""},
 	} {
 		m := map[string]Bead{}

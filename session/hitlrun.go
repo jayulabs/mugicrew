@@ -53,19 +53,6 @@ var (
 	removeWorktree = removeSessionWorktree
 )
 
-// publish is bd.Publish, showBead / successorOf / listDrafts the graph reads that
-// gate its close, and releaseClaim a clean exit's release (settle); vars so
-// HitlRun is testable without a live bd.
-var (
-	publish      = bd.Publish
-	showBead     = bd.Show
-	successorOf  = bd.SuccessorOf
-	listDrafts   = bd.Drafts
-	releaseClaim = bd.Unclaim
-	updateBead   = bd.Update
-	tieDrafts    = bd.TieDrafts
-)
-
 // hupGrace is how long a clean exit waits for a drop's hangup to land before
 // publishing: kill-session hangs up the agent and this wrapper together, and Go
 // relays the wrapper's signal asynchronously. A var so tests run fast.
@@ -87,7 +74,7 @@ func PublishDrafts(bead string, attrs []any) error {
 	plan, err := sessionPlan(bead)
 	var ids []string
 	if err == nil {
-		ids, err = publish(bead, plan.edges, plan.closing)
+		ids, err = bd.Publish(bead, plan.edges, plan.closing)
 	}
 	if err == nil {
 		err = postMerges(plan.creator, plan.merges)
@@ -115,7 +102,7 @@ type publishPlan struct {
 // D8; ADR 0357 (mugicrew-a-survey-with-no-fog-finishes…) §7). The widening for a
 // reroute is by kind, not a status-blind SuccessorOf (ADR 0096 §2).
 func sessionPlan(bead string) (publishPlan, error) {
-	b, err := showBead(bead)
+	b, err := bd.Show(bead)
 	if err != nil {
 		return publishPlan{}, err
 	}
@@ -124,7 +111,7 @@ func sessionPlan(bead string) (publishPlan, error) {
 	if b.Kind == contract.KindSurvey || b.Kind == contract.KindGrilling || b.Kind == contract.KindPrototype {
 		// Before anything reads or publishes the Drafts: a defog Draft filed without
 		// --deps still traces to the session bead that raised it.
-		if err := tieDrafts(bead, contract.KindGrilling, contract.KindResearch, contract.KindPrototype); err != nil {
+		if err := bd.TieDrafts(bead, contract.KindGrilling, contract.KindResearch, contract.KindPrototype); err != nil {
 			return publishPlan{}, err
 		}
 	}
@@ -155,7 +142,7 @@ func signalCharted(bead string) (bool, string, error) {
 		kind   contract.Kind
 		reason string
 	}{{contract.KindChart, bd.ChartedReason}, {contract.KindSpec, bd.SpeccedReason}, {contract.KindInitiative, bd.InitiativeReason}} {
-		if id, ok, err := successorOf(bead, o.kind); err != nil || ok {
+		if id, ok, err := bd.SuccessorOf(bead, o.kind); err != nil || ok {
 			return ok, o.reason + " " + id, err
 		}
 	}
@@ -169,14 +156,14 @@ func signalCharted(bead string) (bool, string, error) {
 // notes go first: the stamp is what a retry reads, so a failed unstamp still sees
 // the stamp and converges, where a failed notes write after the unstamp would not.
 func surveyDone(s bd.Bead) (bool, string, error) {
-	chart, err := showBead(s.Parent)
+	chart, err := bd.Show(s.Parent)
 	if err != nil {
 		return false, "", err
 	}
 	if chart.Status == "closed" {
 		return true, bd.PushedBackReason + " " + chart.ID, nil
 	}
-	drafts, err := listDrafts(s.ID)
+	drafts, err := bd.Drafts(s.ID)
 	if err != nil {
 		return false, "", err
 	}
@@ -189,11 +176,11 @@ func surveyDone(s bd.Bead) (bool, string, error) {
 	}
 	const line = "stamp removed at settle: fog seeded"
 	if !bd.HasBodyLine(s.Notes, line) {
-		if err := updateBead(s.ID, []string{"--notes", bd.AppendBodyLine(s.Notes, line)}); err != nil {
+		if err := bd.AppendNotes(s.ID, line); err != nil {
 			return false, "", err
 		}
 	}
-	if err := updateBead(chart.ID, []string{"--remove-label", contract.LabelDefogged}); err != nil {
+	if err := bd.RemoveLabel(chart.ID, contract.LabelDefogged); err != nil {
 		return false, "", err
 	}
 	return true, bd.SeededReason + " " + chart.ID, nil
@@ -211,7 +198,7 @@ func surveyDone(s bd.Bead) (bool, string, error) {
 // Survey).
 // In Go, so the prompt can't skip it.
 func settle(bead string) (branch string, err error) {
-	b, err := showBead(bead)
+	b, err := bd.Show(bead)
 	if err != nil {
 		return "", err
 	}
@@ -219,16 +206,16 @@ func settle(bead string) (branch string, err error) {
 		if b.Kind == contract.KindErrand || b.Kind == contract.KindSurgery || b.Kind == contract.KindDiscussion || b.Kind == contract.KindCheckup {
 			return "", nil
 		}
-		return "", releaseClaim(bead)
+		return "", bd.Unclaim(bead)
 	}
 	if b.Kind != contract.KindSurvey || b.Status != "closed" {
 		return "", nil
 	}
-	chart, err := showBead(b.Parent)
+	chart, err := bd.Show(b.Parent)
 	if err != nil || chart.Status != "closed" {
 		return "", err
 	}
-	if _, ok, err := successorOf(chart.ID, contract.KindSpec); err != nil || ok {
+	if _, ok, err := bd.SuccessorOf(chart.ID, contract.KindSpec); err != nil || ok {
 		return "", err
 	}
 	return git.BranchName(string(contract.KindChart), chart.ID), nil
@@ -369,7 +356,7 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 		// the session closed it.
 		var terr error
 		var kept bool
-		stranded, kept = Backstop(eb, worktree, false, func() { terr = removeWorktree(worktree) }, os.Stdout, sessAttrs...)
+		stranded, kept = Backstop(eb, worktree, false, func() { terr = removeWorktree(worktree) }, os.Stdout, bd.AcceptedRace("0462", "3: hitl backstop after settle"), sessAttrs...)
 		err = terr
 		if stranded {
 			attrs = append(attrs, "stranded", true)
@@ -427,7 +414,41 @@ var (
 	setBar = func(sock, pane, right string) {
 		tmuxCmd(sock, "set-option", "-t", pane, "status-right", right).Run()
 	}
+	// The grace clock's reads and write (ADR 0447 §2): the @grace deadline and
+	// @waiting bit (a failed read is no deadline), and its one write, @waiting=turn
+	// with @grace unset.
+	readGrace = func(sock, pane string) (time.Time, Waiting) {
+		out, err := tmuxCmd(sock, "display-message", "-p", "-t", pane, "#{@grace}\t#{@waiting}").Output()
+		if err != nil {
+			return time.Time{}, NotWaiting
+		}
+		dl, w, _ := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\t")
+		n, err := strconv.ParseInt(dl, 10, 64)
+		if err != nil {
+			return time.Time{}, Waiting(w)
+		}
+		return time.Unix(n, 0), Waiting(w)
+	}
+	settleGrace = func(sock, pane string) {
+		tmuxCmd(sock, "set-option", "-t", pane, "@waiting", string(WaitTurn), ";", "set-option", "-u", "-t", pane, "@grace").Run()
+	}
 )
+
+// graceTick is one poll of the grace clock (Spec D3, ADR 0447 §2), run from the
+// Auto-exit clock's once-a-second loop: once pane's @grace deadline has passed it
+// reads again, so a reply or a Stop racing the deadline wins. Deadline now unset:
+// nothing. Bit ask: the ask stays and the deadline is kept, so a later poll that
+// finds the ask gone sets turn. Otherwise it sets turn and unsets @grace. It writes
+// only @waiting and @grace.
+func graceTick(sock, pane string) {
+	dl, _ := readGrace(sock, pane)
+	if dl.IsZero() || clockNow().Before(dl) {
+		return
+	}
+	if dl, w := readGrace(sock, pane); !dl.IsZero() && w != WaitAsk {
+		settleGrace(sock, pane)
+	}
+}
 
 // autoExitClock is hitl-run's Auto-exit clock (Spec D3, ADR 0111): until
 // done, it polls pane's session about every autoExitPoll, and once its @autofinish
@@ -446,10 +467,11 @@ func autoExitClock(sock, pane, bead string, fire chan<- struct{}, done <-chan st
 			return
 		case <-time.After(autoExitPoll):
 		}
+		graceTick(sock, pane)
 		dl, _ := readAutoExit(sock, pane)
 		if dl.IsZero() {
 			if shown {
-				b, _ := showBead(bead) // ponytail: a failed read restores the open bar; the TUI's next tick flips it
+				b, _ := bd.Show(bead) // ponytail: a failed read restores the open bar; the TUI's next tick flips it
 				setBar(sock, pane, rightBar(bead, b.Status == "closed"))
 				shown = false
 			}
@@ -477,7 +499,7 @@ func onEffort(bead string) (bd.Bead, bool, error) {
 	if bead == "" {
 		return bd.Bead{}, false, nil
 	}
-	b, err := showBead(bead)
+	b, err := bd.Show(bead)
 	if err != nil {
 		return b, false, err
 	}

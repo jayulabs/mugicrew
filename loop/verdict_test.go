@@ -240,6 +240,8 @@ func TestJudge(t *testing.T) {
 		want: Verdict{Runnable: true, Action: ActionRun}})
 
 	// undrained chart
+	add(tc{name: "chart with an open remnant child", b: chart, view: chKids(mk("rm", contract.KindRemnant, "open")), want: Verdict{Cause: CauseUndrained}, wantIDs: []string{"rm"}})
+	add(tc{name: "force does not waive a chart's open remnant", b: chart, frontier: []bd.Bead{}, in: Inputs{Force: true}, view: chKids(mk("rm", contract.KindRemnant, "open")), want: Verdict{Cause: CauseUndrained}, wantIDs: []string{"rm"}}, ModeRunNow)
 	add(tc{name: "chart with an open child", b: chart, view: chKids(mk("o", contract.KindSpec, "open")), want: Verdict{Cause: CauseUndrained}, wantIDs: []string{"o"}})
 	add(tc{name: "chart held closed child", b: chart, view: with(chKids(mk("h", contract.KindSpec, "closed")), func(v *fakeView) { v.efforts = &git.EffortSet{Branches: map[string]bool{"h": true}} }),
 		want: Verdict{Cause: CauseUndrained}, wantIDs: []string{"h"}})

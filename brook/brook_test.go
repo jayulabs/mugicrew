@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/jira"
 	"log/slog"
@@ -167,22 +168,64 @@ type pubCtx struct {
 func (p pubCtx) CloseOnPublish(r string)     { *p.closed = append(*p.closed, r) }
 func (p pubCtx) EdgeOnPublish(contract.Edge) {}
 
-// latchRun drives Run over a latch with fakes for the bd reads, the Jira read and
-// the direct close; it returns the Run error, the Publisher closes and direct closes.
-func latchRun(t *testing.T, body string, openBlocked bool, item jira.Item, jerr error) (err error, published, direct []string, reads int) {
+// seedLatch seeds a per-test fake holding the latch ws-l (body, labels), plus an open
+// bead waiting on it when openBlocked. It returns the fake.
+func seedLatch(t *testing.T, body string, openBlocked bool, labels ...string) *bdtest.Fake {
 	t.Helper()
-	oShow, oOpen, oSite, oRead, oClose := showBead, hasOpenBlocked, jiraSite, readJira, closeBead
-	t.Cleanup(func() { showBead, hasOpenBlocked, jiraSite, readJira, closeBead = oShow, oOpen, oSite, oRead, oClose })
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindLatch, Title: "Jira ABC-1 is done", Description: body}, nil
+	g := bdtest.New(t, bd.Bead{ID: "ws-l", Kind: contract.KindLatch, Status: "open", Title: "Jira ABC-1 is done", Description: body, Labels: labels})
+	if openBlocked {
+		g.Seed(bd.Bead{ID: "ws-w", Kind: contract.KindBuild, Status: "open", BlockedBy: []string{"ws-l"}})
 	}
-	hasOpenBlocked = func(string) (bool, error) { return openBlocked, nil }
+	return g
+}
+
+// installJira installs the Jira seams: the site and a read returning item, jerr, counting reads.
+func installJira(t *testing.T, item jira.Item, jerr error) *int {
+	t.Helper()
+	reads := new(int)
+	oSite, oRead := jiraSite, readJira
+	t.Cleanup(func() { jiraSite, readJira = oSite, oRead })
 	jiraSite = func() string { return "acme.atlassian.net" }
-	readJira = func(key, site string) (jira.Item, error) { reads++; return item, jerr }
-	closeBead = func(id, r string) error { direct = append(direct, r); return nil }
+	readJira = func(key, site string) (jira.Item, error) { *reads++; return item, jerr }
+	return reads
+}
+
+// latchRun seeds the latch graph and the Jira seams, then runs Brook over it: it returns the Run
+// error, the Publisher closes, the fake and the Jira read count.
+func latchRun(t *testing.T, body string, openBlocked bool, item jira.Item, jerr error) (err error, published []string, g *bdtest.Fake, reads int) {
+	t.Helper()
+	g = seedLatch(t, body, openBlocked)
+	n := installJira(t, item, jerr)
 	err = Brook{}.Run(pubCtx{closed: &published}, contract.Bead{ID: "ws-l", Kind: contract.KindLatch})
+	return err, published, g, *n
+}
+
+// closedDirect is the reasons the latch was closed with directly through bd (no Publisher).
+func closedDirect(g *bdtest.Fake) (reasons []string) {
+	for _, b := range g.ClosedByRun() {
+		reasons = append(reasons, b.CloseReason)
+	}
 	return
 }
+
+// writeCalls is the fake's label and close writes in order, without reads.
+func writeCalls(g *bdtest.Fake) (out []string) {
+	for _, c := range g.Calls() {
+		if strings.HasPrefix(c, "AddLabels ") || strings.HasPrefix(c, "RemoveLabel ") || strings.HasPrefix(c, "Close ") {
+			out = append(out, c)
+		}
+	}
+	return
+}
+
+// labelsOf is the latch's sorted labels now.
+func labelsOf(g *bdtest.Fake) []string {
+	l := slices.Clone(g.Bead("ws-l").Labels)
+	slices.Sort(l)
+	return l
+}
+
+func sorted(l ...string) []string { slices.Sort(l); return l }
 
 const watches = "Watches: jira ABC-1\nhttps://acme.atlassian.net/browse/ABC-1\n\nsummary"
 
@@ -201,14 +244,16 @@ func TestLatchDoneClosesWithReason(t *testing.T) {
 }
 
 func TestLatchNotDoneStaysOpen(t *testing.T) {
-	err, pub, direct, reads := latchRun(t, watches, true, jira.Item{Status: "In Progress", Category: "indeterminate"}, nil)
+	err, pub, g, reads := latchRun(t, watches, true, jira.Item{Status: "In Progress", Category: "indeterminate"}, nil)
+	direct := closedDirect(g)
 	if err != nil || reads != 1 || len(pub)+len(direct) != 0 {
 		t.Fatalf("err=%v reads=%d published=%q direct=%q", err, reads, pub, direct)
 	}
 }
 
 func TestLatchReadErrorIsReturned(t *testing.T) {
-	err, pub, direct, _ := latchRun(t, watches, true, jira.Item{}, errors.New("boom"))
+	err, pub, g, _ := latchRun(t, watches, true, jira.Item{}, errors.New("boom"))
+	direct := closedDirect(g)
 	if err == nil || len(pub)+len(direct) != 0 {
 		t.Fatalf("err=%v published=%q direct=%q", err, pub, direct)
 	}
@@ -228,12 +273,11 @@ func TestLatchBadWatchesLineIsError(t *testing.T) {
 }
 
 func TestLatchClosesDirectlyWithoutPublisher(t *testing.T) {
-	latchRun(t, watches, true, jira.Item{}, nil) // installs the fakes
-	var direct []string
-	closeBead = func(id, r string) error { direct = append(direct, r); return nil }
-	readJira = func(string, string) (jira.Item, error) { return jira.Item{Status: "Done", Category: "done"}, nil }
-	if err := (Brook{}).Run(stubCtx{}, contract.Bead{ID: "ws-l", Kind: contract.KindLatch}); err != nil || len(direct) != 1 {
-		t.Fatalf("err=%v direct=%q", err, direct)
+	g := seedLatch(t, watches, true)
+	installJira(t, jira.Item{Status: "Done", Category: "done"}, nil)
+	err := (Brook{}).Run(stubCtx{}, contract.Bead{ID: "ws-l", Kind: contract.KindLatch})
+	if got := g.Bead("ws-l"); err != nil || got.Status != "closed" || got.CloseReason != "completed: jira ABC-1 reached Done (Done)" {
+		t.Fatalf("err=%v latch %q %q", err, got.Status, got.CloseReason)
 	}
 }
 
@@ -247,27 +291,30 @@ func TestRunStillErrorsForOtherKinds(t *testing.T) {
 
 const mrWatches = "Watches: mr gitlab.com/grp/sub/proj!7\nhttps://gitlab.com/grp/sub/proj/-/merge_requests/7\n\ntitle"
 
-// mrRun drives Run over an MR latch carrying labels; it returns the Run error, the
-// published closes and the pause/unpause calls ("pause unmet", "unpause unmet").
-func mrRun(t *testing.T, openBlocked bool, state string, rerr error, labels ...string) (err error, published, writes []string, reads int) {
+// installMR installs the MR read; it counts reads and checks the project and iid.
+func installMR(t *testing.T, state string, rerr error) *int {
 	t.Helper()
-	latchRun(t, mrWatches, openBlocked, jira.Item{}, nil) // installs the bd fakes
-	oPause, oUnpause, oRead := pauseBead, unpauseBead, readMR
-	t.Cleanup(func() { pauseBead, unpauseBead, readMR = oPause, oUnpause, oRead })
-	pauseBead = func(id, c string) error { writes = append(writes, "pause "+c); return nil }
-	unpauseBead = func(id, c string) error { writes = append(writes, "unpause "+c); return nil }
-	showBead = func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindLatch, Description: mrWatches, Labels: labels}, nil
-	}
+	reads := new(int)
+	oRead := readMR
+	t.Cleanup(func() { readMR = oRead })
 	readMR = func(p forge.Project, iid int) (*forge.MR, error) {
-		reads++
+		*reads++
 		if p.Path() != "grp/sub/proj" || iid != 7 {
 			t.Fatalf("read %v!%d", p, iid)
 		}
 		return &forge.MR{State: state}, rerr
 	}
+	return reads
+}
+
+// mrRun seeds an MR latch carrying labels and the MR read, then runs Brook over it: it returns
+// the Run error, the published closes, the fake and the MR read count.
+func mrRun(t *testing.T, openBlocked bool, state string, rerr error, labels ...string) (err error, published []string, g *bdtest.Fake, reads int) {
+	t.Helper()
+	g = seedLatch(t, mrWatches, openBlocked, labels...)
+	n := installMR(t, state, rerr)
 	err = Brook{}.Run(pubCtx{closed: &published}, contract.Bead{ID: "ws-l", Kind: contract.KindLatch})
-	return
+	return err, published, g, *n
 }
 
 func TestMRLatch(t *testing.T) {
@@ -279,27 +326,36 @@ func TestMRLatch(t *testing.T) {
 		labels     []string
 		wantErr    string
 		wantClosed []string
-		wantWrites []string
-		wantCause  string // cause= on the event
-		wantEvent  string // effort.paused / effort.resumed
+		wantLabels []string
+		wantOrder  []string // the latch's label writes in order, when the order is the subject
+		wantCause  string   // cause= on the event
+		wantEvent  string   // effort.paused / effort.resumed
 		wantAttrs  []string
 	}{
 		{name: "merged", state: forge.StateMerged, wantClosed: []string{"completed: mr grp/sub/proj!7 merged"}},
 		{name: "opened", state: forge.StateOpened},
-		{name: "opened lifts unmet", state: forge.StateOpened, labels: []string{"paused:unmet"}, wantWrites: []string{"unpause unmet"}, wantCause: "unmet", wantEvent: "effort.resumed"},
-		{name: "closed pauses unmet", state: forge.StateClosed, wantWrites: []string{"pause unmet"}, wantCause: "unmet", wantEvent: "effort.paused", wantAttrs: []string{"grp/sub/proj!7", "state=closed"}},
-		{name: "not found pauses unmet", rerr: fmt.Errorf("get: %w", forge.ErrNotFound), wantWrites: []string{"pause unmet"}, wantCause: "unmet", wantEvent: "effort.paused", wantAttrs: []string{"grp/sub/proj!7", "state=not-found"}},
+		{name: "opened lifts unmet", state: forge.StateOpened, labels: []string{"paused:unmet", "unmet:mr"}, wantLabels: []string{}, wantCause: "unmet", wantEvent: "effort.resumed"},
+		{name: "closed pauses unmet", state: forge.StateClosed, wantOrder: []string{"AddLabels ws-l", "AddLabels ws-l"}, wantLabels: []string{"paused:unmet", "unmet:mr"}, wantCause: "unmet", wantEvent: "effort.paused", wantAttrs: []string{"grp/sub/proj!7", "state=closed"}},
+		{name: "not found pauses unmet", rerr: fmt.Errorf("get: %w", forge.ErrNotFound), wantLabels: []string{"paused:unmet", "unmet:mr"}, wantCause: "unmet", wantEvent: "effort.paused", wantAttrs: []string{"grp/sub/proj!7", "state=not-found"}},
+		{name: "closed again keeps its case", state: forge.StateClosed, labels: []string{"paused:unmet", "unmet:mr"}, wantLabels: []string{"paused:unmet", "unmet:mr"}, wantCause: "unmet", wantEvent: "effort.paused"},
+		{name: "closed replaces another case", state: forge.StateClosed, wantOrder: []string{"AddLabels ws-l", "RemoveLabel ws-l", "AddLabels ws-l"}, labels: []string{"paused:unmet", "unmet:environment"}, wantLabels: []string{"paused:unmet", "unmet:mr"}, wantCause: "unmet", wantEvent: "effort.paused"},
 		{name: "other state", state: "locked", wantErr: "unexpected state"},
 		{name: "other read error", rerr: boom, wantErr: "boom"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evs := captureEvents(t)
-			err, pub, writes, _ := mrRun(t, true, tc.state, tc.rerr, tc.labels...)
+			err, pub, g, _ := mrRun(t, true, tc.state, tc.rerr, tc.labels...)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err=%v, want %q", err, tc.wantErr)
 			}
-			if !slices.Equal(pub, tc.wantClosed) || !slices.Equal(writes, tc.wantWrites) {
-				t.Fatalf("closed=%q writes=%q, want %q %q", pub, writes, tc.wantClosed, tc.wantWrites)
+			if !slices.Equal(pub, tc.wantClosed) || !slices.Equal(labelsOf(g), sorted(tc.wantLabels...)) {
+				t.Fatalf("closed=%q labels=%q, want %q %q", pub, labelsOf(g), tc.wantClosed, tc.wantLabels)
+			}
+			if tc.wantOrder != nil && !slices.Equal(writeCalls(g), tc.wantOrder) {
+				t.Errorf("writes %q, want %q", writeCalls(g), tc.wantOrder)
+			}
+			if b := g.Bead("ws-l"); b.Status == "closed" {
+				t.Errorf("latch closed directly (%q); the Publisher owns the close", b.CloseReason)
 			}
 			if tc.wantCause != "" && !strings.Contains(evs.String(), "cause="+tc.wantCause) {
 				t.Errorf("events %q lack cause=%s", evs.String(), tc.wantCause)
@@ -331,7 +387,172 @@ func captureEvents(t *testing.T) *strings.Builder {
 }
 
 func TestWatchesParse(t *testing.T) {
-	if s, i, err := Watches(mrWatches); err != nil || s != "mr" || i != "gitlab.com/grp/sub/proj!7" {
-		t.Fatalf("%s %s %v", s, i, err)
+	const mr = "gitlab.com/grp/sub/proj!7"
+	cases := []struct {
+		line, sys, item, cond, err string
+	}{
+		{"Watches: jira ABC-1", "jira", "ABC-1", "", ""},
+		{"Watches: mr " + mr, "mr", mr, "", ""},
+		{mrWatches, "mr", mr, "", ""},
+		{"Watches: mr " + mr + " deployed:prod", "mr", mr, "deployed:prod", ""},
+		{"Watches: mr " + mr + " merged", "", "", "", `latch watches unknown condition "merged"`},
+		{"Watches: mr " + mr + " deployed:", "", "", "", `latch watches unknown condition "deployed:"`},
+		{"Watches: mr " + mr + " bogus", "", "", "", `latch watches unknown condition "bogus"`},
+		{"Watches: jira ABC-1 deployed:prod", "", "", "", `latch watches unknown condition "deployed:prod"`},
+		{"Watches: mr " + mr + " deployed:prod extra", "", "", "", `latch watches unknown condition "extra"`},
+		{"Watches: mr " + mr + " deployed:prod extra more", "", "", "", `latch watches unknown condition "extra"`},
+		{"Watches: github ABC-1", "", "", "", `latch watches unknown system "github"`},
+	}
+	for _, c := range cases {
+		s, i, cond, err := Watches(c.line)
+		if c.err != "" {
+			if err == nil || err.Error() != c.err {
+				t.Errorf("%q: err=%v, want %q", c.line, err, c.err)
+			}
+			continue
+		}
+		if err != nil || s != c.sys || i != c.item || cond != c.cond {
+			t.Errorf("%q: %s %s %s %v", c.line, s, i, cond, err)
+		}
+	}
+}
+
+const drWatches = "Watches: mr gitlab.com/grp/sub/proj!7 deployed:prod\nEnvironment: 12\nhttps://gitlab.com/grp/sub/proj/-/merge_requests/7\n\ntitle"
+
+// drFakes scripts the Forge reads of a deploy-reach check and counts them.
+type drFakes struct {
+	mr       *forge.MR
+	mrErr    error
+	unnamed  *forge.UnnamedLanding
+	landErr  error
+	deployed string
+	depErr   error
+	in       bool
+	inErr    error
+	reads    []string
+}
+
+// drRun seeds a deploy-reach latch carrying labels and scripts the Forge reads from f, then runs
+// Brook over it: it returns the Run error, the published closes and the fake.
+func drRun(t *testing.T, body string, openBlocked bool, f *drFakes, labels ...string) (err error, published []string, g *bdtest.Fake) {
+	t.Helper()
+	g = seedLatch(t, body, openBlocked, labels...)
+	oRead, oLand, oDep, oIn := readMR, landedCommit, readDeployed, containsCommit
+	t.Cleanup(func() { readMR, landedCommit, readDeployed, containsCommit = oRead, oLand, oDep, oIn })
+	readMR = func(p forge.Project, iid int) (*forge.MR, error) {
+		f.reads = append(f.reads, "mr")
+		return f.mr, f.mrErr
+	}
+	landedCommit = func(p forge.Project, mr *forge.MR) (string, *forge.UnnamedLanding, error) {
+		f.reads = append(f.reads, "landed")
+		return "land1", f.unnamed, f.landErr
+	}
+	readDeployed = func(p forge.Project, id int) (string, error) {
+		f.reads = append(f.reads, fmt.Sprintf("env%d", id))
+		return f.deployed, f.depErr
+	}
+	containsCommit = func(p forge.Project, landed, deployed string) (bool, error) {
+		f.reads = append(f.reads, "contains")
+		if landed != "land1" || deployed != f.deployed {
+			t.Errorf("contains(%q, %q)", landed, deployed)
+		}
+		return f.in, f.inErr
+	}
+	err = Brook{}.Run(pubCtx{closed: &published}, contract.Bead{ID: "ws-l", Kind: contract.KindLatch})
+	return
+}
+
+func TestDeployReachLatch(t *testing.T) {
+	boom := errors.New("boom")
+	merged := &forge.MR{State: forge.StateMerged}
+	notFound := fmt.Errorf("get: %w", forge.ErrNotFound)
+	for _, tc := range []struct {
+		name       string
+		f          drFakes
+		labels     []string
+		wantErr    string
+		wantClosed []string
+		wantLabels []string
+		wantEvents []string
+		wantReads  string
+	}{
+		{name: "mr 404", f: drFakes{mrErr: notFound}, wantLabels: []string{"paused:unmet", "unmet:mr"}, wantEvents: []string{"effort.paused", "state=not-found"}, wantReads: "mr"},
+		{name: "mr closed", f: drFakes{mr: &forge.MR{State: forge.StateClosed}}, wantLabels: []string{"paused:unmet", "unmet:mr"}, wantEvents: []string{"state=closed"}, wantReads: "mr"},
+		{name: "mr opened waits", f: drFakes{mr: &forge.MR{State: forge.StateOpened}}, wantReads: "mr"},
+		{name: "mr opened lifts unmet", f: drFakes{mr: &forge.MR{State: forge.StateOpened}}, labels: []string{"paused:unmet", "unmet:mr"}, wantLabels: []string{}, wantEvents: []string{"effort.resumed"}, wantReads: "mr"},
+		{name: "mr read error", f: drFakes{mrErr: boom}, wantErr: "boom", wantReads: "mr"},
+		{name: "unnameable", f: drFakes{mr: &forge.MR{State: forge.StateMerged}, unnamed: &forge.UnnamedLanding{HeadSHA: "0123456789abcdef", TargetBranch: "main"}},
+			wantLabels: []string{"paused:unmet", "unmet:landed-commit"}, wantReads: "mr landed",
+			wantEvents: []string{"effort.paused", "sha=01234567", "target=main", "mr grp/sub/proj!7 was fast-forward merged without a squash or merge commit, and its head 01234567 is not on main: mugicrew can't tell which commit it landed; withdraw this Latch"}},
+		{name: "verification read error", f: drFakes{mr: merged, landErr: fmt.Errorf("x: %w", forge.ErrNotFound)}, wantErr: "not found", wantReads: "mr landed"},
+		{name: "verification read 404 is an error, not unmet", f: drFakes{mr: merged, landErr: fmt.Errorf("x: %w", forge.ErrNoCommonAncestor)}, wantErr: "no common ancestor", wantReads: "mr landed"},
+		{name: "environment 404", f: drFakes{mr: merged, depErr: notFound}, wantLabels: []string{"paused:unmet", "unmet:environment"}, wantEvents: []string{"state=environment-gone"}, wantReads: "mr landed env12"},
+		{name: "environment read error", f: drFakes{mr: merged, depErr: boom}, wantErr: "boom", wantReads: "mr landed env12"},
+		{name: "no successful deployment", f: drFakes{mr: merged}, wantReads: "mr landed env12"},
+		{name: "no deployment lifts unmet", f: drFakes{mr: merged}, labels: []string{"paused:unmet", "unmet:environment"}, wantLabels: []string{}, wantReads: "mr landed env12"},
+		{name: "contained", f: drFakes{mr: merged, deployed: "dep1", in: true}, wantClosed: []string{"completed: mr grp/sub/proj!7 reached prod"}, wantReads: "mr landed env12 contains"},
+		{name: "contained lifts unmet", f: drFakes{mr: merged, deployed: "dep1", in: true}, labels: []string{"paused:unmet", "unmet:landed-commit"}, wantLabels: []string{}, wantEvents: []string{"effort.resumed"}, wantClosed: []string{"completed: mr grp/sub/proj!7 reached prod"}, wantReads: "mr landed env12 contains"},
+		{name: "not contained", f: drFakes{mr: merged, deployed: "dep1"}, wantReads: "mr landed env12 contains"},
+		{name: "not contained lifts unmet", f: drFakes{mr: merged, deployed: "dep1"}, labels: []string{"paused:unmet", "unmet:mr"}, wantLabels: []string{}, wantReads: "mr landed env12 contains"},
+		{name: "environment 404 replaces mr case", f: drFakes{mr: merged, depErr: notFound}, labels: []string{"paused:unmet", "unmet:mr"}, wantLabels: []string{"paused:unmet", "unmet:environment"}, wantReads: "mr landed env12"},
+		{name: "merge base 404 is an error", f: drFakes{mr: merged, deployed: "dep1", inErr: forge.ErrNoCommonAncestor}, wantErr: "no common ancestor", wantReads: "mr landed env12 contains"},
+		{name: "contains read error", f: drFakes{mr: merged, deployed: "dep1", inErr: boom}, wantErr: "boom", wantReads: "mr landed env12 contains"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs := captureEvents(t)
+			f := tc.f
+			err, pub, g := drRun(t, drWatches, true, &f, tc.labels...)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(pub, tc.wantClosed) || !slices.Equal(labelsOf(g), sorted(tc.wantLabels...)) {
+				t.Fatalf("closed=%q labels=%q, want %q %q", pub, labelsOf(g), tc.wantClosed, tc.wantLabels)
+			}
+			if got := strings.Join(f.reads, " "); got != tc.wantReads {
+				t.Errorf("reads %q, want %q", got, tc.wantReads)
+			}
+			for _, w := range tc.wantEvents {
+				if !strings.Contains(evs.String(), w) {
+					t.Errorf("events %q lack %q", evs.String(), w)
+				}
+			}
+		})
+	}
+}
+
+func TestDeployReachBadEnvironmentLine(t *testing.T) {
+	for name, env := range map[string]string{"missing": "", "malformed": "Environment: prod\n", "zero": "Environment: 0\n"} {
+		t.Run(name, func(t *testing.T) {
+			f := &drFakes{mr: &forge.MR{State: forge.StateMerged}}
+			body := "Watches: mr gitlab.com/grp/sub/proj!7 deployed:prod\n" + env + "https://x\n\ntitle"
+			err, pub, g := drRun(t, body, true, f)
+			if err == nil || !strings.Contains(err.Error(), "withdraw") || !strings.Contains(err.Error(), "re-file") {
+				t.Fatalf("err=%v", err)
+			}
+			if len(pub)+len(writeCalls(g))+len(f.reads) != 0 {
+				t.Errorf("pub=%q writes=%q reads=%q", pub, writeCalls(g), f.reads)
+			}
+		})
+	}
+}
+
+func TestDeployReachRechecksVerificationEveryCheck(t *testing.T) {
+	f := &drFakes{mr: &forge.MR{State: forge.StateMerged}}
+	for i := 0; i < 2; i++ {
+		if err, _, _ := drRun(t, drWatches, true, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(f.reads, " "); got != "mr landed env12 mr landed env12" {
+		t.Errorf("reads %q", got)
+	}
+}
+
+func TestDeployReachOrphanClosesWithoutItsCondition(t *testing.T) {
+	body := "Watches: mr gitlab.com/grp/sub/proj!7 deployed:prod\n\ntitle"
+	f := &drFakes{}
+	err, pub, _ := drRun(t, body, false, f)
+	if err != nil || len(f.reads) != 0 || len(pub) != 1 || pub[0] != "orphaned: no open bead waits on mr grp/sub/proj!7" {
+		t.Fatalf("err=%v pub=%q reads=%q", err, pub, f.reads)
 	}
 }

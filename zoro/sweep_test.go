@@ -623,3 +623,69 @@ func TestPivotSuccessorsAreBornAtTheObsoletedCheckpointsPriority(t *testing.T) {
 		})
 	}
 }
+
+// A Checkpoint whose Spec came from a respin Chart (caused-by a Chart Remnant, a child of
+// the landed Chart) escalates onto the original Signal, reached through the Remnant and
+// the landed Chart (ADR 0434).
+func TestEscalateFromARespinChartFindsTheOriginalSignal(t *testing.T) {
+	r := newSweepRig(t, "ws-chart")
+	r.f.Seed(
+		bd.Bead{ID: "ws-land", Kind: contract.KindChart, Status: "closed", Title: "old", CausedBy: "ws-sig", Labels: []string{"kind:chart"}},
+		bd.Bead{ID: "ws-rem", Kind: contract.KindRemnant, Status: "closed", Parent: "ws-land", Labels: []string{"kind:remnant"}},
+	)
+	r.f.Mutate("ws-chart", func(b *bd.Bead) { b.CausedBy = "ws-rem" })
+	if err := Escalate("ws-pv", "the FR3 assumption is wrong", nil); err != nil {
+		t.Fatalf("Escalate: %v", err)
+	}
+	if c := r.spawned(t, contract.KindChart); c.CausedBy != "ws-sig" {
+		t.Errorf("new Chart caused-by %q, want the original Signal", c.CausedBy)
+	}
+}
+
+// Escalate fetches before the new Chart's branch is cut; a refused fetch cuts none.
+func TestEscalateFetchesBeforeTheCut(t *testing.T) {
+	r := newSweepRig(t, "ws-chart")
+	fetches := 0
+	swap(t, &fetchBeforeCut, func(git.Repo) error { fetches++; return errors.New("main is ahead") })
+	if err := Escalate("ws-pv", "evidence", nil); err == nil || fetches != 1 || len(r.cuts) != 0 {
+		t.Errorf("err = %v, fetches = %d, cuts = %v; want the fetch error and no cut", err, fetches, r.cuts)
+	}
+	for _, b := range r.all(t) {
+		chartLeft := b.Kind == contract.KindChart && slices.Contains(b.DiscoveredFrom, "ws-pv")
+		surveyLeft := b.Kind == contract.KindSurvey && b.Status != "closed" && slices.Contains(b.DiscoveredFrom, "ws-pv")
+		if chartLeft || surveyLeft {
+			t.Errorf("a failed fetch left %s %s behind", b.Kind, b.ID)
+		}
+	}
+	swap(t, &fetchBeforeCut, func(git.Repo) error { fetches++; return nil })
+	if err := Escalate("ws-pv", "evidence", nil); err != nil || fetches != 2 || len(r.cuts) != 1 {
+		t.Errorf("err = %v, fetches = %d, cuts = %v; want one fetch and one cut", err, fetches, r.cuts)
+	}
+}
+
+// Escalate fetches the pivot's Checkpoint's repo and cuts the new Chart in that same repo;
+// a Workspace Checkpoint fetches the Workspace ("").
+func TestEscalateFetchesTheNestedRepo(t *testing.T) {
+	for name, repo := range map[string]git.Repo{"nested": "/ws/child", "workspace": ""} {
+		t.Run(name, func(t *testing.T) {
+			r := newSweepRig(t, "ws-chart")
+			var fetched, cutIn []git.Repo
+			swap(t, &repoOf, func(bd.Bead) git.Repo { return repo })
+			swap(t, &fetchBeforeCut, func(x git.Repo) error { fetched = append(fetched, x); return nil })
+			swap(t, &stampCut, func(bd.Bead, string, git.Repo, string) error { return nil })
+			swap(t, &repoCut, func(x git.Repo, _, _ string) (bool, error) { cutIn = append(cutIn, x); return true, nil })
+			if err := Escalate("ws-pv", "evidence", nil); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(fetched, []git.Repo{repo}) {
+				t.Errorf("fetched %q, want %q", fetched, repo)
+			}
+			if repo != "" && (!slices.Equal(cutIn, fetched) || len(r.cuts) != 0) {
+				t.Errorf("cut in %q (workspace cuts %v), want the fetched repo only", cutIn, r.cuts)
+			}
+			if repo == "" && (len(cutIn) != 0 || len(r.cuts) != 1) {
+				t.Errorf("child cuts %q, workspace cuts %v; want the Workspace cut only", cutIn, r.cuts)
+			}
+		})
+	}
+}

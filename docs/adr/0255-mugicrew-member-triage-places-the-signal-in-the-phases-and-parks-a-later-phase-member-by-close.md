@@ -1,6 +1,7 @@
 # ADR 0255: mugicrew member triage places the Signal in the Phases and parks a later-phase member by close
 
 Status: Accepted
+Amended by ADR 0431 (mugicrew-loose-signal-triage-offers-adoption…) (§1, §3: placement and park also reach a loose Signal adopted at its own triage).
 Date: 2026-10-17
 Amends: ADR 0132 (initiative-born-at-triage-phased-by-rolling-member-signals) §4/§6.
 

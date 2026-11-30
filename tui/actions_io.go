@@ -43,6 +43,11 @@ func launchFor(ctx contract.Ctx, crew map[string]contract.Crewmate, b bd.Bead) (
 	if err != nil {
 		return nil, err
 	}
+	if b.Kind == contract.KindRemnant { // the owner follows the landed container's kind (ADR 0434 point 2)
+		if owner, err = remnantLaunchOwner(crew, b); err != nil {
+			return nil, err
+		}
+	}
 	return crew[owner].Launch(contract.WithClosingLine(ctx), contract.Bead{ID: b.ID, Kind: b.Kind})
 }
 
@@ -69,7 +74,7 @@ func dropRun(id, sess string, b *bd.Bead) (string, bool) {
 	// in_progress, idle, since its filing holds the claim.
 	// A discussion closes as dropped instead (ADR 0194 §4).
 	if b.Kind == contract.KindDiscussion {
-		if err := closeBead(id, "dropped"); err != nil {
+		if err := bd.Close(id, "dropped"); err != nil {
 			status += "; close: " + err.Error()
 		}
 	} else if b.Kind == contract.KindCheckup {
@@ -77,7 +82,7 @@ func dropRun(id, sess string, b *bd.Bead) (string, bool) {
 			status += "; close: " + err.Error()
 		}
 	} else if b.Status == "in_progress" && b.Kind != contract.KindSurgery {
-		if err := hitlUnclaim(id); err != nil {
+		if err := bd.Unclaim(id); err != nil {
 			status += "; unclaim: " + err.Error()
 		}
 	}
@@ -112,7 +117,7 @@ func afkHolder(branch string) (string, error) {
 // liveAFK is loop's shared live-AFK reader over the TUI's list and probe seams:
 // afkHolder's set, and run-now's in-flight set for Dispatch's own-contention test
 // (ADR 0054).
-func liveAFK() ([]bd.Bead, error) { return loop.LiveAFK(listAll, probeLiveness)() }
+func liveAFK() ([]bd.Bead, error) { return loop.LiveAFK(bd.ListAll, probeLiveness)() }
 
 // runTailLines is how many trailing lines of a failed effort's captured output
 // the status surfaces for diagnosis (Spec FR12) — enough for a stack/error
@@ -132,12 +137,12 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 	refuse := func(s string) (string, contract.Crewmate, dispatch.Inflight) { return s, nil, dispatch.Inflight{} }
 	// Press-time eligibility is the authoritative gate: bd ready is an I/O read
 	// re-checked now, so a one-refresh-stale row can't run a since-drained bead.
-	ready, err := readyFrontier()
+	ready, err := bd.Ready()
 	if err != nil {
 		return fail(err)
 	}
 	// Widened as the loop's is (Spec D6): bd ready hides an Errand-held Checkpoint.
-	open, err := openBeads()
+	open, err := bd.OpenList()
 	if err != nil {
 		return fail(err)
 	}
@@ -150,13 +155,13 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 	if i := slices.IndexFunc(ready, func(r bd.Bead) bool { return r.ID == b.ID }); i >= 0 {
 		b.Labels = ready[i].Labels
 	}
-	inProgress, err := inProgressBeads()
+	inProgress, err := bd.InProgress()
 	if err != nil {
 		return fail(err)
 	}
 	// The paused list plus in-progress rows seed the view, so the inherited-pause walk
 	// (ADR 0081 §7) answers them without a bd show; any other hop is read through the view.
-	paused, err := pausedBeads()
+	paused, err := bd.PausedList()
 	if err != nil {
 		return fail(err)
 	}
@@ -166,7 +171,7 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 		return fail(err)
 	}
 	if v.Cause == loop.CauseForeignLanding {
-		if err := holdForeign(b, v.Foreign); err != nil && err != error(v.Foreign) { // HoldForeign returns the refusal itself on the call that files the Errand
+		if err := bd.HoldForeign(b, v.Foreign); err != nil && err != error(v.Foreign) { // HoldForeign returns the refusal itself on the call that files the Errand
 			return fail(err)
 		}
 	}
@@ -196,14 +201,14 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 	if n, pool := loop.CountInflight(inProgress, readOrphans(inProgress)), loop.Pool(root); n >= pool {
 		return refuse(fmt.Sprintf("AFK pool full (%d/%d) — %s will run once an AFK effort finishes", n, pool, b.ID))
 	}
-	if refused, err := dispatch.Admit(ctx, b, pauseBead); err != nil {
+	if refused, err := dispatch.Admit(ctx, b, bd.Pause); err != nil {
 		return fail(errors.Join(refused, err))
 	} else if refused != nil {
 		return refuse("run-now: " + refused.Error() + " — paused " + b.ID)
 	}
 	// The profile runs again, the loop's lift condition, so a retry lifts its pause now.
 	if bd.PausedBy(b, bd.PausedProfile) {
-		if err := unpauseBead(b.ID, bd.PausedProfile); err != nil {
+		if err := bd.Unpause(b.ID, bd.PausedProfile); err != nil {
 			return fail(err)
 		}
 		slog.Info("effort.resumed", append(eventlog.BeadAttrs(b), "cause", bd.PausedProfile)...)
@@ -338,7 +343,7 @@ func spawnRunHost(r dispatch.Inflight) (*exec.Cmd, string, error) {
 	}()
 	if err != nil {
 		slog.Error("run.failed", append(eventlog.BeadAttrs(r.Bead), "effort", r.ID, "err", err.Error())...)
-		if uerr := eventlog.RecordClaim(r.Bead, "claim.released", hitlUnclaim(r.Bead.ID), "effort", r.ID); uerr != nil {
+		if uerr := eventlog.RecordClaim(r.Bead, "claim.released", bd.Unclaim(r.Bead.ID), "effort", r.ID); uerr != nil {
 			err = errors.Join(err, fmt.Errorf("unclaim: %w", uerr))
 		}
 		r.Hold.Release()
@@ -444,4 +449,24 @@ func RefuseProfile(b bd.Bead, name, launch string, err error) error {
 	}
 	slog.Warn("profile.unusable", append(append(eventlog.BeadAttrs(b), "profile", name), agentprofile.ReasonAttrs(err, launch)...)...)
 	return fmt.Errorf("profile %s: %w", name, err)
+}
+
+// remnantLaunchOwner is the crewmate that runs a Remnant: Nami when its landed container
+// is a Chart, else the registry's Zoro.
+func remnantLaunchOwner(crew map[string]contract.Crewmate, b bd.Bead) (string, error) {
+	landedKind := contract.KindCheckpoint
+	if id, ok, err := bd.RemnantLanded(b.ID); err != nil {
+		return "", err
+	} else if ok {
+		landed, err := bd.Show(id)
+		if err != nil {
+			return "", err
+		}
+		landedKind = landed.Kind
+	}
+	owner := registry.RemnantOwner(landedKind)
+	if _, ok := crew[owner]; !ok {
+		return "", fmt.Errorf("no crewmate %q wired for a %s's Remnant", owner, landedKind)
+	}
+	return owner, nil
 }

@@ -393,3 +393,32 @@ func TestGotoNoFocusInFocus(t *testing.T) {
 		t.Errorf("f offered inside the focus: %v", gotoKeys(m))
 	}
 }
+
+// gotoBindings decides without building the option rows, so it must agree with gotoOpts
+// over every fixture the goto tests use: each tab, a stats view, the focus view and a
+// bead with related rows.
+func TestGotoBindingsMatchOpts(t *testing.T) {
+	fixtures := map[string]Model{"graph": graphModel(t, 120, 30), "related": relModel(t, relBeads(), "B")}
+	g := graphModel(t, 120, 30)
+	for _, k := range []string{"1", "2", "3", "4", "5", "6", "7", "#", "?"} {
+		fixtures["graph then "+k] = press(t, g, runeKey(k))
+	}
+	fixtures["logs"] = selectLogs(logsModel(t, 120, 30))
+	hm := sized(t, 100, 24)
+	hm, _ = send(t, hm, histLoad(histCommits(), histBeads()))
+	fixtures["history"] = press(t, hm, runeKey("6"))
+	fm, _ := defaultFocus(t)
+	fixtures["focus"] = ideaFocus(t, fm)
+	fixtures["empty"] = sized(t, 100, 24)
+	sawOn, sawOff := false, false
+	for name, m := range fixtures {
+		want := len(m.gotoOpts()) != 0
+		if got := len(m.gotoBindings()) != 0; got != want {
+			t.Errorf("%s: gotoBindings=%v, len(gotoOpts)!=0 is %v", name, got, want)
+		}
+		sawOn, sawOff = sawOn || want, sawOff || !want
+	}
+	if !sawOn || !sawOff {
+		t.Errorf("fixtures cover only one side (on=%v off=%v)", sawOn, sawOff)
+	}
+}

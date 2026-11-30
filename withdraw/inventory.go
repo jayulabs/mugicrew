@@ -173,10 +173,6 @@ func (e *DiscardRequiredError) Error() string {
 var (
 	readSessions  = session.Sessions
 	takeInventory = TakeInventory
-	draftsOf      = func(id string) ([]string, error) {
-		ds, err := bd.Drafts(id)
-		return bd.IDs(ds), err
-	}
 )
 
 // TakeInventory reads the cleanup of the closing set: every bead's effort branch,
@@ -224,10 +220,11 @@ type collector struct {
 
 func (c collector) bead(b bd.Bead) (BeadLeftovers, error) {
 	left := BeadLeftovers{ID: b.ID}
-	var err error
-	if left.Drafts, err = draftsOf(b.ID); err != nil {
+	ds, err := bd.Drafts(b.ID)
+	if err != nil {
 		return left, err
 	}
+	left.Drafts = bd.IDs(ds)
 	if s, ok := c.sessions[b.ID]; ok && s.State == session.Exited && isHITL(b) {
 		left.Session = s.Session
 	}

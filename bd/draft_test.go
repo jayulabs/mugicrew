@@ -413,14 +413,30 @@ func checkParity(t *testing.T, name string, args []string, spec CreateSpec, exte
 	}
 }
 
-// A Spawn…IfAbsent cannot carry Successor.Metadata (a CreateSpec has none): it fails
-// rather than dropping it.
-func TestSpawnRefusesMetadata(t *testing.T) {
+// A Successor's Metadata rides onto the CreateSpec of both builders.
+func TestSpecBuildersCarryMetadata(t *testing.T) {
 	s := Successor{Kind: contract.KindBuild, Title: "t", Metadata: `{"a":1}`}
-	if _, err := successorSpec("ws-p", s); !errors.Is(err, errSpawnMetadata) {
-		t.Errorf("successorSpec err = %v, want errSpawnMetadata", err)
+	spec, err := successorSpec("ws-p", s)
+	if err != nil || string(spec.Metadata["a"]) != "1" {
+		t.Errorf("successorSpec = %+v, %v; want metadata a=1", spec.Metadata, err)
 	}
-	if _, err := childSpec("ws-p", s); !errors.Is(err, errSpawnMetadata) {
-		t.Errorf("childSpec err = %v, want errSpawnMetadata", err)
+	if spec, err = childSpec("ws-p", s); err != nil || string(spec.Metadata["a"]) != "1" {
+		t.Errorf("childSpec = %+v, %v; want metadata a=1", spec.Metadata, err)
+	}
+	s.Metadata = "{"
+	if _, err := successorSpec("ws-p", s); err == nil {
+		t.Error("successorSpec accepted malformed metadata")
+	}
+}
+
+// A Chart respin publishes with two closes, run in order after the opens: the Remnant,
+// then its parent Chart, and a supersedes edge ahead of them.
+func TestPublishOpsAllRunsEveryClosingInOrder(t *testing.T) {
+	ops := publishOpsAll([]Bead{{ID: "d1", Title: "T"}},
+		[]Edge{{From: "ch", To: "d1", Type: "supersedes"}},
+		[]Closing{{ID: "rem", Reason: "respun: d1"}, {ID: "ch", Reason: "respun: d1"}})
+	want := []Op{EdgeOp("ch", "d1", "supersedes"), OpenOp("d1", ""), CloseOp("rem", "respun: d1"), CloseOp("ch", "respun: d1")}
+	if !slices.Equal(ops, want) {
+		t.Fatalf("ops %v want %v", ops, want)
 	}
 }

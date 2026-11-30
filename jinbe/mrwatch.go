@@ -24,12 +24,15 @@ func spawnMRWatch(cp bd.Bead, lg legs, iid int, webURL string) error {
 	if webURL != "" {
 		body += git.MRLinkLine(webURL) + "\n"
 	}
-	_, _, err := spawnChild(cp.ID, bd.Successor{
-		Kind:        contract.KindMRWatch,
-		Title:       fmt.Sprintf("Watch %s", git.MRRef(lg.mrPath, iid)),
-		Description: body,
+	return bd.WithLandLock(func(land bd.Serializer) error {
+		_, _, err := bd.SpawnChildIfAbsent(cp.ID, bd.Successor{
+			Kind:        contract.KindMRWatch,
+			Title:       fmt.Sprintf("Watch %s", git.MRRef(lg.mrPath, iid)),
+			Description: body,
+			Serializer:  land,
+		})
+		return err
 	})
-	return err
 }
 
 // reasonContainerClosed is the close reason of an MR Watch whose container closed.
@@ -38,7 +41,7 @@ const reasonContainerClosed = "completed: container closed"
 // closeMRWatches closes every open MR Watch of a landed container, before the container
 // itself closes.
 func closeMRWatches(containerID, reason string) error {
-	watches, err := childrenOfKind(containerID, contract.KindMRWatch)
+	watches, err := bd.ChildrenOfKind(containerID, contract.KindMRWatch)
 	if err != nil {
 		return err
 	}
@@ -55,11 +58,16 @@ func closeMRWatches(containerID, reason string) error {
 // period). Over a still-open MR it runs the Forge Review arm then the close-out arm; once the
 // container is closed or the MR is merged or closed it runs only the late pass, and closes
 // once nothing is owed (ADR 0343 (an-mr-watch-closes-once-nothing-is-owed…)). A Forge 429 is held and logged once.
+//
+// Claim contract: it runs under the dispatched Watch's claim, and the bodies it writes that
+// another handler also writes (the Watch's own, the container's) take the land lock instead.
+// A hand-run mugicrew reconcile on a Watch holds no claim and is outside the contract (ADR 0423,
+// mugicrew-hand-run-verbs-and-the-initiative-ref-race…, §1).
 func reconcileMRWatch(w bd.Bead) error {
 	if !w.Open() {
 		return nil
 	}
-	cp, err := showBead(w.Parent)
+	cp, err := bd.Show(w.Parent)
 	if err != nil {
 		return err
 	}
@@ -69,7 +77,7 @@ func reconcileMRWatch(w bd.Bead) error {
 		}
 		return err
 	}
-	landings, err := landingsOf(cp.ID)
+	landings, err := bd.LandingsOf(cp.ID)
 	if err != nil {
 		return err
 	}
@@ -93,12 +101,12 @@ func reconcileMRWatch(w bd.Bead) error {
 		var waiting bool
 		if cp.Unclosed() && mr.State == forge.StateClosed {
 			if _, waiting, err = waitingApprovalOn(cp, mr.IID); err != nil {
-				return holdRateLimited(w, "mrwatch.rate_limited", err, lg.attrs)
+				return holdWatchRateLimited(w, err, lg.attrs)
 			}
 		}
 		switch {
 		case waiting:
-			err = holdClosedDraft(cp, lg, mr)
+			err = holdClosedDraft(w, cp, lg, mr)
 		case !cp.Unclosed() || mr.State == forge.StateMerged || mr.State == forge.StateClosed:
 			if mr.State == forge.StateMerged { // a merge implies an un-draft: end the Approval before the late pass
 				err = undraftArm(cp, mr)
@@ -108,7 +116,7 @@ func reconcileMRWatch(w bd.Bead) error {
 			}
 		case mr.State == forge.StateOpened:
 			if mr.WebURL != "" {
-				if err := setLine(&w, git.MRLinkKey, git.MRLinkLine(mr.WebURL)); err != nil {
+				if err := setLineShared(&w, git.MRLinkKey, git.MRLinkLine(mr.WebURL)); err != nil {
 					slog.Warn("mrwatch.mr_link_write_failed", append(eventlog.BeadAttrs(w), "err", err)...)
 				}
 			}
@@ -118,10 +126,10 @@ func reconcileMRWatch(w bd.Bead) error {
 			if err == nil {
 				err = undraftArm(cp, mr)
 			}
-			recordMRFacts(lg, &w, mr) // after the arms, so it reuses the discussions read they made
+			recordMRFacts(lg, &w, sharedForm, mr) // after the arms, so it reuses the discussions read they made
 		}
 	}
-	return holdRateLimited(w, "mrwatch.rate_limited", err, lg.attrs)
+	return holdWatchRateLimited(w, err, lg.attrs)
 }
 
 // undraftedLine ends the Approval History of an Approval the human approved by un-drafting
@@ -143,7 +151,7 @@ func undraftArm(cp bd.Bead, mr *forge.MR) error {
 	if err != nil || !ok {
 		return err
 	}
-	pivots, err := openPivots(cp.ID)
+	pivots, err := bd.OpenPivots(cp.ID)
 	if err != nil || len(pivots) > 0 && !merged {
 		return err
 	}
@@ -163,13 +171,14 @@ const landedPastLine = "approved (un-drafted on GitLab; landed before the Watch 
 
 // closeApprovalApproved ends a's Approval History with line and closes it approved.
 func closeApprovalApproved(a bd.Bead, line string) error {
-	if err := bd.EditBody(showBead, updateBody, a.ID, func(body string) string {
+	if _, err := editShared(a.ID, func(body string) (string, bool) {
 		// An auto-approved Approval whose close failed after its MR was opened ready is not
 		// the human's un-draft to claim.
 		if last, _ := bd.ApprovalHistoryLast(body); strings.HasPrefix(last, bd.AutoApprovedPrefix) {
-			return body
+			return body, false
 		}
-		return bd.EndApprovalHistory(body, line)
+		next := bd.EndApprovalHistory(body, line)
+		return next, next != body
 	}); err != nil {
 		return err
 	}
@@ -179,7 +188,7 @@ func closeApprovalApproved(a bd.Bead, line string) error {
 // closeWaitingApprovals closes every Approval of a landed container still waiting on its
 // un-draft, before the container closes, so none is stranded open under a closed Checkpoint.
 func closeWaitingApprovals(containerID string) error {
-	approvals, err := childrenOfKind(containerID, contract.KindApproval)
+	approvals, err := bd.ChildrenOfKind(containerID, contract.KindApproval)
 	if err != nil {
 		return err
 	}
@@ -195,7 +204,7 @@ func closeWaitingApprovals(containerID string) error {
 
 // waitingApprovalOn is cp's open Approval waiting on MR iid, if it has one.
 func waitingApprovalOn(cp bd.Bead, iid int) (bd.Bead, bool, error) {
-	approvals, err := childrenOfKind(cp.ID, contract.KindApproval)
+	approvals, err := bd.ChildrenOfKind(cp.ID, contract.KindApproval)
 	if err != nil {
 		return bd.Bead{}, false, err
 	}
@@ -209,7 +218,7 @@ func waitingApprovalOn(cp bd.Bead, iid int) (bd.Bead, bool, error) {
 // holdClosedDraft is the MR Watch's closed-MR arm (Spec FR 15, 16): a human closed the Draft MR
 // a waiting Approval names, so the container takes the ADR 0185 §4 path, a Brook Task to
 // reopen or abandon. The Approval and the Watch stay open, so a reopen is read on the next tick.
-func holdClosedDraft(cp bd.Bead, lg legs, mr *forge.MR) error {
+func holdClosedDraft(w, cp bd.Bead, lg legs, mr *forge.MR) error {
 	ref := git.MRRef(lg.mrPath, mr.IID)
 	noun := "Checkpoint"
 	if cp.Kind == contract.KindChart {
@@ -217,15 +226,11 @@ func holdClosedDraft(cp bd.Bead, lg legs, mr *forge.MR) error {
 	}
 	lead := fmt.Sprintf("MR %s for %s was closed on the Forge while its Approval waited for the un-draft: the waiting Approval resumes on a reopened MR, or the %s is abandoned.", ref, cp.ID, noun)
 	do := fmt.Sprintf("reopen MR %s on the Forge at the MR link, or run `mugicrew withdraw %s`. The waiting Approval resumes on a reopened MR.", ref, cp.ID)
-	return holdClosedMR(cp, "", lg, mr, lead, do)
+	return holdClosedMR(cp, "", bd.UnderClaim(w.ID), lg, mr, lead, do)
 }
 
 // abandonAfter is how long a closed container's Watch keeps closing out before a human is told.
 const abandonAfter = 7 * 24 * time.Hour
-
-// fileAbandoned files the Signal an abandoned Watch is carried by: unparented, discovered-from
-// the Watch, and added only if no Signal of that title is (a retried abandon files it once).
-var fileAbandoned = bd.SpawnOffshootSignalTitledIfAbsent
 
 // lateMRWatch is the Watch's late pass: the close-out arm alone, never the Forge Review arm,
 // so no filed child is spawned under a closed container or a dead MR. The Watch closes once
@@ -277,7 +282,7 @@ func clearCloseOutLines(cp bd.Bead) {
 	if !has(closeOutsDuePrefix) && !has(closeOutsFailingPrefix) {
 		return
 	}
-	writeMarker(cp, func(body string) string {
+	writeSharedMarker(cp, func(body string) string {
 		return bd.RemoveBodyLine(bd.RemoveBodyLine(body, closeOutsDuePrefix), closeOutsFailingPrefix)
 	})
 }
@@ -303,7 +308,7 @@ func abandonMRWatch(w, cp bd.Bead, lg legs, mr *forge.MR, landed bool, owed []st
 	}
 	body.WriteString("Fix: reply to and resolve those threads by hand, or clear the lock, then close this Signal.\n")
 	title := fmt.Sprintf("%s: close-outs abandoned on !%d", cp.Title, mr.IID)
-	id, _, err := fileAbandoned(w.ID, title, body.String())
+	id, _, err := bd.SpawnOffshootSignalTitledUnder(w.ID, title, body.String(), bd.UnderClaim(w.ID)) // unparented, discovered-from the Watch, once per title (a retried abandon files it once)
 	if err != nil {
 		return err
 	}
@@ -315,7 +320,7 @@ func abandonMRWatch(w, cp bd.Bead, lg legs, mr *forge.MR, landed bool, owed []st
 // that is unclosed, or closed with a discussion not yet closed out, read afresh after the pass
 // (res holds the last error of each failing one).
 func mrWatchOwes(cp bd.Bead, iid int, res closeOutResult) ([]string, error) {
-	kids, err := childrenOfKind(cp.ID, contract.FiledKind(cp.Kind))
+	kids, err := bd.ChildrenOfKind(cp.ID, contract.FiledKind(cp.Kind))
 	if err != nil {
 		return nil, err
 	}
@@ -335,14 +340,14 @@ func mrWatchOwes(cp bd.Bead, iid int, res closeOutResult) ([]string, error) {
 // recordMRFactsOnWatches is mirrorMR's route to the facts: the container's open MR Watches on
 // iid get them, as backfillMRLink finds them for MR link:. A failed lookup only warns.
 func recordMRFactsOnWatches(l, cp bd.Bead, iid int, lg legs, mr *forge.MR) {
-	watches, err := childrenOfKind(cp.ID, contract.KindMRWatch)
+	watches, err := bd.ChildrenOfKind(cp.ID, contract.KindMRWatch)
 	if err != nil {
 		slog.Warn("land.mr_facts_write_failed", append(eventlog.BeadAttrs(l), "err", err)...)
 		return
 	}
 	for _, w := range watches {
 		if w.Open() && git.RecordedMR(w.Description) == iid {
-			recordMRFacts(lg, &w, mr)
+			recordMRFacts(lg, &w, sharedForm, mr)
 		}
 	}
 }
@@ -351,7 +356,7 @@ func recordMRFactsOnWatches(l, cp bd.Bead, iid int, lg legs, mr *forge.MR) {
 // status:" lines from the open MR just read (ADR 0385), in one write of the lines whose value
 // changed. A failed write only warns: the next tick sees the body unchanged and retries, and
 // a failed reconcile would read as retrying.
-func recordMRFacts(lg legs, w *bd.Bead, mr *forge.MR) {
+func recordMRFacts(lg legs, w *bd.Bead, form bodyForm, mr *forge.MR) {
 	pipeline, err := mrPipelineValue(lg.proj, w.Description, mr.HeadPipeline)
 	if err != nil {
 		slog.Warn("mrwatch.mr_ran_on_lookup_failed", append(eventlog.BeadAttrs(*w), "err", err)...)
@@ -364,20 +369,17 @@ func recordMRFacts(lg legs, w *bd.Bead, mr *forge.MR) {
 	if threads := openThreads(lg, mr, pipeline); threads != "" {
 		want = append(want, struct{ key, value string }{git.MRThreadsKey, threads})
 	}
-	body := w.Description
-	for _, f := range want {
-		if old, _ := git.ParseLine(body, f.key); f.value != "" && old != f.value {
-			body = setBodyLine(body, f.key+" ", git.MRFactLine(f.key, f.value))
+	err = form(w, func(body string) string {
+		for _, f := range want {
+			if old, _ := git.ParseLine(body, f.key); f.value != "" && old != f.value {
+				body = setBodyLine(body, f.key+" ", git.MRFactLine(f.key, f.value))
+			}
 		}
-	}
-	if body == w.Description {
-		return
-	}
-	if err := updateBody(w.ID, []string{"--description", body}); err != nil {
+		return body
+	})
+	if err != nil {
 		slog.Warn("mrwatch.mr_facts_write_failed", append(eventlog.BeadAttrs(*w), "err", err)...)
-		return
 	}
-	w.Description = body
 }
 
 // mrPipelineValue is "none" without a head pipeline, else "<status> <id> <ran-on>": a branch
@@ -439,4 +441,12 @@ func openThreads(lg legs, mr *forge.MR, pipeline string) string {
 func candidateGreen(mr *forge.MR, pipeline string) bool {
 	f := strings.Fields(pipeline)
 	return len(f) == 3 && f[0] == "success" && f[2] == mr.SHA && mr.MergeStatus == "can_be_merged"
+}
+
+// holdWatchRateLimited is holdRateLimited for an MR Watch: its marker goes through the
+// shared-body helper and writes nothing once the re-read finds the Watch closed, so a
+// cleanup after the pass that closed it leaves the body as that pass left it (ADR 0430,
+// mugicrew-jinbe-s-multi-writer-bodies-take-the-land-lock…, §2).
+func holdWatchRateLimited(w bd.Bead, err error, nested []any) error {
+	return holdRateLimitedWith(writeUnclosedSharedMarker, w, "mrwatch.rate_limited", err, nested)
 }

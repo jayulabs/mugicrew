@@ -9,15 +9,6 @@ import (
 	"jayulabs.org/mugicrew/contract"
 )
 
-// lineageSQL is one flat read of the lineage: every edge Subtree and Spine walk
-// (tagged 'e': issue_id, depends_on_issue_id, type), then each bead's kind label and
-// created time (tagged 'b': id, label, created_at). No recursive CTE (Dolt fails
-// on them); it stays flat as the graph grows (ADR 0286).
-const lineageSQL = "SELECT 'e', issue_id, depends_on_issue_id, type FROM dependencies " +
-	"WHERE type IN ('parent-child','caused-by','supersedes','related','blocks') AND depends_on_issue_id IS NOT NULL " +
-	"UNION ALL SELECT 'b', i.id, COALESCE(l.label,''), i.created_at FROM issues i " +
-	"LEFT JOIN labels l ON l.issue_id = i.id AND l.label LIKE 'kind:%'"
-
 // Lineage is the in-memory graph of the bead edges stats rolls up over.
 type Lineage struct {
 	kids    map[string][]string // parent id -> child ids
@@ -29,16 +20,7 @@ type Lineage struct {
 
 type lineageEdge struct{ from, to, typ string }
 
-// LoadLineage reads the lineage with one bd sql.
-func LoadLineage() (*Lineage, error) {
-	rows, err := sqlRows(lineageSQL)
-	if err != nil {
-		return nil, fmt.Errorf("bd: read lineage: %w", err)
-	}
-	return NewLineage(rows), nil
-}
-
-// NewLineage builds the graph from lineageSQL's rows, skipping malformed ones. Pure.
+// NewLineage builds the graph from lineageRows's rows (tagged 'e': from, to, type; 'b': id, kind label, created time), skipping malformed ones. Pure.
 func NewLineage(rows [][]string) *Lineage {
 	l := &Lineage{kids: map[string][]string{}, parent: map[string]string{}, kind: map[string]string{}, created: map[string]string{}}
 	for _, r := range rows {
@@ -198,7 +180,11 @@ func (l *Lineage) Spine(id string) ([]Stage, error) {
 		seen[root] = true
 		next := first(out(root, "caused-by"))
 		if l.stageKind(next) == "rollback" || l.isRemnant(next) {
-			next = first(out(next, "related")) // as SpecOf does
+			hop := first(out(next, "related")) // as SpecOf does
+			if hop == "" {
+				hop = l.parent[next] // a Chart Remnant is a child of its landed Chart (ADR 0434)
+			}
+			next = hop
 		}
 		if next == "" {
 			for _, o := range in(root, "supersedes") {

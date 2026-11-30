@@ -16,16 +16,17 @@ import (
 	"jayulabs.org/mugicrew/crewdocs"
 )
 
-// crewDocsParent is the --add-dir every HITL argv carries (Spec D5,
-// D6.6): the crewdocs/ parent of this build's hash dir, per the probe.
-func crewDocsParent(t *testing.T) string {
+// wantCrewDocsRead is the permissions.allow rule every HITL argv's --settings
+// carries (Spec D5, D6.6): Read on the crewdocs/ parent of this build's hash
+// dir, in Claude Code's // absolute-path form.
+func wantCrewDocsRead(t *testing.T) string {
 	t.Helper()
 	d, err := crewdocs.Dir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p := filepath.Dir(d); filepath.Base(p) == "crewdocs" {
-		return p
+		return "Read(/" + p + "/**)"
 	}
 	t.Fatalf("crew docs dir %q is not a hash dir under crewdocs/", d)
 	return ""
@@ -99,6 +100,54 @@ func TestRunCarriesProfileModelAndEnv(t *testing.T) {
 		if strings.Contains(a, "sk-secret") || strings.Contains(a, "api.deepseek.com") {
 			t.Errorf("profile env leaked into argv: %v", argv)
 		}
+	}
+}
+
+// runEnv runs a backend whose child prints the named variables, and returns
+// the child's environment lines for just those names.
+func runEnv(t *testing.T, b *Backend, names ...string) string {
+	t.Helper()
+	orig := execCommand
+	execCommand = func(string, ...string) *exec.Cmd {
+		script := ""
+		for _, n := range names {
+			script += `printf '%s;' "$(env | grep "^` + n + `=" | tr '\n' ',')";`
+		}
+		return exec.Command("sh", "-c", `printf '{"result":"'; `+script+` printf '"}'`)
+	}
+	t.Cleanup(func() { execCommand = orig })
+	res, err := b.Run(nil, contract.Invocation{Prompt: "p", BeadID: "mc-9"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return res.Output
+}
+
+func TestRunScrubsSessionVariablesWithoutProfileEnv(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "other")
+	t.Setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg")
+	t.Setenv("MC_PLAIN", "yes")
+	got := runEnv(t, &Backend{}, "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CONFIG_DIR", "MC_PLAIN")
+	if want := ";;CLAUDE_CONFIG_DIR=/cfg,;MC_PLAIN=yes,;"; got != want {
+		t.Errorf("child env read %q, want %q", got, want)
+	}
+}
+
+func TestRunProfileEnvPutsADroppedVariableBack(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "other")
+	got := runEnv(t, &Backend{Env: map[string]string{"CLAUDE_CODE_SESSION_ID": "mine"}}, "CLAUDE_CODE_SESSION_ID")
+	if want := "CLAUDE_CODE_SESSION_ID=mine,;"; got != want {
+		t.Errorf("child env read %q, want %q", got, want)
+	}
+}
+
+func TestRunProfileEnvWinsOverInheritedKeepListVariable(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "/inherited")
+	got := runEnv(t, &Backend{Env: map[string]string{"CLAUDE_CONFIG_DIR": "/profile"}}, "CLAUDE_CONFIG_DIR")
+	// Both entries are present, the profile's after the inherited one; exec keeps the last.
+	if want := "CLAUDE_CONFIG_DIR=/profile,;"; got != want {
+		t.Errorf("child env read %q, want %q", got, want)
 	}
 }
 
@@ -248,19 +297,23 @@ func TestRunPassesPreassignedSessionID(t *testing.T) {
 	}
 }
 
-// withoutWaitingHooks checks a HITL argv carries the waiting hooks (Spec D5)
+// withoutHITLSettings checks a HITL argv carries the HITL settings (Spec D5)
 // and returns it with the --settings pair cut out: the JSON parses, hooks are
-// on, each edge event runs `<abs path> hitl-hook`, and no bead id rides along.
-func withoutWaitingHooks(t *testing.T, argv []string, bead string) []string {
+// on, each edge event runs `<abs path> hitl-hook`, no bead id rides along, the
+// only permission is the Crew doc Read rule, and no --add-dir is passed.
+func withoutHITLSettings(t *testing.T, argv []string, bead string) []string {
 	t.Helper()
 	i := slices.Index(argv, "--settings")
 	if i < 0 || i+1 >= len(argv) {
-		t.Fatalf("Argv = %v, want --settings <hooks json>", argv)
+		t.Fatalf("Argv = %v, want --settings <HITL settings json>", argv)
 	}
 	js := argv[i+1]
 	var s struct {
 		DisableAllHooks *bool `json:"disableAllHooks"`
-		Hooks           map[string][]struct {
+		Permissions     struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+		Hooks map[string][]struct {
 			Hooks []struct{ Type, Command string }
 		}
 	}
@@ -276,6 +329,16 @@ func withoutWaitingHooks(t *testing.T, argv []string, bead string) []string {
 			!strings.HasPrefix(m[0].Hooks[0].Command, "'/") || !strings.HasSuffix(m[0].Hooks[0].Command, " hitl-hook") {
 			t.Errorf("--settings hooks[%s] = %+v, want one command hook '<abs path>' hitl-hook", ev, m)
 		}
+	}
+	wantRead := wantCrewDocsRead(t)
+	if !slices.Equal(s.Permissions.Allow, []string{wantRead}) {
+		t.Errorf("--settings %s: permissions.allow = %q, want exactly [%q]", js, s.Permissions.Allow, wantRead)
+	}
+	if len(s.Permissions.Allow) == 1 && !strings.HasPrefix(s.Permissions.Allow[0], "Read(//") {
+		t.Errorf("--settings %s: rule lacks the literal Read(// absolute-path prefix", js)
+	}
+	if slices.Contains(argv, "--add-dir") {
+		t.Errorf("Argv = %v, want no --add-dir (it raises a directory-trust dialog)", argv)
 	}
 	if bead != "" && strings.Contains(js, bead) {
 		t.Errorf("--settings %s carries bead id %s; identity comes from hitl-run's env var", js, bead)
@@ -294,11 +357,11 @@ func TestLaunchCommandArgv(t *testing.T) {
 	if !ok {
 		t.Fatalf("LaunchCommand must return the agent variety, got %T", lc)
 	}
-	argv := withoutWaitingHooks(t, ac.Argv, "mc-7")
-	if len(argv) != 8 || !uuidV4.MatchString(argv[3]) {
-		t.Fatalf("Argv = %v, want [claude <prompt> --session-id <uuidv4> --name <bead> --add-dir <crewdocs> --settings <hooks>]", ac.Argv)
+	argv := withoutHITLSettings(t, ac.Argv, "mc-7")
+	if len(argv) != 6 || !uuidV4.MatchString(argv[3]) {
+		t.Fatalf("Argv = %v, want [claude <prompt> --session-id <uuidv4> --name <bead> --settings <HITL settings>]", ac.Argv)
 	}
-	want := []string{"claude", "triage this", "--session-id", argv[3], "--name", "mc-7", "--add-dir", crewDocsParent(t)}
+	want := []string{"claude", "triage this", "--session-id", argv[3], "--name", "mc-7"}
 	if !reflect.DeepEqual(argv, want) {
 		t.Errorf("Argv = %v, want %v", argv, want)
 	}
@@ -314,7 +377,7 @@ func TestLaunchCommandReadOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		argv := lc.(contract.AgentCommand).Argv
+		argv := withoutHITLSettings(t, lc.(contract.AgentCommand).Argv, "mc-7")
 		i := slices.Index(argv, "--disallowedTools")
 		if ro && (i < 0 || argv[i+1] != "Edit,Write,NotebookEdit") || !ro && i >= 0 {
 			t.Errorf("ReadOnly=%v: argv %v", ro, argv)
@@ -328,8 +391,8 @@ func TestLaunchCommandHonoursSessionIDAndModel(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LaunchCommand = %T, %v; want the agent variety", lc, err)
 	}
-	want := []string{"claude", "p", "--session-id", "given-id", "--model", "claude-opus-4-8", "--name", "mc-7", "--add-dir", crewDocsParent(t)}
-	if !reflect.DeepEqual(withoutWaitingHooks(t, ac.Argv, "mc-7"), want) || ac.SessionID != "given-id" {
+	want := []string{"claude", "p", "--session-id", "given-id", "--model", "claude-opus-4-8", "--name", "mc-7"}
+	if !reflect.DeepEqual(withoutHITLSettings(t, ac.Argv, "mc-7"), want) || ac.SessionID != "given-id" {
 		t.Errorf("Argv = %v SessionID = %q, want %v and given-id", ac.Argv, ac.SessionID, want)
 	}
 }
@@ -419,7 +482,7 @@ func TestStderrTailCutAtLineBoundary(t *testing.T) {
 }
 
 // ResumeCommand (ADR 0039 §1, §3): `claude --resume <uuid>` carrying the id and
-// re-passing --add-dir (a launch flag, not session state — Spec D5), and
+// re-passing the settings grant (a launch flag, not session state — Spec D5), and
 // a plain error once the transcript under ~/.claude/projects/*/ is gone.
 func TestResumeCommand(t *testing.T) {
 	home := t.TempDir()
@@ -439,8 +502,8 @@ func TestResumeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResumeCommand: %v", err)
 	}
-	if !slices.Equal(withoutWaitingHooks(t, ac.Argv, ""), []string{"claude", "--resume", "sess-1", "--add-dir", crewDocsParent(t)}) || ac.SessionID != "sess-1" {
-		t.Errorf("ResumeCommand = %+v, want claude --resume sess-1 --add-dir <crewdocs> --settings <hooks>", ac)
+	if !slices.Equal(withoutHITLSettings(t, ac.Argv, ""), []string{"claude", "--resume", "sess-1"}) || ac.SessionID != "sess-1" {
+		t.Errorf("ResumeCommand = %+v, want claude --resume sess-1 --settings <HITL settings>", ac)
 	}
 	if _, err := New("").ResumeCommand("", false); err == nil {
 		t.Error("an empty session id must be an error, not a glob over every transcript")
@@ -464,8 +527,10 @@ func TestResumeCommandReadOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResumeCommand: %v", err)
 		}
-		if got := slices.Contains(ac.Argv, "Edit,Write,NotebookEdit") && slices.Contains(ac.Argv, "--disallowedTools"); got != ro {
-			t.Errorf("readOnly=%v: argv %v", ro, ac.Argv)
+		argv := withoutHITLSettings(t, ac.Argv, "")
+		i := slices.Index(argv, "--disallowedTools")
+		if ro && (i < 0 || argv[i+1] != "Edit,Write,NotebookEdit") || !ro && i >= 0 {
+			t.Errorf("readOnly=%v: argv %v", ro, argv)
 		}
 	}
 }

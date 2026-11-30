@@ -116,7 +116,7 @@ func (m Model) tabAt(i int) component {
 	case ideaTab:
 		t.ideaData = ideaData{beads: m.beads, sessions: m.sessions, gate: m.gateData(), w: m.w, h: m.h - chromeH}
 		// the badge must not depend on folds: the waiting band is fold-independent (ADR 0177 §2).
-		wait, _, _ := t.gate.ideaBands()
+		wait, _, _, _ := t.gate.ideaBands()
 		t.waiting = len(wait)
 		return t
 	case defogTab:
@@ -849,6 +849,13 @@ func tabBar(labels []string, active, w int) string {
 // tabLayout lays the tab strip out. start is the held first tab, -1 to follow active;
 // a held start may push the active tab out of view. hover is the tab to brighten, -1 for none.
 func tabLayout(labels []string, active, start, hover, w int) tabStrip {
+	k := fmt.Sprintf("%s\x00%d,%d,%d,%d|%s", strings.Join(labels, "\x00"), active, start, hover, w, styleKey())
+	return tabMemo.memoize(k, func() tabStrip { return tabLayoutRaw(labels, active, start, hover, w) },
+		func(v tabStrip) tabStrip { v.spans = slices.Clone(v.spans); return v })
+}
+
+// tabLayoutRaw is tabLayout drawn fresh, with no memo.
+func tabLayoutRaw(labels []string, active, start, hover, w int) tabStrip {
 	blocks := make([]string, len(labels))
 	for i, l := range labels {
 		switch {

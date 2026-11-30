@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
 )
@@ -17,34 +18,33 @@ func factsMR() forge.MR {
 		HeadPipeline: &forge.Pipeline{ID: 42, Status: "success", Ref: "feature", SHA: sha40}}
 }
 
-// factWrites records the Watch bodies written by id; err fails every write.
-func factWrites(t *testing.T, err error) *map[string][]string {
+// watchFactTick runs one tick of the Claimed Watch (its body extended by body) on a seeded
+// graph with its container, and returns the Watch's body once per bd write made to it; fail,
+// when non-nil, fails those writes. seam, when non-nil, runs after the rig is stubbed, to wrap one of its seams.
+func watchFactTick(t *testing.T, r *jinbeSeamRec, body string, fail error, seam func()) (map[string][]string, error) {
 	t.Helper()
-	writes := map[string][]string{}
-	old := updateBody
-	t.Cleanup(func() { updateBody = old })
-	updateBody = func(id string, args []string) error {
-		if !strings.Contains(args[1], "MR head:") && !strings.Contains(args[1], "MR pipeline:") && !strings.Contains(args[1], "MR merge status:") {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		writes[id] = append(writes[id], args[1])
-		return nil
+	w := openWatch()
+	w.Description += body
+	g := seedLandingRig(t, r, w, openCheckpoint())
+	if fail != nil {
+		g.FailOn("SetField", "ws-watch", fail)
 	}
-	return &writes
+	if seam != nil {
+		seam()
+	}
+	err := reconcileMRWatch(g.Bead("ws-watch"))
+	writes := map[string][]string{}
+	for _, c := range g.Calls() {
+		if strings.HasPrefix(c, "SetField") && strings.Contains(c, "ws-watch") && fail == nil {
+			writes["ws-watch"] = append(writes["ws-watch"], g.Bead("ws-watch").Description)
+		}
+	}
+	return writes, err
 }
 
 func factsWatchTick(t *testing.T, mr forge.MR, body string) (map[string][]string, error) {
 	t.Helper()
-	r := &jinbeSeamRec{mr: &mr}
-	stubJinbeSeams(t, r)
-	writes := factWrites(t, nil)
-	w := openWatch()
-	w.Description += body
-	err := reconcileMRWatch(w)
-	return *writes, err
+	return watchFactTick(t, &jinbeSeamRec{mr: &mr}, body, nil, nil)
 }
 
 func TestMRWatchTickRecordsTheThreeLinesOnceAndReplacesOnChange(t *testing.T) {
@@ -105,31 +105,29 @@ func TestMRMergeStatusRecordsTransients(t *testing.T) {
 
 func TestMRFactsWriteFailureDoesNotFailTheWatchTick(t *testing.T) {
 	mr := factsMR()
-	r := &jinbeSeamRec{mr: &mr}
-	stubJinbeSeams(t, r)
-	factWrites(t, errors.New("bd down"))
-	if err := reconcileMRWatch(openWatch()); err != nil {
+	if _, err := watchFactTick(t, &jinbeSeamRec{mr: &mr}, "", errors.New("bd down"), nil); err != nil {
 		t.Errorf("reconcile = %v, want nil", err)
 	}
 }
 
-func pendingFactsTick(t *testing.T, mr forge.MR) map[string][]string {
+// pendingFactsTick is one reconcile of a pending gitlab Landing over a seeded graph holding
+// the container's open MR Watch; it returns the graph, to read the bodies off.
+func pendingFactsTick(t *testing.T, mr forge.MR) *bdtest.Fake {
 	t.Helper()
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &mr, threadKids: []bd.Bead{openWatch()}}
-	stubJinbeSeams(t, r)
-	writes := factWrites(t, nil)
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nChecked: forgesha\n"
-	if err := reconcileLanding(l); err != nil {
+	g := seedLandingRig(t, r, l, openCheckpoint(), openWatch())
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Fatal(err)
 	}
-	return *writes
+	return g
 }
 
 func TestPendingLandingTickWritesTheFactsOntoTheWatchNotTheLanding(t *testing.T) {
-	writes := pendingFactsTick(t, factsMR())
-	if len(writes["ws-watch"]) != 1 || len(writes["ws-land"]) != 0 {
-		t.Errorf("writes = %q, want one onto the Watch and none onto the Landing", writes)
+	g := pendingFactsTick(t, factsMR())
+	if w, l := g.Bead("ws-watch").Description, g.Bead("ws-land").Description; strings.Count(w, "MR head:") != 1 || strings.Contains(l, "MR head:") || strings.Contains(l, "MR merge status:") {
+		t.Errorf("Watch %q Landing %q, want the facts on the Watch and none on the Landing", w, l)
 	}
 }
 
@@ -139,8 +137,8 @@ func TestPendingLandingTickThatClosesTheLandingWritesNoFacts(t *testing.T) {
 		"closed":   {IID: 7, State: "closed", SHA: sha40, MergeStatus: "can_be_merged"},
 		"locked":   {IID: 7, State: "locked", SHA: sha40, MergeStatus: "can_be_merged"},
 	} {
-		if writes := pendingFactsTick(t, mr); len(writes) != 0 {
-			t.Errorf("%s: wrote %q", name, writes)
+		if w := pendingFactsTick(t, mr).Bead("ws-watch").Description; strings.Contains(w, "MR head:") {
+			t.Errorf("%s: wrote %q", name, w)
 		}
 	}
 }
@@ -148,11 +146,11 @@ func TestPendingLandingTickThatClosesTheLandingWritesNoFacts(t *testing.T) {
 func TestPendingLandingFailureWritingFactsDoesNotFailTheTick(t *testing.T) {
 	mr := factsMR()
 	r := &jinbeSeamRec{head: "cafef00d", landErr: &git.LandPending{MR: 7}, mr: &mr, threadKids: []bd.Bead{openWatch()}}
-	stubJinbeSeams(t, r)
-	factWrites(t, errors.New("bd down"))
 	l := openLanding("cafef00d")
 	l.Description += "\nMR: !7\nChecked: forgesha\n"
-	if err := reconcileLanding(l); err != nil {
+	g := seedLandingRig(t, r, l, openCheckpoint(), openWatch())
+	g.FailOn("SetField", "ws-watch", errors.New("bd down"))
+	if err := reconcileLanding(g.Bead("ws-land")); err != nil {
 		t.Errorf("reconcile = %v, want nil", err)
 	}
 }
@@ -183,17 +181,14 @@ func mergedFactsMR(ref string) forge.MR {
 func sourceGETs(t *testing.T, mr forge.MR, body string) (gets int, writes map[string][]string) {
 	t.Helper()
 	r := &jinbeSeamRec{mr: &mr, sourceSHA: sha40}
-	stubJinbeSeams(t, r)
-	w := factWrites(t, nil)
-	o := forgeSource
-	forgeSource = func(p forge.Project, s string) (string, error) { gets++; return o(p, s) }
-	t.Cleanup(func() { forgeSource = o })
-	wb := openWatch()
-	wb.Description += body
-	if err := reconcileMRWatch(wb); err != nil {
+	writes, err := watchFactTick(t, r, body, nil, func() {
+		o := forgeSource
+		forgeSource = func(p forge.Project, s string) (string, error) { gets++; return o(p, s) }
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	return gets, *w
+	return gets, writes
 }
 
 func TestMergedResultsPipelineRecordsSecondParentOncePerPipelineID(t *testing.T) {
@@ -225,30 +220,25 @@ func TestTrainPipelineRecordsDashAndMakesNoParentGET(t *testing.T) {
 func TestFailedParentLookupWarnsAndLeavesThePipelineLine(t *testing.T) {
 	mr := mergedFactsMR("refs/merge-requests/7/merge")
 	r := &jinbeSeamRec{mr: &mr}
-	stubJinbeSeams(t, r)
-	writes := factWrites(t, nil)
-	o := forgeSource
-	forgeSource = func(forge.Project, string) (string, error) { return "", errors.New("404") }
-	t.Cleanup(func() { forgeSource = o })
-	if err := reconcileMRWatch(openWatch()); err != nil {
+	writes, err := watchFactTick(t, r, "", nil, func() {
+		forgeSource = func(forge.Project, string) (string, error) { return "", errors.New("404") }
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if b := (*writes)["ws-watch"]; len(b) != 1 || strings.Contains(b[0], "MR pipeline:") {
-		t.Errorf("writes = %q, want head and merge status only", *writes)
+	if b := writes["ws-watch"]; len(b) != 1 || strings.Contains(b[0], "MR pipeline:") {
+		t.Errorf("writes = %q, want head and merge status only", writes)
 	}
 }
 
 func threadsTick(t *testing.T, mr forge.MR, discs []forge.Discussion, body string) (map[string][]string, int) {
 	t.Helper()
 	r := &jinbeSeamRec{mr: &mr, discussions: discs}
-	stubJinbeSeams(t, r)
-	writes := factWrites(t, nil)
-	w := openWatch()
-	w.Description += body
-	if err := reconcileMRWatch(w); err != nil {
+	writes, err := watchFactTick(t, r, body, nil, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return *writes, r.discussionGETs
+	return writes, r.discussionGETs
 }
 
 func threadDiscs(open, resolved int) []forge.Discussion {
@@ -283,9 +273,7 @@ func TestMRThreadsNoReadOnANonCandidateTickWithTheGateClosed(t *testing.T) {
 		mr.UserNotesCount = 3
 		mut(&mr)
 		r := &jinbeSeamRec{mr: &mr, discussions: threadDiscs(1, 0), threadKids: []bd.Bead{closedReview("fr", 5, 3, 1)}}
-		stubJinbeSeams(t, r)
-		factWrites(t, nil)
-		if err := reconcileMRWatch(openWatch()); err != nil || r.discussionGETs != 0 {
+		if _, err := watchFactTick(t, r, "", nil, nil); err != nil || r.discussionGETs != 0 {
 			t.Errorf("%s: err %v, discussions GETs = %d, want none", name, err, r.discussionGETs)
 		}
 	}
@@ -296,25 +284,22 @@ func TestMRThreadsGateOpenTickReadsOnceSharedWithTheArms(t *testing.T) {
 	mr.MergeStatus = "checking" // not candidate: only the gate opens the read
 	mr.UserNotesCount = 4
 	r := &jinbeSeamRec{mr: &mr, discussions: threadDiscs(2, 0), threadKids: []bd.Bead{closedReview("fr", 5, 3, 1)}}
-	stubJinbeSeams(t, r)
-	writes := factWrites(t, nil)
-	if err := reconcileMRWatch(openWatch()); err != nil {
+	writes, err := watchFactTick(t, r, "", nil, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if r.discussionGETs != 1 {
 		t.Errorf("discussions GETs = %d, want 1", r.discussionGETs)
 	}
-	if b := (*writes)["ws-watch"]; len(b) != 1 || !strings.Contains(b[0], "MR threads: 2/2") {
-		t.Errorf("writes = %q, want MR threads: 2/2", *writes)
+	if b := writes["ws-watch"]; len(b) != 1 || !strings.Contains(b[0], "MR threads: 2/2") {
+		t.Errorf("writes = %q, want MR threads: 2/2", writes)
 	}
 }
 
 func TestMRThreadsFailedWriteWarnsAndDoesNotFailTheTick(t *testing.T) {
 	mr := factsMR()
 	r := &jinbeSeamRec{mr: &mr, discussions: threadDiscs(1, 0)}
-	stubJinbeSeams(t, r)
-	factWrites(t, errors.New("bd down"))
-	if err := reconcileMRWatch(openWatch()); err != nil {
+	if _, err := watchFactTick(t, r, "", errors.New("bd down"), nil); err != nil {
 		t.Errorf("err = %v, want the failed write to only warn", err)
 	}
 }

@@ -28,7 +28,6 @@ func stubRelease(t *testing.T, in release.Install, npmCode int, doctorOut string
 		}
 		return doctorOut, 0
 	}
-	upgradePoll = 0
 	return &calls
 }
 

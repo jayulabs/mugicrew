@@ -138,7 +138,7 @@ func TestReworkApprovalAdoptsPrunesAndPublishes(t *testing.T) {
 		t.Fatalf("calls = %v: want the stray deleted, the adopted Draft given its edge, then one create", *calls)
 	}
 	create := strings.Join((*calls)[2], " ")
-	for _, w := range []string{"--labels kind:critique,drafted-by:ap", "--status deferred", "--no-inherit-labels", "--parent cp", "--title B", "--description line1\nline2"} {
+	for _, w := range []string{"--labels kind:critique,drafted-by:ap", "-s deferred", "--no-inherit-labels", "--parent cp", "--title B", "--description line1\nline2"} {
 		if !strings.Contains(create, w) {
 			t.Errorf("create %q lacks %q", create, w)
 		}

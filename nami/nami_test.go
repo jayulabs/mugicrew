@@ -20,8 +20,8 @@ import (
 	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
-	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/promptguard"
 )
 
@@ -69,7 +69,7 @@ func TestSignalIsNoLongerNamis(t *testing.T) {
 // Grilling is agent-variety: the harness formats a session whose prompt names
 // the bead and closes it once answered (spec §9.3).
 func TestLaunchGrillingIsAgentSession(t *testing.T) {
-	swap(t, &openEscalation, func(string) (string, bool, error) { return "", false, nil })
+	bdtest.New(t, bd.Bead{ID: "ws-grl", Kind: contract.KindGrilling, Status: "open"})
 	h := &stubHarness{}
 	lc, err := Nami{}.Launch(stubCtx{h}, contract.Bead{ID: "ws-grl", Kind: contract.KindGrilling})
 	if err != nil {
@@ -87,8 +87,7 @@ func TestLaunchGrillingIsAgentSession(t *testing.T) {
 // anchors the session to the bead (BeadID), and carries the landing + close-with-
 // pointer contract in the prompt — the AFK/Run mirror of the HITL/Launch tests.
 func TestRunResearchComposesAFKResearchInvocation(t *testing.T) {
-	swap(t, &showBead, func(string) (bd.Bead, error) { return bd.Bead{ID: "mc-r", Status: "open"}, nil })
-	swap(t, &closeBead, func(id, reason string) error { return nil })
+	f := bdtest.New(t, openResearch())
 	h := &stubHarness{out: "Wrote docs/research/x.md: done"}
 	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "mc-r", Kind: contract.KindResearch}); err != nil {
 		t.Fatalf("Run research: %v", err)
@@ -102,6 +101,14 @@ func TestRunResearchComposesAFKResearchInvocation(t *testing.T) {
 			t.Errorf("research prompt missing %q", want)
 		}
 	}
+	if got := f.Bead("mc-r"); got.Open() || got.CloseReason != "Wrote docs/research/x.md: done" {
+		t.Errorf("research bead = %s %q, want closed with the pointer line", got.Status, got.CloseReason)
+	}
+}
+
+// openResearch is an open kind:research bead, as the loop dispatches it.
+func openResearch() bd.Bead {
+	return bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open"}
 }
 
 // An exit-0 Run whose final line is NOT the "Wrote docs/research/" pointer (a stray
@@ -115,14 +122,44 @@ func TestRunResearchNonPointerOutputFailsTheEffort(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			swap(t, &showBead, func(string) (bd.Bead, error) { return bd.Bead{ID: "mc-r", Status: "open"}, nil })
-			swap(t, &closeBead, func(id, reason string) error { t.Errorf("must not close, closed %s", id); return nil })
+			f := bdtest.New(t, openResearch())
 			err := (Nami{}).Run(stubCtx{&stubHarness{out: c.out}}, contract.Bead{ID: "mc-r", Kind: contract.KindResearch})
 			if err == nil {
 				t.Fatal("non-pointer exit-0 Run must return an error")
 			}
 			if want := fmt.Sprintf("%q", c.quoted); !strings.Contains(err.Error(), "mc-r") || !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q must name the bead and quote the last line %s", err, want)
+			}
+			if !f.Bead("mc-r").Open() {
+				t.Error("a failed effort must leave the bead open")
+			}
+		})
+	}
+}
+
+// A research bead whose Chart landed while it ran is refused at integrate (exit 3) and
+// its agent stops without the pointer line: that is a clean, unclosed finish, not a failed
+// effort, so the backstop's landed arm can carry it onto the Chart's Remnant.
+func TestRunResearchRefusedForALandedChartFinishesClean(t *testing.T) {
+	for name, c := range map[string]struct {
+		landed  bool
+		wantErr bool
+	}{"chart landed": {true, false}, "chart not landed": {false, true}} {
+		t.Run(name, func(t *testing.T) {
+			f := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"},
+				bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"})
+			swap(t, &landedBase, func(trailer string) (string, error) {
+				if trailer != "Chart: mc-c" || !c.landed {
+					return "", git.ErrNotLanded
+				}
+				return "landsha", nil
+			})
+			err := (Nami{}).Run(stubCtx{&stubHarness{out: "Integrate refused: the container already landed."}}, contract.Bead{ID: "mc-r", Kind: contract.KindResearch})
+			if (err != nil) != c.wantErr {
+				t.Errorf("err = %v, want error %v", err, c.wantErr)
+			}
+			if !f.Bead("mc-r").Open() {
+				t.Error("the bead must stay unclosed")
 			}
 		})
 	}
@@ -137,8 +174,16 @@ func TestResearchPromptCoversNegativeFinding(t *testing.T) {
 			t.Errorf("research prompt missing %q", want)
 		}
 	}
-	if n := strings.Count(p, researchDocPointer+"<slug>.md:"); n != 1 {
+	if n := strings.Count(p, researchDocPointer); n != 1 {
 		t.Errorf("research prompt must emit exactly one pointer line, got %d", n)
+	}
+	for _, want := range []string{"<docs-root>/docs/research/", "apps/mugicrew/docs/research/", "docs/research/<slug>.md", "git add <path>"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("research prompt missing landing choice %q", want)
+		}
+	}
+	if strings.Contains(p, "git add docs/research/<slug>.md") {
+		t.Error("research prompt must not git add the root path unconditionally")
 	}
 }
 
@@ -149,23 +194,28 @@ func TestRunResearchClosesOnPointerFinalLine(t *testing.T) {
 	cases := map[string]struct {
 		out    string
 		closes bool
+		reason string // the agent's final line exactly as written; the close reason must equal it
 	}{
-		"pointer behind prose":   {"Investigated the sources.\n\nWrote docs/research/tail-seams.md: two seams found.\n", true},
-		"non-pointer final line": {"Wrote docs/research/tail-seams.md: found it.\nUnable to verify one claim", false},
-		"empty":                  {"\n  \n", false},
+		"pointer behind prose":   {"Investigated the sources.\n\nWrote docs/research/tail-seams.md: two seams found.\n", true, "Wrote docs/research/tail-seams.md: two seams found."},
+		"non-pointer final line": {"Wrote docs/research/tail-seams.md: found it.\nUnable to verify one claim", false, ""},
+		"empty":                  {"\n  \n", false, ""},
+		"context path":           {"Wrote apps/mugicrew/docs/research/tail-seams.md: two seams found.", true, "Wrote apps/mugicrew/docs/research/tail-seams.md: two seams found."},
+		"root path":              {"Wrote docs/research/tail-seams.md: two seams found.", true, "Wrote docs/research/tail-seams.md: two seams found."},
+		"non-research path":      {"Wrote notes.md: done", false, ""},
+		"adr path":               {"Wrote apps/mugicrew/docs/adr/x.md: done", false, ""},
+		"prose":                  {"All done, see the doc.", false, ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			b := bd.Bead{ID: "mc-r", Status: "open"}
-			swap(t, &showBead, func(string) (bd.Bead, error) { return b, nil })
-			var closed []string
-			swap(t, &closeBead, func(id, reason string) error { closed = append(closed, reason); return nil })
+			f := bdtest.New(t, openResearch())
 			err := (Nami{}).Run(stubCtx{&stubHarness{out: c.out}}, contract.Bead{ID: "mc-r", Kind: contract.KindResearch})
 			if (err != nil) == c.closes {
 				t.Fatalf("err = %v, want error only when the bead stays open (closes=%v)", err, c.closes)
 			}
-			if got := len(closed) == 1; got != c.closes {
-				t.Errorf("closes = %v (%q), want %v", got, closed, c.closes)
+			if got := f.Bead("mc-r"); got.Open() == c.closes {
+				t.Errorf("bead status %s, want closed=%v", got.Status, c.closes)
+			} else if c.closes && got.CloseReason != c.reason {
+				t.Errorf("close reason = %q, want the agent's line exactly %q", got.CloseReason, c.reason)
 			}
 		})
 	}
@@ -176,27 +226,27 @@ func TestRunResearchClosesOnPointerFinalLine(t *testing.T) {
 func TestRunClosedDuringRunIsDone(t *testing.T) {
 	for _, runErr := range []error{nil, errors.New("claude killed")} {
 		t.Run(fmt.Sprintf("research err=%v", runErr), func(t *testing.T) {
-			swap(t, &showBead, func(string) (bd.Bead, error) { return bd.Bead{ID: "mc-r", Status: "closed"}, nil })
-			var closed []string
-			swap(t, &closeBead, func(id, reason string) error { closed = append(closed, reason); return nil })
-			h := &stubHarness{out: "Wrote docs/research/x.md: done", err: runErr}
+			f := bdtest.New(t, openResearch())
+			h := &stubHarness{out: "Wrote docs/research/x.md: done", err: runErr, onRun: func() {
+				f.Mutate("mc-r", func(b *bd.Bead) { b.Status, b.CloseReason = "closed", "swept" })
+			}}
 			if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "mc-r", Kind: contract.KindResearch}); err != nil {
 				t.Fatalf("closed research bead must be done, got %v", err)
 			}
-			if len(closed) != 0 {
-				t.Errorf("no close on a closed bead, got %q", closed)
+			if got := f.Bead("mc-r").CloseReason; got != "swept" {
+				t.Errorf("a closed bead must not be closed again, reason %q", got)
 			}
 		})
 		t.Run(fmt.Sprintf("chart-conflict err=%v", runErr), func(t *testing.T) {
-			b := openChartConflict()
-			r := chartConflictSeams(t, &b, nil)
-			h := &stubHarness{out: "Resolved: x", err: runErr, onRun: func() { b.Status = "closed" }}
-			ctx := &publishingCtx{stubCtx: stubCtx{h}}
-			if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+			r := chartConflictSeams(t, nil)
+			h := &stubHarness{out: "Resolved: x", err: runErr, onRun: func() {
+				r.f.Mutate("ws-cf", func(b *bd.Bead) { b.Status, b.CloseReason = "closed", "swept" })
+			}}
+			if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 				t.Fatalf("closed chart-conflict must be done, got %v", err)
 			}
-			if len(ctx.closes)+len(r.closes)+len(r.checks)+len(r.integrates) != 0 {
-				t.Errorf("no check, integrate or close, got %+v / %q", r, ctx.closes)
+			if got := r.f.Bead("ws-cf").CloseReason; got != "swept" || len(r.checks)+len(r.integrates) != 0 {
+				t.Errorf("no check, integrate or close, got reason %q / %+v", got, r)
 			}
 		})
 	}
@@ -213,39 +263,13 @@ func TestLaunchRejectsNonHITL(t *testing.T) {
 // The reconcile switch: an unowned kind is a loud error. The signal/chart bd legs
 // touch bd, so they're covered by bd's argv/parse tests and specSuccessor below.
 
-// Acceptance #2: an un-charted Chart (body still the placeholder) is a no-op seam —
-// reconcile returns before any dispatch or bd I/O, whatever the label. The charting
-// session hasn't written the body yet, so there is nothing to judge (ADR 0021). The
-// showBead fatal proves the gate returns before touching bd.
-func TestReconcileChartUnchartedIsNoop(t *testing.T) {
-	h := &recordingHarness{}
-	closed := stubChartSeams(t, func(id string) (bd.Bead, error) {
-		t.Fatalf("un-charted gate must return before any bd I/O, showBead(%q) called", id)
-		return bd.Bead{}, nil
-	})
-	chart := bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Description: contract.ChartPlaceholderBody}
-	if err := reconcileChart(stubCtx{h}, chart); err != nil {
-		t.Errorf("un-charted Chart must be a silent no-op, got %v", err)
-	}
-	if len(h.invs) != 0 {
-		t.Errorf("un-charted Chart must dispatch no session, ran %d", len(h.invs))
-	}
-	if len(*closed) != 0 {
-		t.Errorf("un-charted Chart must close nothing, got %v", *closed)
-	}
-}
-
 // Acceptance #1/#4/#5: a drained, charted, NOT-defogged Chart dispatches the
-// promote-or-stamp judge anchored to the Chart, then returns thin — no post-dispatch
-// re-read of the Chart/Spec and no close. The judge stamps or spawns itself, so the
-// handler touches neither showBead nor closeBead (the showBead fatal enforces it).
+// promote-or-stamp judge anchored to the Chart, then returns thin: no write of its own
+// and no close. The judge stamps or spawns itself.
 func TestReconcileChartNotDefoggedDispatchesPromoteOrStamp(t *testing.T) {
 	h := &recordingHarness{}
-	closed := stubChartSeams(t, func(id string) (bd.Bead, error) {
-		t.Fatalf("promote-or-stamp path must not re-read a bead, showBead(%q) called", id)
-		return bd.Bead{}, nil
-	})
 	chart := bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Description: "Destination: ship it"}
+	f := chartGraph(t, chart)
 	if err := reconcileChart(stubCtx{h}, chart); err != nil {
 		t.Fatalf("reconcileChart: %v", err)
 	}
@@ -258,8 +282,22 @@ func TestReconcileChartNotDefoggedDispatchesPromoteOrStamp(t *testing.T) {
 	if !strings.Contains(h.invs[0].Prompt, "ws-chart") {
 		t.Errorf("promote-or-stamp prompt must name the Chart, got %q", h.invs[0].Prompt)
 	}
-	if len(*closed) != 0 {
-		t.Errorf("the promote-or-stamp path must not close the Chart, got %v", *closed)
+	if all, _ := f.List(bd.Query{All: true}); len(all) != 1 || f.Bead("ws-chart").Status == "closed" {
+		t.Errorf("the promote-or-stamp path must write nothing and not close the Chart, graph holds %d", len(all))
+	}
+}
+
+// ADR 0021: an un-charted Chart (placeholder body) is a silent no-op: reconcile returns
+// before any dispatch or bd I/O, whatever the label.
+func TestReconcileChartUnchartedIsNoop(t *testing.T) {
+	h := &recordingHarness{}
+	chart := bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Description: contract.ChartPlaceholderBody}
+	f := chartGraph(t, chart)
+	if err := reconcileChart(stubCtx{h}, chart); err != nil {
+		t.Errorf("un-charted Chart must be a silent no-op, got %v", err)
+	}
+	if len(h.invs) != 0 || len(f.Calls()) != 0 {
+		t.Errorf("un-charted Chart ran %d sessions and made calls %v", len(h.invs), f.Calls())
 	}
 }
 
@@ -298,34 +336,6 @@ type publishingCtx struct {
 
 func (c *publishingCtx) CloseOnPublish(reason string) { c.closes = append(c.closes, reason) }
 func (c *publishingCtx) EdgeOnPublish(bd.Edge)        { c.edges++ }
-
-// Spec D6: in a dispatched effort reconcileChart spawns the Spec as a Draft by the
-// Chart and hands the Chart's close to the publish instead of closing it itself,
-// so the Spec and the close become visible in one batch.
-func TestReconcileChartHandsCloseToPublish(t *testing.T) {
-	authored := false
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		if authored {
-			return bd.Bead{ID: "ws-spec", Status: "deferred", Description: "the authored spec body"}, nil
-		}
-		return bd.Bead{ID: "ws-spec", Status: "deferred", Description: placeholderSpecBody}, nil
-	})
-	var spawned bd.Successor
-	spawnSuccessor = func(_ string, s bd.Successor) (string, bool, error) { spawned = s; return "ws-spec", true, nil }
-	ctx := &publishingCtx{stubCtx: stubCtx{&recordingHarness{authored: &authored}}}
-	if err := reconcileChart(ctx, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if spawned.DraftedBy != "ws-chart" {
-		t.Errorf("Spec must be spawned as a Draft by the Chart, got DraftedBy %q", spawned.DraftedBy)
-	}
-	if len(*closed) != 0 {
-		t.Errorf("reconcileChart must not close the Chart itself in an effort, closed %v", *closed)
-	}
-	if len(ctx.closes) != 1 {
-		t.Errorf("the Chart's close must be handed to the publish once, got %d", len(ctx.closes))
-	}
-}
 
 // The Chart's branch name reconcileChart lands is chart/<chartID>, built from git/'s naming rule (ADR
 // 0010 §3). The real cut behavior is git/ Seam B's; here we fix only the name
@@ -393,32 +403,23 @@ func TestChartConflictPromptContract(t *testing.T) {
 	}
 }
 
-// chartConflictRecord logs runChartConflict's checks, restores, and closes made
-// outside an effort.
+// chartConflictRecord logs runChartConflict's checks, restores and integrates; f is
+// the seeded graph its bd legs run against.
 type chartConflictRecord struct {
+	f        *bdtest.Fake
 	checks   [][2]string
 	restores []string
-	closes   []string
 	// integrates logs each Go integrate as "after <n> checks";
 	// integrateRC is its exit.
 	integrates  []string
 	integrateRC int
-	// escalation: blockers and edgeHeld are inputs; spawned/bodies/edges are what
-	// was filed and handed to the publish.
-	blockers   []bd.Bead
-	edgeHeld   bool
-	spawned    []string // "parent kind drafted-by title"
-	discovered []string // each filed grilling's DiscoveredFrom
-	bodies     []string
-	edges      []bd.Edge
 }
 
-// chartConflictSeams stubs runChartConflict's bd/git legs: showBead serves bead
-// (Status mutable through the pointer) and the check returns checkErr.
-func chartConflictSeams(t *testing.T, bead *bd.Bead, checkErr error) *chartConflictRecord {
+// chartConflictGit stubs runChartConflict's git legs and its integrate: the check
+// returns checkErr. It seeds no graph.
+func chartConflictGit(t *testing.T, checkErr error) *chartConflictRecord {
 	t.Helper()
 	r := &chartConflictRecord{}
-	swap(t, &showBead, func(string) (bd.Bead, error) { return *bead, nil })
 	swap(t, &branchHead, func(string) (string, error) { return "startsha", nil })
 	swap(t, &checkResolved, func(_ git.Repo, base, tip string) error {
 		r.checks = append(r.checks, [2]string{base, tip})
@@ -430,25 +431,21 @@ func chartConflictSeams(t *testing.T, bead *bd.Bead, checkErr error) *chartConfl
 		fmt.Fprintf(w, "integrate exited %d", r.integrateRC)
 		return r.integrateRC
 	})
-	swap(t, &openBlockers, func(string, contract.Kind) ([]bd.Bead, error) { return r.blockers, nil })
-	swap(t, &spawnChild, func(parent string, s bd.Successor) (string, error) {
-		r.spawned = append(r.spawned, parent+" "+string(s.Kind)+" "+s.DraftedBy+" "+s.Title)
-		r.bodies = append(r.bodies, s.Description)
-		r.discovered = append(r.discovered, s.DiscoveredFrom)
-		return "ws-grill", nil
-	})
-	swap(t, &hasEdge, func(from, to, typ string) (bool, error) { return r.edgeHeld, nil })
-	swap(t, &edgesOnPublish, func(ctx contract.Ctx, creator string, es []bd.Edge) error {
-		r.edges = append(r.edges, es...)
-		return bd.EdgesOnPublish(ctx, creator, es)
-	})
-	swap(t, &closeOnPublish, func(ctx contract.Ctx, id, reason string, es []bd.Edge) error {
-		if _, ok := ctx.(contract.Publisher); ok {
-			return bd.CloseOnPublish(ctx, id, reason, es)
-		}
-		r.closes = append(r.closes, reason)
-		return nil
-	})
+	return r
+}
+
+// chartConflictGraph seeds the Chart (carrying labels) and its chart-conflict, claimed as
+// the loop's dispatch holds it, on tb.
+func chartConflictGraph(tb testing.TB, labels ...string) *bdtest.Fake {
+	return bdtest.New(tb, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Labels: labels},
+		bdtest.Claimed(openChartConflict()))
+}
+
+// chartConflictSeams is chartConflictGit over a graph holding the claimed chart-conflict.
+func chartConflictSeams(t *testing.T, checkErr error, chartLabels ...string) *chartConflictRecord {
+	t.Helper()
+	r := chartConflictGit(t, checkErr)
+	r.f = chartConflictGraph(t, chartLabels...)
 	return r
 }
 
@@ -460,11 +457,9 @@ func openChartConflict() bd.Bead {
 // Resolved: + a passing check → one Open()-guarded close through the publish,
 // carrying the summary; the check runs against the pinned Base:/Tip:.
 func TestRunChartConflictResolvedClosesThroughPublish(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, nil)
+	r := chartConflictSeams(t, nil)
 	h := &stubHarness{out: "Rebased onto base.\n\nResolved: kept both GLOSSARY.md entries\n"}
-	ctx := &publishingCtx{stubCtx: stubCtx{h}}
-	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if h.runInv.BeadID != "ws-cf" || !strings.Contains(h.runInv.Prompt, "ws-cf") {
@@ -473,8 +468,8 @@ func TestRunChartConflictResolvedClosesThroughPublish(t *testing.T) {
 	if len(r.checks) != 1 || r.checks[0] != [2]string{"b4se", "t1p"} {
 		t.Errorf("checks = %v, want one against (b4se, t1p)", r.checks)
 	}
-	if len(ctx.closes) != 1 || ctx.closes[0] != "resolved: kept both GLOSSARY.md entries" || ctx.edges != 0 {
-		t.Errorf("publish closes = %q edges %d, want one close with the summary, no edges", ctx.closes, ctx.edges)
+	if got := r.f.Bead("ws-cf"); got.Open() || got.CloseReason != "resolved: kept both GLOSSARY.md entries" {
+		t.Errorf("conflict = %s %q, want closed with the summary", got.Status, got.CloseReason)
 	}
 	if len(r.restores) != 0 {
 		t.Errorf("a passing check must restore nothing, got %v", r.restores)
@@ -484,13 +479,20 @@ func TestRunChartConflictResolvedClosesThroughPublish(t *testing.T) {
 	}
 
 	// A re-run on the now-closed bead: no double close.
-	b.Status = "closed"
-	ctx = &publishingCtx{stubCtx: stubCtx{h}}
-	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+	batches := func() (n int) {
+		for _, c := range r.f.Calls() {
+			if strings.HasPrefix(c, "Batch ") || strings.HasPrefix(c, "Close ") {
+				n++
+			}
+		}
+		return n
+	}
+	before := batches()
+	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatalf("re-run: %v", err)
 	}
-	if len(ctx.closes) != 0 {
-		t.Errorf("an already closed bead must not be closed again, got %q", ctx.closes)
+	if batches() != before {
+		t.Errorf("an already closed bead must not be closed again, calls %q", r.f.Calls())
 	}
 }
 
@@ -504,14 +506,12 @@ func TestRunChartConflictResolvedReason(t *testing.T) {
 		"Resolved:":                  "resolved",
 		"Resolved:   ":               "resolved",
 	} {
-		b := openChartConflict()
-		chartConflictSeams(t, &b, nil)
-		ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: out}}}
-		if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+		r := chartConflictSeams(t, nil)
+		if err := (Nami{}).Run(stubCtx{&stubHarness{out: out}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 			t.Fatalf("%q: Run: %v", out, err)
 		}
-		if len(ctx.closes) != 1 || ctx.closes[0] != want {
-			t.Errorf("%q: closes = %q, want one %q", out, ctx.closes, want)
+		if got := r.f.Bead("ws-cf"); got.Open() || got.CloseReason != want {
+			t.Errorf("%q: conflict = %s %q, want closed %q", out, got.Status, got.CloseReason, want)
 		}
 	}
 }
@@ -534,10 +534,8 @@ func TestRunChartConflictNonResolvedErrors(t *testing.T) {
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
-			b := openChartConflict()
-			r := chartConflictSeams(t, &b, nil)
-			ctx := &publishingCtx{stubCtx: stubCtx{h}}
-			err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+			r := chartConflictSeams(t, nil)
+			err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
 			if err == nil {
 				t.Fatal("want an error")
 			}
@@ -547,83 +545,179 @@ func TestRunChartConflictNonResolvedErrors(t *testing.T) {
 			if want := finalLine(h.out); want != "" && !strings.Contains(err.Error(), want) {
 				t.Errorf("error must name the final line, got %v", err)
 			}
-			if len(ctx.closes)+len(r.closes)+len(r.checks) != 0 {
-				t.Errorf("no check and no close on a failed outcome, got %+v / %q", r, ctx.closes)
+			if len(r.checks) != 0 || !r.f.Bead("ws-cf").Open() || len(grillingsOfChart(t)) != 0 {
+				t.Errorf("no check, close or grilling on a failed outcome, got %+v", r)
 			}
 		})
 	}
 }
 
+// grillingsOfChart is the grilling children of ws-chart, whatever their status.
+func grillingsOfChart(t *testing.T) []bd.Bead {
+	t.Helper()
+	gs, err := bd.ChildrenOfKind("ws-chart", contract.KindGrilling)
+	if err != nil {
+		t.Fatalf("grillings of ws-chart: %v", err)
+	}
+	return gs
+}
+
 const escalateOut = "Rebased; one hunk is contradictory.\n\nBlocks: ws-cf\nVariant: rebase-conflict\n\n" +
 	"1. GLOSSARY.md:12\n   Mainline: a\n   Chart: b\nEscalate: Which Chart-conflict definition stands?\n"
 
-// Escalate: files a grilling Draft child of the Chart, drafted-by the conflict,
-// carrying the Blocks: payload, and hands conflict blocks→grilling to the
+// Escalate: files a grilling Draft child of the Chart, drafted-by and discovered-from
+// the conflict, carrying the Blocks: payload, and hands conflict blocks→grilling to the
 // publish — no check, no restore, no close (ADR 0079, Spec D6).
 func TestRunChartConflictEscalateFilesGrilling(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, nil)
+	r := chartConflictSeams(t, nil)
 	ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: escalateOut}}}
 	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if want := []string{"ws-chart grilling ws-cf Which Chart-conflict definition stands?"}; !reflect.DeepEqual(r.spawned, want) {
-		t.Errorf("spawned = %q, want %q", r.spawned, want)
+	gs := grillingsOfChart(t)
+	if len(gs) != 1 {
+		t.Fatalf("grillings = %v, want exactly one", gs)
 	}
-	if bare := promptguard.BareADRCitations(r.bodies[0]); len(bare) > 0 {
-		t.Errorf("grilling body cites %q by bare number: %q", bare, r.bodies[0])
+	g := r.f.Bead(gs[0].ID)
+	if g.Title != "Which Chart-conflict definition stands?" || g.Parent != "ws-chart" || g.Status != "deferred" ||
+		!slices.Contains(g.Labels, "drafted-by:ws-cf") || !slices.Contains(g.Labels, "kind:grilling") {
+		t.Errorf("grilling = %+v, want a deferred Draft child of the Chart drafted-by ws-cf", g)
 	}
-	if body := r.bodies[0]; !strings.HasPrefix(body, "Blocks: ws-cf\nVariant: rebase-conflict") ||
+	if !slices.Equal(g.DiscoveredFrom, []string{"ws-cf"}) {
+		t.Errorf("grilling born discovered-from %q, want ws-cf (FR4)", g.DiscoveredFrom)
+	}
+	if bare := promptguard.BareADRCitations(g.Description); len(bare) > 0 {
+		t.Errorf("grilling body cites %q by bare number: %q", bare, g.Description)
+	}
+	if body := g.Description; !strings.HasPrefix(body, "Blocks: ws-cf\nVariant: rebase-conflict") ||
 		!strings.Contains(body, "Chart: b") || !strings.Contains(body, "under the same number") ||
 		strings.Contains(body, "Escalate:") || strings.Contains(body, "contradictory.") {
 		t.Errorf("grilling body must be the Blocks: payload alone, got %q", body)
 	}
-	if want := []string{"ws-cf"}; !reflect.DeepEqual(r.discovered, want) {
-		t.Errorf("grilling born discovered-from %q, want %q (FR4)", r.discovered, want)
+	if ctx.edges != 1 {
+		t.Errorf("handed %d edges to the publish, want conflict blocks→grilling", ctx.edges)
 	}
-	if want := []bd.Edge{{From: "ws-cf", To: "ws-grill", Type: "blocks"}}; !reflect.DeepEqual(r.edges, want) || ctx.edges != 1 {
-		t.Errorf("edges = %v (handed %d), want %v handed to the publish", r.edges, ctx.edges, want)
+	if got := r.f.Bead("ws-cf"); !got.Open() || len(got.BlockedBy) != 0 {
+		t.Errorf("before the publish the conflict stays open and unblocked, got %+v", got)
 	}
-	if len(r.checks)+len(r.restores)+len(r.closes)+len(ctx.closes) != 0 {
-		t.Errorf("Escalate: must run no check, restore or close, got %+v / %q", r, ctx.closes)
+	if len(r.checks)+len(r.restores)+len(r.integrates)+len(ctx.closes) != 0 {
+		t.Errorf("Escalate: must run no check, restore, integrate or close, got %+v / %q", r, ctx.closes)
+	}
+}
+
+// A gate-failed escalation publishes nothing: the effort tree is restored to the session
+// start, so the backstop's integrate has no rebase or doc commit to move the Chart
+// branch with (ADR 0443 §12). Other variants keep their finished-rebase progress.
+func TestRunChartConflictEscalateOnGateFailedRestoresTheSessionStart(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	r.f.Seed(bdtest.Claimed(bd.Bead{ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart",
+		Description: GateFailedChartConflictBody("ws-chart", "b4se", "t1p", "")}))
+	if err := (Nami{}).Run(stubCtx{&stubHarness{out: escalateOut}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(r.restores) != 1 || r.restores[0] != "startsha" {
+		t.Errorf("restores = %v, want one to the session start", r.restores)
+	}
+	if gs := grillingsOfChart(t); len(gs) != 1 {
+		t.Errorf("grillings = %v, want the escalation still filed", gs)
+	}
+	if len(r.checks)+len(r.integrates) != 0 {
+		t.Errorf("checks %v integrates %v: Escalate: runs neither", r.checks, r.integrates)
+	}
+}
+
+// Without a Publisher the escalation publishes itself: the grilling opens and the
+// conflict, still open, now waits on it.
+func TestRunChartConflictEscalatePublishes(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	if err := (Nami{}).Run(stubCtx{&stubHarness{out: escalateOut}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	gs := grillingsOfChart(t)
+	if len(gs) != 1 {
+		t.Fatalf("grillings = %v, want exactly one", gs)
+	}
+	g := r.f.Bead(gs[0].ID)
+	if g.Status != "open" || slices.Contains(g.Labels, "drafted-by:ws-cf") {
+		t.Errorf("published grilling = %s %v, want open and no longer a Draft", g.Status, g.Labels)
+	}
+	rows, err := r.f.Edges("ws-cf", bd.Down, "blocks")
+	if err != nil || len(rows) != 1 || rows[0].Bead.ID != g.ID {
+		t.Errorf("conflict blocks edges = %v (%v), want just the grilling", rows, err)
+	}
+	if !r.f.Bead("ws-cf").Open() {
+		t.Error("an escalation must not close the conflict")
 	}
 }
 
 // A re-run while an open grilling blocker stands files nothing and returns nil,
 // so escalations never stack.
 func TestRunChartConflictEscalateWithOpenGrillingFilesNothing(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, nil)
-	r.blockers = []bd.Bead{{ID: "ws-old", Kind: contract.KindGrilling, Status: "open"}}
+	r := chartConflictSeams(t, nil)
+	r.f.Seed(bd.Bead{ID: "ws-old", Kind: contract.KindGrilling, Status: "open"})
+	if err := r.f.AddEdge("ws-cf", "ws-old", "blocks"); err != nil {
+		t.Fatal(err)
+	}
 	ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: escalateOut}}}
 	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(r.spawned)+len(r.edges)+ctx.edges != 0 {
-		t.Errorf("an open grilling blocker must file nothing, got %+v", r)
+	if n := len(grillingsOfChart(t)); n != 0 || ctx.edges != 0 {
+		t.Errorf("an open grilling blocker must file nothing, got %d grillings, %d edges", n, ctx.edges)
 	}
 }
 
-// An edge bd already holds is not handed over: one failing batch line rolls the
-// whole publish back.
-func TestRunChartConflictEscalateSkipsHeldEdge(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, nil)
-	r.edgeHeld = true
-	ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: escalateOut}}}
-	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+// A closed grilling still holding its blocks edge does not stop a fresh escalation: the
+// new grilling is filed and only its own edge is handed over (one failing batch line
+// rolls the whole publish back).
+func TestRunChartConflictEscalateHeldEdge(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	r.f.Seed(bd.Bead{ID: "ws-old", Kind: contract.KindGrilling, Status: "closed"})
+	if err := r.f.AddEdge("ws-cf", "ws-old", "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Nami{}).Run(stubCtx{&stubHarness{out: escalateOut}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(r.spawned) != 1 || len(r.edges)+ctx.edges != 0 {
-		t.Errorf("want the Draft filed and no edge re-added, got %+v", r)
+	gs := grillingsOfChart(t)
+	rows, err := r.f.Edges("ws-cf", bd.Down, "blocks")
+	if err != nil || len(gs) != 1 || len(rows) != 2 {
+		t.Errorf("want the Draft filed and blocks edges to the old and new grilling, got %d grillings, edges %v (%v)", len(gs), rows, err)
+	}
+}
+
+// With the conflict unclaimed the fake refuses the grilling spawn, and nothing is filed.
+func TestRunChartConflictEscalateRefusedWithTheClaimUnheld(t *testing.T) {
+	rec := &faultT{TB: t}
+	chartConflictGit(t, nil)
+	f := bdtest.New(rec, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, openChartConflict())
+	err := (Nami{}).Run(stubCtx{&stubHarness{out: escalateOut}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+	if err == nil || len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "ADR 0070 violation") {
+		t.Errorf("err %v violations %v, want the spawn refused", err, rec.errs)
+	}
+	if n := len(grillingsOfChart(t)); n != 0 || !f.Bead("ws-cf").Open() {
+		t.Errorf("a refused spawn files nothing, got %d grillings", n)
+	}
+}
+
+// A failing read of the conflict is the effort's error: no session runs.
+func TestRunChartConflictShowFailureErrors(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	boom := errors.New("dolt down")
+	r.f.FailOn("Show", "ws-cf", boom)
+	h := &stubHarness{out: "Resolved: x"}
+	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the read failure", err)
+	}
+	if h.runInv.BeadID != "" {
+		t.Error("no session may run when the conflict cannot be read")
 	}
 }
 
 // A body with no readable base pin fails loudly, before any session runs.
 func TestRunChartConflictMissingBaseErrors(t *testing.T) {
-	b := openChartConflict()
-	b.Description = "branch: chart/ws-chart\nvariant: rebase-conflict"
-	chartConflictSeams(t, &b, nil)
+	r := chartConflictSeams(t, nil)
+	r.f.Mutate("ws-cf", func(b *bd.Bead) { b.Description = "branch: chart/ws-chart\nvariant: rebase-conflict" })
 	h := &stubHarness{out: "Resolved: x"}
 	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err == nil {
 		t.Fatal("a missing base pin must be an error")
@@ -636,11 +730,9 @@ func TestRunChartConflictMissingBaseErrors(t *testing.T) {
 // A failed post-resolve check restores the session-start tip and fails the
 // effort with the check's error (naming the assertion); nothing is closed.
 func TestRunChartConflictFailedCheckRestores(t *testing.T) {
-	b := openChartConflict()
 	checkErr := &git.ResolveCheckFailed{Assertion: 3, Reason: "mainline-only paths changed", Paths: []string{"GLOSSARY.md"}}
-	r := chartConflictSeams(t, &b, checkErr)
-	ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: "Resolved: done"}}}
-	err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+	r := chartConflictSeams(t, checkErr)
+	err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: done"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
 	var failed *git.ResolveCheckFailed
 	if !errors.As(err, &failed) || !strings.Contains(err.Error(), "check 3") {
 		t.Errorf("err = %v, want the check's *ResolveCheckFailed naming its assertion", err)
@@ -648,8 +740,8 @@ func TestRunChartConflictFailedCheckRestores(t *testing.T) {
 	if len(r.restores) != 1 || r.restores[0] != "startsha" {
 		t.Errorf("restores = %v, want one to the session-start tip", r.restores)
 	}
-	if len(ctx.closes)+len(r.closes) != 0 {
-		t.Errorf("a failed check must close nothing, got %q", ctx.closes)
+	if !r.f.Bead("ws-cf").Open() {
+		t.Error("a failed check must close nothing")
 	}
 	if len(r.integrates) != 0 {
 		t.Errorf("a failed check must publish nothing onto the Chart, got %q", r.integrates)
@@ -662,16 +754,14 @@ func TestRunChartConflictFailedCheckRestores(t *testing.T) {
 // closes.
 func TestRunChartConflictFailedIntegrateClosesNothing(t *testing.T) {
 	for rc, wantErr := range map[int]bool{1: true, 2: false} {
-		b := openChartConflict()
-		r := chartConflictSeams(t, &b, nil)
+		r := chartConflictSeams(t, nil)
 		r.integrateRC = rc
-		ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: "Resolved: done"}}}
-		err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+		err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: done"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
 		if (err != nil) != wantErr || (wantErr && !strings.Contains(err.Error(), "exited 1")) {
 			t.Errorf("exit %d: err = %v, want error %v naming the exit", rc, err, wantErr)
 		}
-		if len(ctx.closes)+len(r.closes) != 0 {
-			t.Errorf("exit %d: a failed integrate must close nothing, got %q", rc, ctx.closes)
+		if !r.f.Bead("ws-cf").Open() {
+			t.Errorf("exit %d: a failed integrate must close nothing", rc)
 		}
 	}
 }
@@ -693,9 +783,8 @@ func TestChartConflictPromptLeavesIntegrateToGo(t *testing.T) {
 // parents, appends to, links and pushes back on its parent Chart; hand-back and
 // reject close the Chart with --force (the open Survey is still its child).
 func TestLaunchSurveyRendersChartingPromptWithBothIDs(t *testing.T) {
-	swap(t, &showBead, func(id string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Kind: contract.KindSurvey, Status: "open", Parent: "ws-chart"}, nil
-	})
+	bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Container: true},
+		bd.Bead{ID: "ws-srv", Kind: contract.KindSurvey, Status: "open", Parent: "ws-chart"})
 	h := &stubHarness{}
 	if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-srv", Kind: contract.KindSurvey}); err != nil {
 		t.Fatalf("Launch Survey: %v", err)
@@ -749,11 +838,11 @@ func TestLaunchRefusesChart(t *testing.T) {
 	if _, err := (Nami{}).Launch(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-chart", Kind: contract.KindChart}); err == nil {
 		t.Error("Launch of a Chart must error")
 	}
-	for name, show := range map[string]func(string) (bd.Bead, error){
-		"no parent":  func(id string) (bd.Bead, error) { return bd.Bead{ID: id, Kind: contract.KindSurvey}, nil },
-		"read fails": func(string) (bd.Bead, error) { return bd.Bead{}, errors.New("bd: locked") },
+	for name, seed := range map[string]func(*bdtest.Fake){
+		"no parent":  func(*bdtest.Fake) {},
+		"read fails": func(f *bdtest.Fake) { f.FailOn("Show", "ws-srv", errors.New("bd: locked")) },
 	} {
-		swap(t, &showBead, show)
+		seed(bdtest.New(t, bd.Bead{ID: "ws-srv", Kind: contract.KindSurvey, Status: "open"}))
 		if _, err := (Nami{}).Launch(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-srv", Kind: contract.KindSurvey}); err == nil {
 			t.Errorf("%s: Launch of the Survey must error", name)
 		}
@@ -1116,203 +1205,19 @@ func (h *recordingHarness) ResumeCommand(string, bool) (contract.AgentCommand, e
 	return contract.AgentCommand{}, nil
 }
 
-// stubChartSeams swaps reconcileChart's bd/git legs for inert fakes (land/spawn/
-// open-children succeed; showBead is caller-supplied) so the drained-Chart→Spec
-// flow runs with no live bd or git. Returns a pointer to the slice of Chart IDs
-// closed (by closeOnPublish outside an effort), so tests can assert whether — and how often — the
-// Chart was closed. Restores the real funcs on cleanup. Mirrors loop_test.go.
-func stubChartSeams(t *testing.T, show func(id string) (bd.Bead, error)) *[]string {
-	t.Helper()
-	origOpen, origSpawn, origShow := openChildren, spawnSuccessor, showBead
-	origSpawnChild := spawnChildIfAbsent
-	t.Cleanup(func() {
-		openChildren, spawnSuccessor, showBead = origOpen, origSpawn, origShow
-		spawnChildIfAbsent = origSpawnChild
-	})
-	closed := &[]string{}
-	openChildren = func(string) (int, error) { return 0, nil }
-	swap(t, &landedBase, func(string) (string, error) { return "landsha", nil })
-	swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return nil, nil })
-	swap(t, &openBlockers, func(string, contract.Kind) ([]bd.Bead, error) { return nil, nil })
-	swap(t, &openAnyBlockers, func(string) ([]bd.Bead, error) { return nil, nil })
-	spawnSuccessor = func(string, bd.Successor) (string, bool, error) { return "ws-spec", true, nil }
-	showBead = show
-	swap(t, &closeOnPublish, func(ctx contract.Ctx, id, reason string, es []bd.Edge) error {
-		if _, ok := ctx.(contract.Publisher); ok {
-			return bd.CloseOnPublish(ctx, id, reason, es)
-		}
-		*closed = append(*closed, id)
-		return nil
-	})
-	swap(t, &carry, func(string, string) ([]string, []bd.CarrySkip, error) { return nil, nil, nil })
-	swap(t, &branchHead, func(string) (string, error) { return "chartsha", nil })
-	swap(t, &postLandClashes, func(string, string) ([]git.PostLandClash, error) { return nil, nil })
-	swap(t, &commitEmpty, func(string) (bool, error) { return false, nil })
-	swap(t, &forgeProject, func(git.Repo) (forge.Project, error) { return forge.Project{}, nil })
-	swap(t, &forgeFindOpenMR, func(forge.Project, string) (*forge.MR, error) { return nil, nil })
-	swap(t, &fetchMainline, func(git.Repo) (string, error) { return "mainsha", nil })
-	swap(t, &probeBase, func(git.Repo) (string, error) { return "mainsha", nil })
-	swap(t, &isAncestor, func(string, string) bool { return true }) // nothing ahead unless a test says otherwise
-	swap(t, &chartPatchID, func(git.Repo, string, string) (string, error) { return "pid", nil })
-	swap(t, &sequenceRules, func(git.Repo) ([]git.Rule, error) { return []git.Rule{git.ADRRule}, nil })
-	swap(t, &verifyRenumber, func(git.Repo, []git.Rule, string, string, string) (git.RenumberVerdict, error) {
-		return git.RenumberVerdict{Point: git.PointCompare, File: "f"}, nil
-	})
-	swap(t, &closedChildrenOf, func(string, contract.Kind) ([]bd.Bead, error) { return nil, nil })
-	swap(t, &openChildrenOf, func(string, contract.Kind) ([]bd.Bead, error) { return nil, nil })
-	swap(t, &approvedAtHead, func(body, _ string) bool { pin, _ := git.ParseCommit(body); return pin == "chartsha" })
-	return closed
-}
-
 func defoggedChart(status string) bd.Bead {
 	return bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: status, Labels: []string{contract.LabelDefogged}}
-}
-
-// Acceptance #1: a drained chart:defogged Chart lands, spawns exactly one Spec,
-// invokes the speccing session once (anchored to the Spec), and closes the Chart
-// only after the session authored the body.
-func TestReconcileChartRunsSpeccingSessionThenCloses(t *testing.T) {
-	authored := false
-	h := &recordingHarness{authored: &authored}
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		if authored {
-			return bd.Bead{ID: "ws-spec", Status: "open", Description: "the authored spec body"}, nil
-		}
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: placeholderSpecBody}, nil
-	})
-
-	if err := reconcileChart(stubCtx{h}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if len(h.invs) != 1 {
-		t.Fatalf("speccing session must run exactly once, ran %d", len(h.invs))
-	}
-	if h.invs[0].BeadID != "ws-spec" {
-		t.Errorf("session must anchor to the spawned Spec, got %q", h.invs[0].BeadID)
-	}
-	if !strings.Contains(h.invs[0].Prompt, "ws-chart") {
-		t.Errorf("speccing prompt must name the Chart, got %q", h.invs[0].Prompt)
-	}
-	if len(*closed) != 1 || (*closed)[0] != "ws-chart" {
-		t.Errorf("Chart must be closed exactly once after the body is authored, got %v", *closed)
-	}
-}
-
-// The Spec a drained Chart spawns is born at the Chart's own non-default
-// priority: the real spawn seam runs against the bd fake, and the level is read
-// back off the created bead.
-func TestReconcileChartSpawnsSpecAtTheChartsPriority(t *testing.T) {
-	chart := defoggedChart("open")
-	chart.Priority = 0
-	f := bdtest.New(t, bdtest.Claimed(chart))
-	stubChartSeams(t, bd.Show)
-	spawnSuccessor = bd.SpawnSuccessorIfAbsent
-	_ = reconcileChart(stubCtx{&recordingHarness{}}, chart) // the speccing session is not under test
-	id, ok, err := bd.SuccessorOf("ws-chart", contract.KindSpec)
-	if err != nil || !ok {
-		t.Fatalf("the Chart has no Spec successor: %q %v %v", id, ok, err)
-	}
-	if got := f.Bead(id).Priority; got != 0 {
-		t.Errorf("Spec priority = P%d, want the Chart's own P0", got)
-	}
-}
-
-// A closed child still holding effort/<child> blocks the drained Chart (Spec
-// D7, FR 27): reconcile waits, silently, with no land and no session, and
-// the press-time refusal names the bead with both ways out (FR 46).
-func TestReconcileChartWaitsOnAClosedChildWithAnEffortRef(t *testing.T) {
-	h := &recordingHarness{}
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	kids := []bd.Bead{{ID: "ws-chart.1", Status: "closed"}, {ID: "ws-chart.2", Status: "closed"}}
-	efforts := &git.EffortSet{Branches: map[string]bool{"ws-chart.2": true}}
-	openChildren = func(string) (int, error) {
-		open, held := bd.DrainBlockersOver(kids, efforts)
-		return open + len(held), nil
-	}
-	landedBase = func(string) (string, error) {
-		t.Fatal("a Chart with a held child must not look at the land")
-		return "", nil
-	}
-
-	if err := reconcileChart(stubCtx{h}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if len(h.invs) != 0 {
-		t.Errorf("a held child must run no session, ran %d", len(h.invs))
-	}
-	_, held := bd.DrainBlockersOver(kids, efforts)
-	hint := bd.HeldHint(held)
-	for _, want := range []string{"ws-chart.2", "mugicrew integrate", "git branch -D effort/ws-chart.2"} {
-		if !strings.Contains(hint, want) {
-			t.Errorf("refusal %q must name %q", hint, want)
-		}
-	}
-}
-
-// Acceptance #2: a re-run over an already-authored, already-closed Chart runs no
-// second session and closes nothing — no double-spawn, no double-close.
-func TestReconcileChartReentrantSkipsSessionAndClose(t *testing.T) {
-	h := &recordingHarness{}
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "closed", Description: "the authored spec body"}, nil
-	})
-
-	if err := reconcileChart(stubCtx{h}, defoggedChart("closed")); err != nil {
-		t.Fatalf("reconcileChart re-run: %v", err)
-	}
-	if len(h.invs) != 0 {
-		t.Errorf("an authored Spec must not re-run the speccing session, ran %d", len(h.invs))
-	}
-	if len(*closed) != 0 {
-		t.Errorf("an already-closed Chart must not be closed again, got %v", *closed)
-	}
-}
-
-// Acceptance #3: a speccing-session failure leaves the Chart open (not closed) and
-// the Spec on its placeholder body — the loop re-dispatches next tick.
-func TestReconcileChartSessionFailureLeavesChartOpen(t *testing.T) {
-	h := &recordingHarness{err: errors.New("speccing session crashed")}
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: placeholderSpecBody}, nil
-	})
-
-	err := reconcileChart(stubCtx{h}, defoggedChart("open"))
-	if err == nil {
-		t.Fatal("a session failure must propagate so the Chart stays open")
-	}
-	if len(h.invs) != 1 {
-		t.Errorf("the session must have been attempted once, got %d", len(h.invs))
-	}
-	if len(*closed) != 0 {
-		t.Errorf("the Chart must NOT be closed on a session failure, got %v", *closed)
-	}
-}
-
-// A session that returns cleanly but leaves the body on the placeholder (a no-write
-// synthesis) fails the effort and must NOT close the Chart — the close is gated on the artifact existing,
-// not on the session merely having run (§8.4). The Chart stays open, loop re-dispatches.
-func TestReconcileChartNoWriteLeavesChartOpen(t *testing.T) {
-	h := &recordingHarness{} // Run succeeds but authors nothing
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: placeholderSpecBody}, nil
-	})
-
-	if err := reconcileChart(stubCtx{h}, defoggedChart("open")); err == nil {
-		t.Fatal("a clean no-write must fail the effort, so its tail deletes the placeholder Draft Spec instead of publishing it")
-	}
-	if len(h.invs) != 1 {
-		t.Errorf("the session must have run once, got %d", len(h.invs))
-	}
-	if len(*closed) != 0 {
-		t.Errorf("the Chart must stay open when the body was not authored, got %v", *closed)
-	}
 }
 
 // TestMain keeps stderr quiet (slog's default handler); use eventlogtest.Capture
 // to assert events.
 func TestMain(m *testing.M) {
 	eventlogtest.Discard()
-	os.Exit(m.Run())
+	effortRefs = func() (*git.EffortSet, error) { return git.NewEffortSet(), nil }
+	cleanup := gittest.EnterScratchRepo("nami-test-*")
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 // The AFK arm's pin reader (Spec FR 36–38): a new body yields base and tip; a
@@ -1334,181 +1239,6 @@ func TestChartConflictPins(t *testing.T) {
 	}
 	if _, _, err := chartConflictPins(bd.Bead{ID: "mc-z", Description: "branch: chart/mc-x\nvariant: rebase-conflict"}); err == nil {
 		t.Error("a body with no base pin must be an error")
-	}
-}
-
-// A drained, stamped Chart with no trailer spawns a plain Landing pinned to the
-// Chart branch head and never lands, specs or closes (ADR 0145).
-func TestReconcileChartSpawnsLandingAtHead(t *testing.T) {
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
-	var filed []bd.Successor
-	spawnChildIfAbsent = func(_ string, s bd.Successor) (string, bool, error) {
-		filed = append(filed, s)
-		return "ws-landing", true, nil
-	}
-	spawnSuccessor = func(string, bd.Successor) (string, bool, error) {
-		t.Error("an unlanded Chart must spawn no Spec")
-		return "", false, nil
-	}
-	chart := defoggedChart("open")
-	chart.Title = "a chart"
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if len(filed) != 1 || filed[0].Kind != contract.KindLanding || filed[0].Title != "a chart" || filed[0].Description != git.CommitPin("chartsha") {
-		t.Fatalf("filed = %+v, want one Landing titled like the Chart pinned at chartsha", filed)
-	}
-	if len(*closed) != 0 {
-		t.Errorf("closed %v, want the Chart left open", *closed)
-	}
-}
-
-// An open Signal blocking the Chart freezes it the same way (ADR 0268).
-func TestReconcileChartBlockingSignalHoldsTheLanding(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
-	openAnyBlockers = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-sig", Kind: contract.KindSignal, Status: "open"}}, nil
-	}
-	spawnChildIfAbsent = func(string, bd.Successor) (string, bool, error) {
-		t.Error("an open blocking Signal must hold the Landing")
-		return "", false, nil
-	}
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-}
-
-// An open Errand blocking the Chart (a human's closed-MR call) holds the next Landing
-// until it closes (Spec FR 23).
-func TestReconcileChartBlockingErrandHoldsTheLanding(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
-	openAnyBlockers = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-task", Kind: contract.KindErrand, Status: "open"}}, nil
-	}
-	spawnChildIfAbsent = func(string, bd.Successor) (string, bool, error) {
-		t.Error("an open blocking Errand must hold the Landing")
-		return "", false, nil
-	}
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-}
-
-// An open Landing with no trailer: return, no Spec, no second Landing.
-func TestReconcileChartOpenLandingWaits(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	landedBase = func(string) (string, error) { return "", git.ErrNotLanded }
-	landingsOf = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil }
-	spawnChildIfAbsent = func(string, bd.Successor) (string, bool, error) {
-		t.Error("an open Landing must not be respawned")
-		return "", false, nil
-	}
-	spawnSuccessor = func(string, bd.Successor) (string, bool, error) {
-		t.Error("an open Landing must spawn no Spec")
-		return "", false, nil
-	}
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-}
-
-// The trailer on mainline with a Landing still open closes the Landing landed:
-// <sha> first, then spawns the Spec.
-func TestReconcileChartTrailerClosesLandingThenSpecs(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	var seq []string
-	landingsOf = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-landing", Status: "open"}, {ID: "ws-old", Status: "closed"}}, nil
-	}
-	closeBead = func(id, reason string) error { seq = append(seq, "close "+id+" "+reason); return nil }
-	spawnSuccessor = func(string, bd.Successor) (string, bool, error) {
-		seq = append(seq, "spec")
-		return "ws-spec", true, nil
-	}
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if want := []string{"close ws-landing landed: landsha", "spec"}; !slices.Equal(seq, want) {
-		t.Errorf("seq = %v, want %v", seq, want)
-	}
-}
-
-// A Chart carrying an Anchor: pin counts as landed with sha = the pin even when no
-// trailer is on mainline: its Landing closes landed: <pin>, the Spec spawns, and under
-// gitlab no stale-pin or renumber check runs (the land added no commit).
-func TestReconcileChartPinLandedClosesLandingThenSpecs(t *testing.T) {
-	for _, strat := range []string{git.LandStrategyLocal, git.LandStrategyGitlab} {
-		t.Run(strat, func(t *testing.T) {
-			stubChartSeams(t, func(string) (bd.Bead, error) {
-				return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-			})
-			oStrategy := git.LandStrategyName
-			t.Cleanup(func() { git.LandStrategyName = oStrategy })
-			git.LandStrategyName = func() (string, error) { return strat, nil }
-			landedBase = func(string) (string, error) { t.Fatal("trailer read for a pin-landed Chart"); return "", nil }
-			swap(t, &spawnSignal, func(string, string, string) (string, bool, error) { t.Fatal("stale-pin signal"); return "", false, nil })
-			var seq []string
-			landingsOf = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil }
-			closeBead = func(id, reason string) error { seq = append(seq, "close "+id+" "+reason); return nil }
-			spawnSuccessor = func(string, bd.Successor) (string, bool, error) {
-				seq = append(seq, "spec")
-				return "ws-spec", true, nil
-			}
-			chart := defoggedChart("open")
-			chart.Description += "\nAnchor: pinsha\n"
-			if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-				t.Fatalf("reconcileChart: %v", err)
-			}
-			if want := []string{"close ws-landing landed: pinsha", "spec"}; !slices.Equal(seq, want) {
-				t.Errorf("seq = %v, want %v", seq, want)
-			}
-		})
-	}
-}
-
-// Spec D2, Chart→Spec: once the Spec body is authored, the Chart's
-// Ordering edges carry to the Spec immediately before the Chart's close; a carry
-// error returns before any close; a closed Chart carries nothing again.
-func TestReconcileChartCarriesToSpecBeforeClose(t *testing.T) {
-	var seq []string
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	var carryErr error
-	carry = func(pred, succ string) ([]string, []bd.CarrySkip, error) {
-		seq = append(seq, "carry "+pred+" "+succ)
-		return nil, nil, carryErr
-	}
-	closeOnPublish = func(_ contract.Ctx, id, reason string, _ []bd.Edge) error {
-		seq = append(seq, "close "+id+" "+reason)
-		return nil
-	}
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if want := []string{"carry ws-chart ws-spec", "close ws-chart specced: ws-spec"}; !slices.Equal(seq, want) {
-		t.Errorf("seq = %v, want %v", seq, want)
-	}
-
-	seq, carryErr = nil, errors.New("bd down")
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err == nil {
-		t.Error("a carry error must fail the reconcile")
-	}
-	if want := []string{"carry ws-chart ws-spec"}; !slices.Equal(seq, want) {
-		t.Errorf("seq = %v, want %v (no close after a failed carry)", seq, want)
-	}
-
-	seq, carryErr = nil, nil
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("closed")); err != nil {
-		t.Fatalf("re-entrant reconcileChart: %v", err)
-	}
-	if len(seq) != 0 {
-		t.Errorf("a closed Chart must not carry or close again, got %v", seq)
 	}
 }
 
@@ -1539,34 +1269,6 @@ func swap[T any](t *testing.T, seam *T, v T) {
 	*seam = v
 }
 
-// Spec D2, FR11: the Spec a drained Chart spawns is born inside the Chart's
-// Initiative, and outside one when the Chart has none.
-func TestReconcileChartSpecJoinsTheChartsInitiative(t *testing.T) {
-	for _, tc := range []struct{ parent, want string }{{"ws-init", "ws-init"}, {"ws-closed-init", ""}, {"", ""}} {
-		t.Run(tc.parent, func(t *testing.T) {
-			stubChartSeams(t, func(string) (bd.Bead, error) {
-				return bd.Bead{ID: "ws-spec", Status: "deferred", Description: "the authored spec body"}, nil
-			})
-			swap(t, &initiativeOf, func(b bd.Bead) (string, error) {
-				if b.Parent == "ws-init" {
-					return "ws-init", nil
-				}
-				return "", nil
-			})
-			var spawned bd.Successor
-			spawnSuccessor = func(_ string, s bd.Successor) (string, bool, error) { spawned = s; return "ws-spec", true, nil }
-			chart := defoggedChart("open")
-			chart.Parent = tc.parent
-			if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-				t.Fatalf("reconcileChart: %v", err)
-			}
-			if spawned.Parent != tc.want {
-				t.Errorf("Spec Parent = %q, want %q", spawned.Parent, tc.want)
-			}
-		})
-	}
-}
-
 func TestSpecSuccessorCopiesTheChartsContext(t *testing.T) {
 	s := specSuccessor(bd.Bead{ID: "c", Labels: []string{"kind:chart", "context:apps-x"}})
 	if s.Context != "apps-x" {
@@ -1579,22 +1281,15 @@ func TestSpecSuccessorCopiesTheChartsContext(t *testing.T) {
 
 // Grilling's focus line comes from its parent Chart; a no-context Workspace never reads it.
 func TestLaunchGrillingFocus(t *testing.T) {
-	swap(t, &openEscalation, func(string) (string, bool, error) { return "", false, nil })
 	launch := func(label string, noShow bool) string {
-		oShow := showBead
-		t.Cleanup(func() { showBead = oShow })
-		showBead = func(id string) (bd.Bead, error) {
-			if noShow && id != "ws-grl" { // the grilling's own body read is the Source: probe
-				t.Fatal("bd show of a container on a no-context Workspace")
-			}
-			if id == "ws-grl" {
-				return bd.Bead{ID: id, Parent: "ws-chart"}, nil
-			}
-			return bd.Bead{ID: id, Labels: []string{label}}, nil
-		}
+		f := bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Labels: []string{label}},
+			bd.Bead{ID: "ws-grl", Kind: contract.KindGrilling, Status: "open", Parent: "ws-chart"})
 		h := &stubHarness{}
 		if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-grl", Kind: contract.KindGrilling}); err != nil {
 			t.Fatal(err)
+		}
+		if noShow && slices.Contains(f.Calls(), "Show ws-chart") { // the grilling's own body read is the Source: probe
+			t.Error("bd show of a container on a no-context Workspace")
 		}
 		return h.inv.Prompt
 	}
@@ -1621,24 +1316,6 @@ func TestLaunchGrillingFocus(t *testing.T) {
 // render plus exactly the focus line under a labelled one. With no table, no
 // container is read through the bd show seam.
 func TestNamiFocusLineByteIdentity(t *testing.T) {
-	// ctr serves the container bead; on a no-context Workspace reading it is a failure.
-	ctr := func(label string, noShow bool) func(string) (bd.Bead, error) {
-		return func(id string) (bd.Bead, error) {
-			switch id {
-			case "ws-chart":
-				if noShow {
-					t.Fatal("bd show for a container on a no-context Workspace")
-				}
-				return bd.Bead{ID: id, Kind: contract.KindChart, Labels: []string{label}}, nil
-			case "ws-leaf":
-				if noShow {
-					t.Fatal("bd show for a leaf on a no-context Workspace")
-				}
-				return bd.Bead{ID: id, Parent: "ws-chart"}, nil
-			}
-			return bd.Bead{ID: id, Status: "open", Description: "authored", Labels: []string{label}}, nil
-		}
-	}
 	chartBead := func(label string, defogged bool) bd.Bead {
 		c := bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Description: "Destination: ship it", Labels: []string{label}}
 		if defogged {
@@ -1646,67 +1323,64 @@ func TestNamiFocusLineByteIdentity(t *testing.T) {
 		}
 		return c
 	}
+	// noRead fails when a no-context Workspace read the container through bd show.
+	noRead := func(t *testing.T, f *bdtest.Fake, noShow bool, what string) {
+		t.Helper()
+		if noShow && slices.Contains(f.Calls(), "Show ws-chart") {
+			t.Errorf("bd show for %s on a no-context Workspace", what)
+		}
+	}
 	runs := map[string]func(label string, noShow bool) string{
 		"speccing": func(label string, noShow bool) string {
-			authored := false
-			h := &recordingHarness{authored: &authored}
-			stubChartSeams(t, func(id string) (bd.Bead, error) {
-				if id == "ws-spec" && !authored {
-					return bd.Bead{ID: id, Status: "open", Description: placeholderSpecBody}, nil
-				}
-				return ctr(label, noShow)(id)
-			})
-			if err := reconcileChart(stubCtx{h}, chartBead(label, true)); err != nil {
+			chart := chartBead(label, true)
+			f := chartGraph(t, chart)
+			h := &authoringHarness{f: f}
+			if err := reconcileChart(stubCtx{h}, chart); err != nil {
 				t.Fatal(err)
 			}
 			return h.invs[0].Prompt
 		},
 		"promote-or-stamp": func(label string, noShow bool) string {
 			h := &recordingHarness{}
-			stubChartSeams(t, ctr(label, noShow))
-			if err := reconcileChart(stubCtx{h}, chartBead(label, false)); err != nil {
+			chart := chartBead(label, false)
+			f := chartGraph(t, chart)
+			if err := reconcileChart(stubCtx{h}, chart); err != nil {
 				t.Fatal(err)
 			}
+			noRead(t, f, noShow, "a container")
 			return h.invs[0].Prompt
 		},
 		"charting": func(label string, noShow bool) string {
-			swap(t, &showBead, func(id string) (bd.Bead, error) {
-				if id == "ws-survey" {
-					return bd.Bead{ID: id, Parent: "ws-chart"}, nil
-				}
-				return ctr(label, noShow)(id)
-			})
+			f := bdtest.New(t, chartBead(label, false), bd.Bead{ID: "ws-survey", Kind: contract.KindSurvey, Status: "open", Parent: "ws-chart"})
 			h := &stubHarness{}
 			if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-survey", Kind: contract.KindSurvey}); err != nil {
 				t.Fatal(err)
 			}
+			noRead(t, f, noShow, "a container")
 			return h.inv.Prompt
 		},
 		"research": func(label string, noShow bool) string {
+			f := bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Labels: []string{label}},
+				bd.Bead{ID: "ws-leaf", Kind: contract.KindResearch, Status: "open", Parent: "ws-chart"})
 			h := &stubHarness{}
-			serve := ctr(label, noShow)
-			swap(t, &showBead, func(id string) (bd.Bead, error) {
-				if id == "ws-leaf" && h.runInv.BeadID != "" { // the runner's re-read after the session
-					return bd.Bead{ID: id, Status: "closed"}, nil
+			h.onRun = func() { // the session reads no container on a no-context Workspace; then it closes the bead
+				if noShow && slices.ContainsFunc(f.Calls(), func(c string) bool { return strings.HasPrefix(c, "Show ") }) {
+					t.Errorf("bd show on a no-context Workspace: %q", f.Calls())
 				}
-				return serve(id)
-			})
+				f.Mutate("ws-leaf", func(b *bd.Bead) { b.Status = "closed" })
+			}
 			if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-leaf", Kind: contract.KindResearch}); err != nil {
 				t.Fatal(err)
 			}
 			return h.runInv.Prompt
 		},
 		"chart-conflict": func(label string, noShow bool) string {
-			b := openChartConflict()
-			chartConflictSeams(t, &b, nil)
-			swap(t, &showBead, func(id string) (bd.Bead, error) {
-				if id == "ws-cf" {
-					return b, nil
-				}
-				return ctr(label, noShow)(id)
-			})
+			r := chartConflictSeams(t, nil, label)
 			h := &stubHarness{}
 			(Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}) // the empty Output errors; the prompt is what is under test
+			if noShow && slices.Contains(r.f.Calls(), "Show ws-chart") {
+				t.Errorf("bd show for a container on a no-context Workspace: %q", r.f.Calls())
+			}
 			return h.runInv.Prompt
 		},
 	}
@@ -1736,8 +1410,6 @@ func TestNamiFocusLineByteIdentity(t *testing.T) {
 // base (Spec FR 30). A no-context Workspace reads nothing about the Chart.
 func TestRunChartConflictActsOnTheNestedChild(t *testing.T) {
 	for _, nested := range []bool{true, false} {
-		b := openChartConflict()
-		var shown []string
 		var checkedIn, restoredIn []git.Repo
 		var kid string
 		if nested {
@@ -1745,20 +1417,11 @@ func TestRunChartConflictActsOnTheNestedChild(t *testing.T) {
 		} else {
 			t.Chdir(t.TempDir())
 		}
-		chart := bd.Bead{ID: "ws-chart", Labels: []string{contextstest.Label}}
 		checkErr := &git.ResolveCheckFailed{Assertion: 2, Reason: "ADR-number clash"}
-		chartConflictSeams(t, &b, checkErr)
-		swap(t, &showBead, func(id string) (bd.Bead, error) {
-			shown = append(shown, id)
-			if id == "ws-chart" {
-				return chart, nil
-			}
-			return b, nil
-		})
+		r := chartConflictSeams(t, checkErr, contextstest.Label)
 		swap(t, &checkResolved, func(r git.Repo, base, tip string) error { checkedIn = append(checkedIn, r); return checkErr })
 		swap(t, &restoreResolved, func(r git.Repo, start string) error { restoredIn = append(restoredIn, r); return nil })
-		ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: "Resolved: done"}}}
-		err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+		err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: done"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
 		var failed *git.ResolveCheckFailed
 		if !errors.As(err, &failed) {
 			t.Fatalf("nested=%v: err = %v, want the child's clash", nested, err)
@@ -1770,8 +1433,8 @@ func TestRunChartConflictActsOnTheNestedChild(t *testing.T) {
 		if !reflect.DeepEqual(checkedIn, []git.Repo{want}) || !reflect.DeepEqual(restoredIn, []git.Repo{want}) {
 			t.Errorf("nested=%v: check in %q, restore in %q, want both in %q", nested, checkedIn, restoredIn, want)
 		}
-		if !nested && slices.Contains(shown, "ws-chart") {
-			t.Errorf("a no-context Workspace read the Chart: %q", shown)
+		if !nested && slices.Contains(r.f.Calls(), "Show ws-chart") {
+			t.Errorf("a no-context Workspace read the Chart: %q", r.f.Calls())
 		}
 	}
 }
@@ -1788,20 +1451,12 @@ func TestRunChartConflictRestoresInTheEffortTreeChild(t *testing.T) {
 	humanHead := contextstest.Git(t, kid, "rev-parse", "HEAD")
 	t.Chdir(effort)
 
-	b := openChartConflict()
-	chart := bd.Bead{ID: "ws-chart", Labels: []string{contextstest.Label}}
-	chartConflictSeams(t, &b, nil)
-	swap(t, &showBead, func(id string) (bd.Bead, error) {
-		if id == "ws-chart" {
-			return chart, nil
-		}
-		return b, nil
-	})
+	chartConflictSeams(t, nil, contextstest.Label)
 	swap(t, &checkResolved, func(git.Repo, string, string) error { return &git.ResolveCheckFailed{Assertion: 2, Reason: "x"} })
 	swap(t, &restoreResolved, git.Repo.RestoreResolved)
-	ctx := &publishingCtx{stubCtx: stubCtx{&commitHarness{stubHarness{out: "Resolved: done"}, func() {
+	ctx := stubCtx{&commitHarness{stubHarness{out: "Resolved: done"}, func() {
 		contextstest.Git(t, tree, "commit", "-q", "--allow-empty", "-m", "agent work")
-	}}}}
+	}}}
 	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err == nil {
 		t.Fatal("want the failed check")
 	}
@@ -1816,8 +1471,7 @@ func TestRunChartConflictRestoresInTheEffortTreeChild(t *testing.T) {
 // An unusable sequences config fails the post-resolve check like any refusal: the
 // session restores and the error surfaces.
 func TestChartConflictUnusableSequenceConfigRestores(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, errors.New("sequences: .mugicrew/config.toml: unusable"))
+	r := chartConflictSeams(t, errors.New("sequences: .mugicrew/config.toml: unusable"))
 	err := (Nami{}).Run(&stubCtx{&stubHarness{out: "Resolved: done"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
 	if err == nil || !strings.Contains(err.Error(), "config.toml") || len(r.restores) != 1 || len(r.integrates) != 0 {
 		t.Errorf("err %v restores %v integrates %v, want the error, one restore, no integrate", err, r.restores, r.integrates)
@@ -1835,150 +1489,9 @@ func (h *commitHarness) Run(c contract.Ctx, inv contract.Invocation) (contract.R
 	return h.stubHarness.Run(c, inv)
 }
 
-// Under gitlab a stale-pin trailer found by the Chart's reconcile files the Signal
-// before the Landing closes landed (Spec FR 20).
-func TestReconcileChartStalePinFilesSignal(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	oStrategy := git.LandStrategyName
-	t.Cleanup(func() { git.LandStrategyName = oStrategy })
-	git.LandStrategyName = func() (string, error) { return git.LandStrategyGitlab, nil }
-	landingsOf = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil }
-	closeBead = func(string, string) error { return nil }
-	var origins []string
-	swap(t, &spawnSignal, func(origin, _, _ string) (string, bool, error) {
-		origins = append(origins, origin)
-		return "sig", true, nil
-	})
-	swap(t, &landedTip, func(string) (string, bool) { return "oldtip", true })
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if len(origins) != 1 || origins[0] != "ws-landing" {
-		t.Errorf("origins %v, want one Signal from the Landing", origins)
-	}
-}
-
-// A nested Chart's land.landed carries context=/repo=/into= (Spec FR 30); a Workspace
-// Chart's carries none.
-func TestReconcileChartLandedEventNestedAttrs(t *testing.T) {
-	for _, nested := range []bool{true, false} {
-		stubChartSeams(t, func(string) (bd.Bead, error) {
-			return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-		})
-		swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-		swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil })
-		swap(t, &closeBead, func(string, string) error { return nil })
-		swap(t, &landedTip, func(string) (string, bool) { return "", false })
-		swap(t, &repoDirOf, func(bd.Bead) (git.Repo, string) {
-			if nested {
-				return git.Repo("/nonexistent/apps/a"), "apps/a"
-			}
-			return "", ""
-		})
-		evs := eventlogtest.Capture(t)
-		chart := defoggedChart("open")
-		chart.Labels = append(chart.Labels, "context:a")
-		if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-			t.Fatalf("reconcileChart: %v", err)
-		}
-		var got *eventlogtest.Event
-		for i, e := range *evs {
-			if e.Name == "land.landed" {
-				got = &(*evs)[i]
-			}
-		}
-		if got == nil {
-			t.Fatalf("nested=%v: no land.landed event in %v", nested, eventlogtest.Names(*evs))
-		}
-		if nested && (got.Attrs["context"] != "a" || got.Attrs["repo"] != "apps/a" || got.Attrs["into"] != "main") {
-			t.Errorf("nested attrs = %v, want context=a repo=apps/a into=main", got.Attrs)
-		}
-		if _, has := got.Attrs["repo"]; !nested && has {
-			t.Errorf("Workspace land.landed carries nested attrs: %v", got.Attrs)
-		}
-	}
-}
-
-// A nested Chart's stale-pin check reads the landed tip in the child, never the
-// Workspace's (Spec FR 11).
-func TestReconcileChartStalePinReadsTheNestedChild(t *testing.T) {
-	for _, nested := range []bool{true, false} {
-		if nested {
-			contextstest.Workspace(t)
-		} else {
-			t.Chdir(t.TempDir())
-		}
-		stubChartSeams(t, func(string) (bd.Bead, error) {
-			return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-		})
-		swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-		swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil })
-		swap(t, &closeBead, func(string, string) error { return nil })
-		swap(t, &spawnSignal, func(string, string, string) (string, bool, error) { return "sig", true, nil })
-		wsReads := 0
-		swap(t, &landedTip, func(string) (string, bool) { wsReads++; return "oldtip", true })
-		chart := defoggedChart("open")
-		if nested {
-			chart.Labels = append(chart.Labels, contextstest.Label)
-		}
-		if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-			t.Fatalf("nested=%v: reconcileChart: %v", nested, err)
-		}
-		if (wsReads > 0) == nested {
-			t.Errorf("nested=%v: Workspace tip reads = %d", nested, wsReads)
-		}
-	}
-}
-
-// A stale-pin MR merged after its Landing closed obsolete: the newest (closed) Landing
-// is flagged (Spec FR 20).
-func TestReconcileChartStalePinFlagsClosedLanding(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	oStrategy := git.LandStrategyName
-	t.Cleanup(func() { git.LandStrategyName = oStrategy })
-	git.LandStrategyName = func() (string, error) { return git.LandStrategyGitlab, nil }
-	landingsOf = func(string) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-landing", Status: "closed", CloseReason: "obsolete: branch advanced without landing"}}, nil
-	}
-	closeBead = func(string, string) error { return nil }
-	var origins []string
-	swap(t, &spawnSignal, func(origin, _, _ string) (string, bool, error) {
-		origins = append(origins, origin)
-		return "sig", true, nil
-	})
-	swap(t, &landedTip, func(string) (string, bool) { return "oldtip", true })
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if len(origins) != 1 || origins[0] != "ws-landing" {
-		t.Errorf("origins %v, want one Signal from the closed Landing", origins)
-	}
-}
-
-// A drained Chart whose trailer another graph landed files the hold Errand (FR 41).
-func TestReconcileChartForeignLandFilesHold(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	foreign := &git.ForeignLanding{Trailer: "Chart: ws-chart", Ours: "a", Theirs: "b", Sha: "f00d"}
-	swap(t, &landedBase, func(string) (string, error) { return "", foreign })
-	var keys []string
-	swap(t, &bd.SpawnBlockingErrand, func(_, key, _, _, _ string) (string, bool, error) { keys = append(keys, key); return "ws-t", true, nil })
-	var fe *git.ForeignLanding
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); !errors.As(err, &fe) {
-		t.Fatalf("err = %v, want *ForeignLanding", err)
-	}
-	if !reflect.DeepEqual(keys, []string{"Foreign: f00d\n"}) {
-		t.Errorf("hold keys = %q, want one Foreign: f00d", keys)
-	}
-}
-
 // A grilling whose body carries a "Source:" key line launches the Source:
 // variant; a quoted "> Thread:" or no line keeps the plain prompt byte-for-byte.
 func TestLaunchGrillingSourceVariant(t *testing.T) {
-	swap(t, &openEscalation, func(string) (string, bool, error) { return "", false, nil })
 	for name, c := range map[string]struct {
 		body    string
 		variant bool
@@ -1989,7 +1502,7 @@ func TestLaunchGrillingSourceVariant(t *testing.T) {
 		"old thread": {"Thread: abc123", false},
 		"none":       {"plain question", false},
 	} {
-		swap(t, &showBead, func(string) (bd.Bead, error) { return bd.Bead{Description: c.body}, nil })
+		bdtest.New(t, bd.Bead{ID: "ws-grl", Kind: contract.KindGrilling, Status: "open", Description: c.body})
 		h := &stubHarness{}
 		if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-grl", Kind: contract.KindGrilling}); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -2045,133 +1558,6 @@ func TestChartConflictPromptRoutesBothClashTokens(t *testing.T) {
 	}
 }
 
-// stubRenumberChart is a landed gitlab Chart over stubbed mint seams; seq records the
-// order of the mint, the Landing close and the Spec spawn.
-func stubRenumberChart(t *testing.T, clashes []git.PostLandClash, clashErr error) (seq *[]string, builds *int) {
-	t.Helper()
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-	seq, builds = &[]string{}, new(int)
-	swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil })
-	swap(t, &landedTip, func(string) (string, bool) { return "", false })
-	swap(t, &closeBead, func(id, _ string) error { *seq = append(*seq, "close "+id); return nil })
-	swap(t, &postLandClashes, func(string, string) ([]git.PostLandClash, error) { return clashes, clashErr })
-	swap(t, &commitEmpty, func(string) (bool, error) { return false, nil })
-	swap(t, &mergeShaOf, func(string) (string, string, error) {
-		t.Error("the resolver runs only for an empty landed commit")
-		return "", "", nil
-	})
-	swap(t, &initiativeOf, func(bd.Bead) (string, error) { return "", nil })
-	swap(t, &subtreeIDs, func(string) ([]string, error) { return nil, nil })
-	swap(t, &cutBranch, func(string, string) (bool, error) { return true, nil })
-	swap(t, &buildChildren, func(string) (int, error) { return *builds, nil })
-	swap(t, &spawnChildIfAbsent, func(string, bd.Successor) (string, bool, error) { *builds++; return "ws-build", true, nil })
-	swap(t, &spawnSuccessor, func(_ string, s bd.Successor) (string, bool, error) {
-		if s.Kind == contract.KindCheckpoint {
-			*seq = append(*seq, "renumber "+s.Title)
-			return "ws-ren", true, nil
-		}
-		*seq = append(*seq, "spec")
-		return "ws-spec", true, nil
-	})
-	return seq, builds
-}
-
-// The later side's landed Chart files one renumber Checkpoint with one Build before its
-// Landing closes and its Spec spawns.
-func TestReconcileChartLaterSideMintsRenumberFirst(t *testing.T) {
-	seq, builds := stubRenumberChart(t, []git.PostLandClash{{Added: "docs/adr/0009-x.md", Others: []string{"docs/adr/0009-y.md"}, Mainline: "tip"}}, nil)
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if want := []string{"renumber Renumber docs/adr/0009-x.md from ws-chart", "close ws-landing", "spec"}; !slices.Equal(*seq, want) || *builds != 1 {
-		t.Errorf("seq = %v, builds = %d, want %v and one Build", *seq, *builds, want)
-	}
-}
-
-// A Chart landed behind an empty trailer commit reads its clashes from the MR's merge.
-func TestReconcileChartEmptyLandPassesResolvedMergeSha(t *testing.T) {
-	seq, _ := stubRenumberChart(t, nil, nil)
-	var got string
-	swap(t, &commitEmpty, func(string) (bool, error) { return true, nil })
-	swap(t, &mergeShaOf, func(string) (string, string, error) { return "mergesha", "", nil })
-	swap(t, &postLandClashes, func(_, merge string) ([]git.PostLandClash, error) { got = merge; return nil, nil })
-	evs := eventlogtest.Capture(t)
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if n := countEvents(*evs, "land.merge_sha_missing"); got != "mergesha" || n != 0 || !slices.Contains(*seq, "spec") {
-		t.Errorf("merge %q, %d warnings, seq %v, want the resolved sha, no warning, and the Spec", got, n, *seq)
-	}
-}
-
-// An empty land with no recorded merge sha warns once, reads as today, and still closes.
-func TestReconcileChartEmptyLandWithoutMergeShaWarnsOnce(t *testing.T) {
-	seq, _ := stubRenumberChart(t, nil, nil)
-	got := "unset"
-	swap(t, &commitEmpty, func(string) (bool, error) { return true, nil })
-	swap(t, &mergeShaOf, func(string) (string, string, error) { return "", "no hold Errand", nil })
-	swap(t, &postLandClashes, func(_, merge string) ([]git.PostLandClash, error) { got = merge; return nil, nil })
-	evs := eventlogtest.Capture(t)
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if n := countEvents(*evs, "land.merge_sha_missing"); got != "" || n != 1 || !slices.Equal(*seq, []string{"close ws-landing", "spec"}) {
-		t.Errorf("merge %q, %d warnings, seq %v, want a plain read, one warning, close and Spec", got, n, *seq)
-	}
-}
-
-// The earlier side (no clashes) files nothing and proceeds as today.
-func TestReconcileChartEarlierSideFilesNoRenumber(t *testing.T) {
-	seq, builds := stubRenumberChart(t, nil, nil)
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	if want := []string{"close ws-landing", "spec"}; !slices.Equal(*seq, want) || *builds != 0 {
-		t.Errorf("seq = %v, builds = %d, want %v and no Build", *seq, *builds, want)
-	}
-}
-
-// A check error leaves the Chart open (no close, no Spec); the re-run, with the
-// Checkpoint and Build already filed, adds no second Build.
-func TestReconcileChartCheckErrorLeavesChartOpenAndRerunDoesNotDuplicate(t *testing.T) {
-	clashes := []git.PostLandClash{{Added: "docs/adr/0009-x.md", Others: []string{"docs/adr/0009-y.md"}, Mainline: "tip"}}
-	seq, _ := stubRenumberChart(t, nil, errors.New("git down"))
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err == nil {
-		t.Fatal("want the check error")
-	}
-	if len(*seq) != 0 {
-		t.Errorf("seq = %v, want nothing closed or spawned", *seq)
-	}
-	swap(t, &postLandClashes, func(string, string) ([]git.PostLandClash, error) { return clashes, nil })
-	for range 2 {
-		if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-			t.Fatalf("reconcileChart: %v", err)
-		}
-	}
-	n := 0
-	swap(t, &buildChildren, func(string) (int, error) { return 1, nil })
-	swap(t, &spawnChildIfAbsent, func(string, bd.Successor) (string, bool, error) { n++; return "", false, nil })
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil || n != 0 {
-		t.Errorf("re-run with a Build filed: err = %v, spawned %d Builds, want none", err, n)
-	}
-}
-
-// Under land_strategy=local nothing new runs.
-func TestReconcileChartLocalStrategyRunsNoClashCheck(t *testing.T) {
-	stubRenumberChart(t, nil, nil)
-	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyLocal, nil })
-	swap(t, &postLandClashes, func(string, string) ([]git.PostLandClash, error) {
-		t.Error("the clash check must not run under local")
-		return nil, nil
-	})
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-}
-
 // ADR 0262: a requested rebase is a variant of the existing conflict bodies; both
 // shapes round-trip through the pins and the variant read, and Route sends them
 // to Replace at Tip: like any conflict.
@@ -2213,231 +1599,8 @@ func TestChartConflictBodyRequestedHeaderNamesTheRebase(t *testing.T) {
 	}
 }
 
-// Under gitlab a landed Chart's open MR on chart/<id> closes before the Landing, with a
-// land.mr_closed event; none open makes no close call; a CloseMR error leaves Landing and
-// Chart open; local makes no Forge call (Spec FR 3-11).
-func TestReconcileChartClosesLandedMR(t *testing.T) {
-	for _, tc := range []struct {
-		name, strategy string
-		open           *forge.MR
-		closeErr       error
-		wantClosed     []int
-		wantOrder      []string // MR close, then the Landing
-		wantFind       bool
-	}{
-		{"open MR", git.LandStrategyGitlab, &forge.MR{IID: 7}, nil, []int{7}, []string{"mr", "bead:ws-landing"}, true},
-		{"none open", git.LandStrategyGitlab, nil, nil, nil, []string{"bead:ws-landing"}, true},
-		{"close fails", git.LandStrategyGitlab, &forge.MR{IID: 7}, errors.New("boom"), []int{7}, []string{"mr"}, true},
-		{"local", git.LandStrategyLocal, &forge.MR{IID: 7}, nil, nil, []string{"bead:ws-landing"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stubChartSeams(t, func(string) (bd.Bead, error) {
-				return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-			})
-			swap(t, &git.LandStrategyName, func() (string, error) { return tc.strategy, nil })
-			swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil })
-			var order []string
-			swap(t, &closeBead, func(id, _ string) error { order = append(order, "bead:"+id); return nil })
-			finds, mrClosed := 0, []int(nil)
-			swap(t, &forgeFindOpenMR, func(forge.Project, string) (*forge.MR, error) { finds++; return tc.open, nil })
-			swap(t, &forgeCloseMR, func(_ forge.Project, iid int) error {
-				mrClosed = append(mrClosed, iid)
-				order = append(order, "mr")
-				return tc.closeErr
-			})
-			evs := eventlogtest.Capture(t)
-			err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open"))
-			if (err != nil) != (tc.closeErr != nil) {
-				t.Fatalf("err = %v", err)
-			}
-			if !reflect.DeepEqual(mrClosed, tc.wantClosed) {
-				t.Errorf("closed MRs %v, want %v", mrClosed, tc.wantClosed)
-			}
-			if (finds > 0) != tc.wantFind {
-				t.Errorf("find calls = %d", finds)
-			}
-			if !slices.Equal(order, tc.wantOrder) {
-				t.Errorf("order %v, want %v", order, tc.wantOrder)
-			}
-			if got := slices.Contains(eventlogtest.Names(*evs), "land.mr_closed"); got != (tc.closeErr == nil && len(tc.wantClosed) > 0) {
-				t.Errorf("land.mr_closed = %v", got)
-			}
-		})
-	}
-}
-
-// A nested Chart's MR is found and closed on the child's project (Spec FR 8).
-func TestReconcileChartClosesLandedMRNested(t *testing.T) {
-	stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &closeBead, func(string, string) error { return nil })
-	swap(t, &repoDirOf, func(bd.Bead) (git.Repo, string) { return git.Repo("/nonexistent/apps/a"), "apps/a" })
-	var asked git.Repo
-	swap(t, &forgeProject, func(r git.Repo) (forge.Project, error) { asked = r; return forge.Project{ID: "g%2Fchild"}, nil })
-	var found, closedOn forge.Project
-	swap(t, &forgeFindOpenMR, func(p forge.Project, _ string) (*forge.MR, error) { found = p; return &forge.MR{IID: 3}, nil })
-	swap(t, &forgeCloseMR, func(p forge.Project, _ int) error { closedOn = p; return nil })
-	evs := eventlogtest.Capture(t)
-	chart := defoggedChart("open")
-	chart.Labels = append(chart.Labels, "context:a")
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-		t.Fatal(err)
-	}
-	if asked != "/nonexistent/apps/a" || found.ID != "g%2Fchild" || closedOn.ID != "g%2Fchild" {
-		t.Errorf("project asked %q found %v closed %v", asked, found, closedOn)
-	}
-	for _, e := range *evs {
-		if e.Name == "land.mr_closed" && e.Attrs["repo"] == "apps/a" {
-			return
-		}
-	}
-	t.Errorf("no nested land.mr_closed in %v", eventlogtest.Names(*evs))
-}
-
-// A Forge 429 on the landed MR close is held once: nil error, nothing closes, one
-// land.rate_limited and no land.landed; the next tick that clears closes the MR, then the Landing.
-func TestReconcileChartHoldsRateLimitedMRClose(t *testing.T) {
-	closed := stubChartSeams(t, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: "ws-spec", Status: "open", Description: "authored"}, nil
-	})
-	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "ws-landing", Status: "open"}}, nil })
-	var order []string
-	swap(t, &closeBead, func(id, _ string) error { order = append(order, "bead:"+id); return nil })
-	findErr := error(forge.ErrRateLimited)
-	swap(t, &forgeFindOpenMR, func(forge.Project, string) (*forge.MR, error) {
-		if findErr != nil {
-			return nil, fmt.Errorf("read: %w", findErr)
-		}
-		return &forge.MR{IID: 7}, nil
-	})
-	swap(t, &forgeCloseMR, func(_ forge.Project, iid int) error { order = append(order, "mr"); return nil })
-	landing := bd.Bead{ID: "ws-landing", Status: "open"}
-	swap(t, &landingsOf, func(string) ([]bd.Bead, error) { return []bd.Bead{landing}, nil })
-	store := &bodyStore{}
-	store.stub(t, landing.ID)
-	evs := eventlogtest.Capture(t)
-	for range 2 { // the second tick shares only the body the first wrote
-		landing.Description = store.body
-		if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-			t.Fatalf("err = %v, want the 429 held", err)
-		}
-	}
-	if len(order) != 0 || len(*closed) != 0 || !slices.Equal(eventlogtest.Names(*evs), []string{"land.rate_limited"}) {
-		t.Fatalf("order %v closed %v events %v", order, *closed, eventlogtest.Names(*evs))
-	}
-	findErr = nil
-	landing.Description = store.body
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, defoggedChart("open")); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(store.body, "Rate limited:") {
-		t.Errorf("body = %q, want the line dropped once the hold clears", store.body)
-	}
-	if !slices.Equal(order, []string{"mr", "bead:ws-landing"}) {
-		t.Errorf("order %v, want the MR then the Landing", order)
-	}
-}
-
-// bodyStore is a one-bead fake of bd's body: showBead reads it, updateBody writes it.
-type bodyStore struct {
-	body    string
-	writes  int
-	showErr error
-	putErr  error
-}
-
-func (s *bodyStore) stub(t *testing.T, id string) {
-	t.Helper()
-	swap(t, &showBead, func(string) (bd.Bead, error) {
-		return bd.Bead{ID: id, Description: s.body}, s.showErr
-	})
-	swap(t, &updateBody, func(_ string, args []string) error {
-		if s.putErr != nil {
-			return s.putErr
-		}
-		s.writes++
-		s.body = args[1]
-		return nil
-	})
-}
-
 func countEvents(evs []eventlogtest.Event, name string) int {
 	return strings.Count(strings.Join(eventlogtest.Names(evs), " ")+" ", name+" ")
-}
-
-func TestHoldRateLimitedMarker(t *testing.T) {
-	rl := fmt.Errorf("read: %w", forge.ErrRateLimited)
-	other := errors.New("boom")
-	for _, c := range []struct {
-		name       string
-		body       string
-		err        error
-		wantErr    error
-		wantEvents int
-		wantWrites int
-		wantLine   bool
-	}{
-		{"a: no line, 429", "Go.\n", rl, nil, 1, 1, true},
-		{"b: line, 429", "Go.\nRate limited: logged\n", rl, nil, 0, 0, true},
-		{"c: line, success", "Go.\nRate limited: logged\n", nil, nil, 0, 1, false},
-		{"d: line, other error", "Go.\nRate limited: logged\n", other, other, 0, 1, false},
-		{"e: no line, success", "Go.\n", nil, nil, 0, 0, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			s := &bodyStore{body: c.body}
-			s.stub(t, "ws-chart")
-			evs := eventlogtest.Capture(t)
-			b := bd.Bead{ID: "ws-chart", Description: c.body}
-			if err := holdRateLimited(b, c.err, nil); err != c.wantErr {
-				t.Errorf("err = %v, want %v", err, c.wantErr)
-			}
-			if n := countEvents(*evs, "land.rate_limited"); n != c.wantEvents {
-				t.Errorf("%d events, want %d", n, c.wantEvents)
-			}
-			if s.writes != c.wantWrites {
-				t.Errorf("%d writes, want %d", s.writes, c.wantWrites)
-			}
-			if got := strings.Count(s.body, "Rate limited: logged") == 1; got != c.wantLine || !strings.Contains(s.body, "Go.") {
-				t.Errorf("body = %q, want line present=%v exactly once and Go. kept", s.body, c.wantLine)
-			}
-		})
-	}
-}
-
-func TestHoldRateLimitedMarkerWriteFailureWarns(t *testing.T) {
-	for name, set := range map[string]func(*bodyStore){
-		"write":   func(s *bodyStore) { s.putErr = errors.New("bd down") },
-		"re-read": func(s *bodyStore) { s.showErr = errors.New("bd down") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := &bodyStore{body: "Go.\n"}
-			set(s)
-			s.stub(t, "ws-chart")
-			evs := eventlogtest.Capture(t)
-			if err := holdRateLimited(bd.Bead{ID: "ws-chart", Description: s.body}, forge.ErrRateLimited, nil); err != nil {
-				t.Errorf("err = %v, want nil", err)
-			}
-			if countEvents(*evs, "land.dedup_write_failed") != 1 || countEvents(*evs, "land.rate_limited") != 1 {
-				t.Errorf("events = %v", eventlogtest.Names(*evs))
-			}
-		})
-	}
-}
-
-// The marker builds on the bead as it is now: a line an earlier arm wrote survives.
-func TestHoldRateLimitedMarkerKeepsAnEarlierArmsLine(t *testing.T) {
-	s := &bodyStore{body: "Go.\nMR status: mergeable\n"}
-	s.stub(t, "ws-chart")
-	eventlogtest.Capture(t)
-	if err := holdRateLimited(bd.Bead{ID: "ws-chart", Description: "Go.\n"}, forge.ErrRateLimited, nil); err != nil {
-		t.Fatal(err)
-	}
-	if want := "Go.\nMR status: mergeable\nRate limited: logged\n"; s.body != want {
-		t.Errorf("body = %q, want %q", s.body, want)
-	}
 }
 
 // Bead text Go renders cites each ADR with its slug, never by bare number.
@@ -2497,266 +1660,11 @@ func TestFiledGrillingPromptCarriesVerdictClose(t *testing.T) {
 	}
 }
 
-// gateRun drives a drained, stamped Chart that has commits ahead of mainline through
-// reconcileChart and returns what it spawned and what it closed (ids).
-func gateRun(t *testing.T, setup func()) (filed []bd.Successor, closedIDs []string) {
-	filed, closedIDs, _ = gateRunReasons(t, setup)
-	return filed, closedIDs
-}
-
-func gateRunReasons(t *testing.T, setup func()) (filed []bd.Successor, closedIDs, reasons []string) {
-	t.Helper()
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	swap(t, &landedBase, func(string) (string, error) { return "", git.ErrNotLanded })
-	swap(t, &isAncestor, func(string, string) bool { return false })
-	swap(t, &closeBead, func(id, reason string) error {
-		closedIDs = append(closedIDs, id)
-		reasons = append(reasons, reason)
-		return nil
-	})
-	swap(t, &spawnChildIfAbsent, func(_ string, s bd.Successor) (string, bool, error) {
-		filed = append(filed, s)
-		return "ws-child", true, nil
-	})
-	if setup != nil {
-		setup()
-	}
-	chart := defoggedChart("open")
-	chart.Title = "a chart"
-	if err := reconcileChart(stubCtx{&recordingHarness{}}, chart); err != nil {
-		t.Fatalf("reconcileChart: %v", err)
-	}
-	return filed, closedIDs, reasons
-}
-
-func TestReconcileChartSpawnsApprovalWithBothPins(t *testing.T) {
-	filed, _ := gateRun(t, nil)
-	want := "Approval of the defogged Chart at the pinned commit.\nCommit: chartsha\nPatch-id: pid"
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval || filed[0].Title != "a chart" || filed[0].Container || filed[0].Description != want {
-		t.Fatalf("filed = %+v, want one leaf Approval with %q", filed, want)
-	}
-	if filed[0].CausedBy != "" {
-		t.Errorf("a Chart's Approval has no Review to succeed, got CausedBy %q", filed[0].CausedBy)
-	}
-}
-
-func TestReconcileChartNothingAheadLandsWithoutApproval(t *testing.T) {
-	filed, _ := gateRun(t, func() { isAncestor = func(string, string) bool { return true } })
-	if len(filed) != 1 || filed[0].Kind != contract.KindLanding || filed[0].Description != git.CommitPin("chartsha") || filed[0].CausedBy != "" {
-		t.Fatalf("filed = %+v, want one plain Landing", filed)
-	}
-}
-
-func TestReconcileChartOpenBlockerSpawnsNothing(t *testing.T) {
-	filed, _ := gateRun(t, func() {
-		openAnyBlockers = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "b", Status: "open"}}, nil }
-	})
-	if len(filed) != 0 {
-		t.Fatalf("filed = %+v, want nothing", filed)
-	}
-}
-
-func TestReconcileChartApprovedAtHeadSpawnsCausedLanding(t *testing.T) {
-	filed, _ := gateRun(t, func() {
-		closedChildrenOf = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{{ID: "ws-appr", Kind: contract.KindApproval, Status: "closed", CloseReason: "approved", Description: git.CommitPin("chartsha")}}, nil
-		}
-	})
-	if len(filed) != 1 || filed[0].Kind != contract.KindLanding || filed[0].CausedBy != "ws-appr" || filed[0].Description != git.CommitPin("chartsha") {
-		t.Fatalf("filed = %+v, want a Landing caused by ws-appr", filed)
-	}
-}
-
-func TestReconcileChartApprovedBehindHeadRespawnsApproval(t *testing.T) {
-	filed, _ := gateRun(t, func() {
-		closedChildrenOf = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{{ID: "ws-appr", Kind: contract.KindApproval, Status: "closed", CloseReason: "approved", Description: git.CommitPin("old")}}, nil
-		}
-	})
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval {
-		t.Fatalf("filed = %+v, want a fresh Approval, not a Landing", filed)
-	}
-}
-
-func TestReconcileChartObsoletesOffHeadApprovalThenRespawns(t *testing.T) {
-	filed, closedIDs, reasons := gateRunReasons(t, func() {
-		openChildrenOf = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{
-				{ID: "stale", Kind: contract.KindApproval, Status: "open", Description: git.CommitPin("old")},
-				{ID: "fresh", Kind: contract.KindApproval, Status: "open", Description: git.CommitPin("chartsha")},
-			}, nil
-		}
-	})
-	if len(closedIDs) != 1 || closedIDs[0] != "stale" {
-		t.Errorf("closed %v, want only the off-head Approval", closedIDs)
-	}
-	if len(reasons) != 1 || reasons[0] != bd.ApprovalObsoletedReason {
-		t.Errorf("close reasons %q, want %q", reasons, bd.ApprovalObsoletedReason)
-	}
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval {
-		t.Errorf("filed = %+v, want the Approval spawn (dedup reuses the at-head one)", filed)
-	}
-}
-
-func TestReconcileChartOpenLandingLandsPreChangeChart(t *testing.T) {
-	filed, _ := gateRun(t, func() {
-		landingsOf = func(string) ([]bd.Bead, error) { return []bd.Bead{{ID: "l", Status: "open"}}, nil }
-	})
-	if len(filed) != 0 {
-		t.Fatalf("filed = %+v, want nothing: the open Landing lands the Chart", filed)
-	}
-}
-
-func TestReconcileChartFetchesBeforeNothingAheadReadUnderGitlab(t *testing.T) {
-	var order []string
-	filed, _ := gateRun(t, func() {
-		swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-		fetchMainline = func(git.Repo) (string, error) { order = append(order, "fetch"); return "forgesha", nil }
-		isAncestor = func(_, b string) bool { order = append(order, "ancestor:"+b); return false }
-	})
-	if len(order) < 2 || order[0] != "fetch" || order[1] != "ancestor:forgesha" {
-		t.Errorf("order %v, want fetch then the ancestor read against the fetched mainline", order)
-	}
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval {
-		t.Errorf("filed = %+v", filed)
-	}
-}
-
-func TestReconcileChartPatchIDComputedInChildRepo(t *testing.T) {
-	var gotRepo git.Repo
-	var gotMain string
-	gateRun(t, func() {
-		swap(t, &repoDirOf, func(bd.Bead) (git.Repo, string) { return git.Repo("/child"), "apps/a" })
-		chartPatchID = func(r git.Repo, m, _ string) (string, error) { gotRepo, gotMain = r, m; return "pid", nil }
-	})
-	if gotMain != "mainsha" {
-		t.Errorf("patch-id mainline %q, want mainsha", gotMain)
-	}
-	if gotRepo != "/child" {
-		t.Errorf("patch-id repo %q, want the child repo", gotRepo)
-	}
-}
-
-// carryRun drives gateChart with one approved Approval pinned at "oldpin" behind the head,
-// the verifier answering v, and returns what was spawned and closed.
-func carryRun(t *testing.T, v git.RenumberVerdict, verr error) (filed []bd.Successor, closedIDs []string, err error) {
-	t.Helper()
-	stubChartSeams(t, func(string) (bd.Bead, error) { return bd.Bead{}, nil })
-	swap(t, &landedBase, func(string) (string, error) { return "", git.ErrNotLanded })
-	swap(t, &isAncestor, func(string, string) bool { return false })
-	swap(t, &closeBead, func(id, _ string) error { closedIDs = append(closedIDs, id); return nil })
-	swap(t, &spawnChildIfAbsent, func(_ string, s bd.Successor) (string, bool, error) {
-		filed = append(filed, s)
-		return "ws-new", true, nil
-	})
-	swap(t, &closedChildrenOf, func(string, contract.Kind) ([]bd.Bead, error) {
-		return []bd.Bead{{ID: "ws-old", Kind: contract.KindApproval, Title: "a chart", Status: "closed", CloseReason: "approved", Description: git.CommitPin("oldpin")}}, nil
-	})
-	var gotPin, gotHead, gotMain string
-	swap(t, &verifyRenumber, func(_ git.Repo, _ []git.Rule, pin, head, main string) (git.RenumberVerdict, error) {
-		gotPin, gotHead, gotMain = pin, head, main
-		return v, verr
-	})
-	chart := defoggedChart("open")
-	chart.Title = "a chart"
-	err = gateChart(chart)
-	if err == nil && (gotPin != "oldpin" || gotHead != "chartsha" || gotMain != "mainsha") {
-		t.Errorf("verifier saw pin %q head %q mainline %q", gotPin, gotHead, gotMain)
-	}
-	return filed, closedIDs, err
-}
-
-func TestGateChartRenumberOnlyCarriesApproval(t *testing.T) {
-	filed, closedIDs, err := carryRun(t, git.RenumberVerdict{Accept: true, Renames: []git.Renamed{{Path: "docs/adr/0395-x.md", Old: "0394", New: "0395"}}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := bd.CarriedApprovalBody("a chart", "chartsha", "pid", "oldpin", []bd.Rename{{Path: "docs/adr/0395-x.md", Old: "0394", New: "0395"}})
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval || filed[0].CausedBy != "ws-old" || filed[0].Description != want {
-		t.Fatalf("filed = %+v, want one carried Approval caused by ws-old with %q", filed, want)
-	}
-	if len(closedIDs) != 1 || closedIDs[0] != "ws-new" {
-		t.Errorf("closed = %v, want the carried Approval closed approved at birth", closedIDs)
-	}
-	if !bd.IsCarriedApproval(filed[0].Description) {
-		t.Error("carried body not recognised")
-	}
-}
-
-func TestGateChartRenumberRejectSpawnsApprovalWithNote(t *testing.T) {
-	filed, closedIDs, err := carryRun(t, git.RenumberVerdict{Point: git.PointSweep, File: "docs/adr/0395-x.md"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := chartApprovalBody("chartsha", "pid") + "\n\nnot carried: sweep (docs/adr/0395-x.md)"
-	if len(filed) != 1 || filed[0].Kind != contract.KindApproval || filed[0].CausedBy != "" || filed[0].Description != want {
-		t.Fatalf("filed = %+v, want an Approval with %q", filed, want)
-	}
-	if len(closedIDs) != 0 {
-		t.Errorf("closed = %v, want none", closedIDs)
-	}
-}
-
-func TestGateChartRenumberGitErrorSpawnsNothing(t *testing.T) {
-	filed, closedIDs, err := carryRun(t, git.RenumberVerdict{}, errors.New("boom"))
-	if err == nil {
-		t.Fatal("want the git error returned")
-	}
-	if len(filed) != 0 || len(closedIDs) != 0 {
-		t.Errorf("filed %+v closed %v, want nothing", filed, closedIDs)
-	}
-}
-
-func TestGateChartNoApprovedApprovalSpawnsPlainApprovalWithoutNote(t *testing.T) {
-	called := false
-	filed, _ := gateRun(t, func() {
-		verifyRenumber = func(git.Repo, []git.Rule, string, string, string) (git.RenumberVerdict, error) {
-			called = true
-			return git.RenumberVerdict{}, nil
-		}
-	})
-	if called {
-		t.Error("verifier ran with no approved Approval to carry")
-	}
-	if len(filed) != 1 || filed[0].Description != chartApprovalBody("chartsha", "pid") {
-		t.Fatalf("filed = %+v, want today's Approval body", filed)
-	}
-}
-
-func TestGateChartOpenCarriedApprovalAtHeadIsClosedNotRespawned(t *testing.T) {
-	filed, closedIDs := gateRun(t, func() {
-		openChildrenOf = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{{ID: "half", Kind: contract.KindApproval, Status: "open",
-				Description: bd.CarriedApprovalBody("a chart", "chartsha", "pid", "oldpin", nil)}}, nil
-		}
-	})
-	if len(filed) != 0 || len(closedIDs) != 1 || closedIDs[0] != "half" {
-		t.Errorf("filed %+v closed %v, want the half-written carried Approval closed", filed, closedIDs)
-	}
-}
-
-func TestGateChartCarriedApprovalLandsOnNextTick(t *testing.T) {
-	carried := bd.CarriedApprovalBody("a chart", "chartsha", "pid", "oldpin", nil)
-	filed, _ := gateRun(t, func() {
-		closedChildrenOf = func(string, contract.Kind) ([]bd.Bead, error) {
-			return []bd.Bead{{ID: "ws-carried", Kind: contract.KindApproval, Status: "closed", CloseReason: "approved", Description: carried}}, nil
-		}
-	})
-	if len(filed) != 1 || filed[0].Kind != contract.KindLanding || filed[0].CausedBy != "ws-carried" {
-		t.Fatalf("filed = %+v, want a Landing caused by the carried Approval", filed)
-	}
-}
-
 // Spec D4, FR 17–18: a grilling an open chart-conflict blocks on launches with the
 // escalation close block: answers in the notes, closed answered:, no Chart edits.
 func TestLaunchEscalationGrilling(t *testing.T) {
-	swap(t, &showBead, func(string) (bd.Bead, error) { return bd.Bead{Description: "Blocks: ws-cf"}, nil })
-	swap(t, &openEscalation, func(id string) (string, bool, error) {
-		if id != "ws-grl" {
-			t.Errorf("chart-conflict read of %q", id)
-		}
-		return "ws-cf", true, nil
-	})
+	bdtest.New(t, bd.Bead{ID: "ws-grl", Kind: contract.KindGrilling, Status: "open", Description: "Blocks: ws-cf"},
+		bd.Bead{ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", BlockedBy: []string{"ws-grl"}})
 	h := &stubHarness{}
 	if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-grl", Kind: contract.KindGrilling}); err != nil {
 		t.Fatal(err)
@@ -2774,13 +1682,11 @@ func TestLaunchEscalationGrilling(t *testing.T) {
 
 // The escalation body sends the human to the launch key, not to a hand close.
 func TestEscalationBodyNamesLaunchKey(t *testing.T) {
-	b := openChartConflict()
-	r := chartConflictSeams(t, &b, nil)
-	ctx := &publishingCtx{stubCtx: stubCtx{&stubHarness{out: escalateOut}}}
-	if err := (Nami{}).Run(ctx, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+	r := chartConflictSeams(t, nil)
+	if err := (Nami{}).Run(stubCtx{&stubHarness{out: escalateOut}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
 		t.Fatal(err)
 	}
-	body := r.bodies[0]
+	body := r.f.Bead(grillingsOfChart(t)[0].ID).Description
 	if !strings.Contains(body, "TUI launch key") || strings.Contains(body, "then close it.") || !strings.Contains(body, "Do not close it by hand, commit to the Chart branch or close ws-cf") {
 		t.Errorf("escalation body = %q", body)
 	}
@@ -2798,7 +1704,7 @@ func TestChartConflictPromptNamesLaunchDoor(t *testing.T) {
 // completed-reason filter, the skipped reasons and the legacy case, all from bd
 // constants.
 func TestDefogReadersNameCompletedReasonFilter(t *testing.T) {
-	completed := bd.AnsweredReason + ", " + bd.ResearchedReason + " or " + bd.PrototypedReason
+	completed := bd.AnsweredReason + ", " + bd.ResearchedReason + "<…>docs/research/<slug>.md or " + bd.PrototypedReason
 	skipped := bd.ObsoleteReason + ", " + bd.SupersededReason + " or " + bd.WithdrawnReason
 	for name, p := range map[string]string{"speccing": speccingPrompt("mc-x"), "promote-or-stamp": promoteOrStampPrompt("mc-x")} {
 		flat := strings.Join(strings.Fields(p), " ")
@@ -2825,6 +1731,245 @@ func TestDefogDecidersNameBdBuiltCloseReasons(t *testing.T) {
 			if !strings.Contains(flat, want) {
 				t.Errorf("%s prompt must contain %q:\n%s", name, want, flat)
 			}
+		}
+	}
+}
+
+// Launching a Chart's Remnant opens Nami's walk-through over the landed Chart (ADR 0434
+// point 2): the same dry-run and exits as Zoro's, never offering drop.
+func TestLaunchRemnantComposesNamisSessionOverTheLandedChart(t *testing.T) {
+	bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open", Container: true},
+		bd.Bead{ID: "ws-rem", Kind: contract.KindRemnant, Status: "open", Parent: "ws-chart"})
+	h := &stubHarness{}
+	if _, err := (Nami{}).Launch(stubCtx{h}, contract.Bead{ID: "ws-rem", Kind: contract.KindRemnant}); err != nil {
+		t.Fatalf("Launch Remnant: %v", err)
+	}
+	if h.inv.BeadID != "ws-rem" {
+		t.Errorf("Invocation anchored on %q, want the Remnant", h.inv.BeadID)
+	}
+	got := strings.Join(strings.Fields(h.inv.Prompt), " ")
+	for _, want := range []string{
+		"You are Nami", "bd update ws-rem --claim", "bd show ws-chart", "chart/ws-chart",
+		"git merge-tree --write-tree --merge-base=<Tip>", "Renumber-wait variant", "respin waits",
+		"mugicrew remnant ws-rem offshoot", "only on the human's yes", "Never run `drop`", "press X",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Chart Remnant prompt lacks %q", want)
+		}
+	}
+	for _, l := range strings.Split(h.inv.Prompt, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "mugicrew remnant ws-rem drop") {
+			t.Errorf("prompt runs drop: %q", l)
+		}
+	}
+}
+
+func TestLaunchRemnantOfNoChartErrors(t *testing.T) {
+	bdtest.New(t, bd.Bead{ID: "ws-rem", Kind: contract.KindRemnant, Status: "open"})
+	if _, err := (Nami{}).Launch(stubCtx{&stubHarness{}}, contract.Bead{ID: "ws-rem", Kind: contract.KindRemnant}); err == nil {
+		t.Error("a Remnant of no Chart must not launch under Nami")
+	}
+}
+
+// An adopted re-file carries an Adopted: leg: the research session integrates and
+// closes on its pointer line, the grilling does not interview again.
+func TestAdoptedLegInResearchAndGrillingPrompts(t *testing.T) {
+	if p := researchPrompt("mc-r"); !strings.Contains(p, "Adopted: line") || !strings.Contains(p, "the existing doc is your own") || !strings.Contains(p, "Do not redo the research") {
+		t.Errorf("research prompt lacks the Adopted: leg:\n%s", p)
+	}
+	if p := grillingPrompt("mc-g"); !strings.Contains(p, "Adopted: line") || !strings.Contains(p, "Do NOT interview again") {
+		t.Errorf("grilling prompt lacks the Adopted: leg:\n%s", p)
+	}
+}
+
+// A replay chart-conflict (a respin Chart's conflicting seed replay) integrates only a
+// seed carrying the Remnant: trailer past Base:, and anchors the check on Replay-from.
+func TestRunReplayChartConflictNeedsTheSeedTrailerAndAnchorsOnTheStrandedRange(t *testing.T) {
+	replay := bd.Bead{ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart",
+		Description: ReplayChartConflictBody("rem", "Cp", "ws-chart", ReplayRange{Mainline: "m41n", Tip: "fr0m", Head: "0ldhead"})}
+	for name, seed := range map[string]string{"empty cut": "", "seeded": "seed1"} {
+		r := chartConflictGit(t, nil)
+		r.f = bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, bdtest.Claimed(replay))
+		var seedRange string
+		var anchored []string
+		swap(t, &seedCommit, func(_ git.Repo, rng, key string) (string, error) { seedRange = rng + " " + key; return seed, nil })
+		swap(t, &checkReplayResolved, func(_ git.Repo, base, tip, from string) error {
+			anchored = append(anchored, base+" "+tip+" "+from)
+			return nil
+		})
+		err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: merged"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+		if seedRange != "m41n..HEAD Remnant" {
+			t.Errorf("%s: seed read over %q", name, seedRange)
+		}
+		if len(r.checks) != 0 {
+			t.Errorf("%s: the Chart-wide check ran for a replay: %v", name, r.checks)
+		}
+		if seed == "" {
+			var failed *git.ResolveCheckFailed
+			if !errors.As(err, &failed) || len(r.integrates) != 0 || len(r.restores) != 1 || !r.f.Bead("ws-cf").Open() {
+				t.Errorf("%s: err %v integrates %v restores %v: an empty cut must not integrate or close", name, err, r.integrates, r.restores)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(anchored, []string{"m41n 0ldhead fr0m"}) || len(r.integrates) != 1 || r.f.Bead("ws-cf").Open() {
+			t.Errorf("%s: err %v anchored %v integrates %v", name, err, anchored, r.integrates)
+		}
+	}
+}
+
+func TestChartConflictPromptHasAReplayLegWithoutARebase(t *testing.T) {
+	p := chartConflictPrompt("ws-cf")
+	for _, want := range []string{"Variant: replay", "git merge-tree --write-tree --merge-base=<Replay-from>", "Seed-trailer:",
+		"ONE seed commit", "HEAD carries the `Remnant:` trailer", "Do NOT `git rebase <base>`", "git log -1 --format=%B"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+}
+
+// A sweep chart-conflict is checked against the Chart as the session found it, since
+// the Chart's head moved past the pinned Tip: as its members integrated.
+func TestRunSweepChartConflictChecksAgainstTheSessionStartHead(t *testing.T) {
+	sweep := bd.Bead{ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart",
+		Description: SweepChartConflictBody("ws-chart", "m41n", "pinned", []string{"a → b"})}
+	r := chartConflictGit(t, nil)
+	r.f = bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, bdtest.Claimed(sweep))
+	err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: swept"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+	if err != nil || !slices.Equal(r.checks, [][2]string{{"m41n", "startsha"}}) || len(r.integrates) != 1 || r.f.Bead("ws-cf").Open() {
+		t.Errorf("err %v checks %v integrates %v", err, r.checks, r.integrates)
+	}
+}
+
+func TestChartConflictPromptHasASweepLegWithoutARebase(t *testing.T) {
+	p := chartConflictPrompt("ws-cf")
+	for _, want := range []string{"Variant: sweep", "step 5", "`Move:` line", "do NOT `git rebase`", "never any other bead"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+}
+
+// A gate-failed chart-conflict runs the gate-failed check (assertion 3 relaxed to
+// Markdown), not the plain or replay one, then integrates and closes resolved:. The
+// handler runs no gate: the stubbed harness and checks are all it touches.
+func TestRunChartConflictGateFailedUsesTheRelaxedCheck(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	var gate [][2]string
+	swap(t, &checkGateFailedResolved, func(_ git.Repo, base, tip string) error {
+		gate = append(gate, [2]string{base, tip})
+		return nil
+	})
+	f := bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, bdtest.Claimed(bd.Bead{
+		ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart",
+		Description: GateFailedChartConflictBody("ws-chart", "b4se", "t1p", "")}))
+	r.f = f
+	h := &stubHarness{out: "Fixed the doc.\n\nResolved: dropped the host paths from the note\n"}
+	if err := (Nami{}).Run(stubCtx{h}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(gate) != 1 || gate[0] != [2]string{"b4se", "t1p"} || len(r.checks) != 0 {
+		t.Errorf("gate-failed checks %v, plain checks %v: want one gate-failed check on (b4se, t1p) only", gate, r.checks)
+	}
+	if got := f.Bead("ws-cf"); got.Open() || got.CloseReason != "resolved: dropped the host paths from the note" {
+		t.Errorf("conflict = %s %q, want closed resolved", got.Status, got.CloseReason)
+	}
+	if len(r.integrates) != 1 {
+		t.Errorf("integrates = %v, want one", r.integrates)
+	}
+}
+
+// A failed gate-failed check restores the session start and integrates nothing.
+func TestRunChartConflictGateFailedCheckFailureRestores(t *testing.T) {
+	r := chartConflictSeams(t, nil)
+	swap(t, &checkGateFailedResolved, func(git.Repo, string, string) error {
+		return &git.ResolveCheckFailed{Assertion: 3, Reason: "x", Paths: []string{"main.go"}}
+	})
+	r.f = bdtest.New(t, bd.Bead{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, bdtest.Claimed(bd.Bead{
+		ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart",
+		Description: GateFailedChartConflictBody("ws-chart", "b4se", "t1p", "")}))
+	err := (Nami{}).Run(stubCtx{&stubHarness{out: "Resolved: x"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+	var failed *git.ResolveCheckFailed
+	if !errors.As(err, &failed) || len(r.integrates) != 0 || len(r.restores) != 1 || !r.f.Bead("ws-cf").Open() {
+		t.Errorf("err %v integrates %v restores %v: a failed check must restore and not integrate", err, r.integrates, r.restores)
+	}
+}
+
+func TestChartConflictPromptHasAGateFailedLeg(t *testing.T) {
+	p := chartConflictPrompt("ws-cf")
+	for _, want := range []string{"## Variant: gate-failed", "`gate-failed`", "Docs only", "repro passes",
+		"Never code", "Crew brief"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("chart-conflict prompt missing %q", want)
+		}
+	}
+}
+
+// gateFailedMootGraph is a graph holding a claimed gate-failed chart-conflict, with an answered
+// grilling blocker when answered.
+func gateFailedMootGraph(t *testing.T, body string, answered bool) *chartConflictRecord {
+	t.Helper()
+	r := chartConflictGit(t, nil)
+	swap(t, &checkGateFailedResolved, func(git.Repo, string, string) error {
+		t.Error("Moot: must run no check")
+		return nil
+	})
+	beads := []bd.Bead{{ID: "ws-chart", Kind: contract.KindChart, Status: "open"}, bdtest.Claimed(bd.Bead{
+		ID: "ws-cf", Kind: contract.KindChartConflict, Status: "open", Parent: "ws-chart", Description: body})}
+	r.f = bdtest.New(t, beads...)
+	if answered {
+		r.f.Seed(bd.Bead{ID: "ws-g", Kind: contract.KindGrilling, Status: "closed", Parent: "ws-chart", CloseReason: "answered: a Signal blocks the Chart"})
+		if err := r.f.AddEdge("ws-cf", "ws-g", "blocks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+func runMoot(r *chartConflictRecord) error {
+	return (Nami{}).Run(stubCtx{&stubHarness{out: "Nothing to commit.\n\nMoot: the fix is the lineage Signal's\n"}}, contract.Bead{ID: "ws-cf", Kind: contract.KindChartConflict})
+}
+
+func TestRunChartConflictMootClosesAGateFailedOneWithAnAnsweredGrilling(t *testing.T) {
+	r := gateFailedMootGraph(t, GateFailedChartConflictBody("ws-chart", "b4se", "t1p", ""), true)
+	if err := runMoot(r); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.f.Bead("ws-cf"); got.Open() || got.CloseReason != "moot: the fix is the lineage Signal's" {
+		t.Errorf("conflict = %s %q, want closed moot", got.Status, got.CloseReason)
+	}
+	if len(r.checks) != 0 || len(r.integrates) != 0 {
+		t.Errorf("checks %v integrates %v: Moot: runs neither", r.checks, r.integrates)
+	}
+	if len(r.restores) != 1 || r.restores[0] != "startsha" {
+		t.Errorf("restores = %v, want one to the session start", r.restores)
+	}
+}
+
+func TestRunChartConflictMootWithoutAnAnsweredGrillingFails(t *testing.T) {
+	r := gateFailedMootGraph(t, GateFailedChartConflictBody("ws-chart", "b4se", "t1p", ""), false)
+	if err := runMoot(r); err == nil || !r.f.Bead("ws-cf").Open() {
+		t.Errorf("err %v: Moot: with no answered grilling must fail and leave the bead open", err)
+	}
+	if len(r.integrates) != 0 {
+		t.Errorf("integrates = %v, want none", r.integrates)
+	}
+}
+
+func TestRunChartConflictMootOnAnotherVariantFails(t *testing.T) {
+	r := gateFailedMootGraph(t, ChartConflictBody("ws-chart", "b4se", "t1p", ConflictRebase, nil), true)
+	if err := runMoot(r); err == nil || !r.f.Bead("ws-cf").Open() {
+		t.Errorf("err %v: Moot: on a rebase-conflict must fail and leave the bead open", err)
+	}
+	if len(r.integrates) != 0 {
+		t.Errorf("integrates = %v, want none", r.integrates)
+	}
+}
+
+func TestChartConflictPromptHasAMootOutcome(t *testing.T) {
+	p := chartConflictPrompt("ws-cf")
+	for _, want := range []string{"Moot: <one-line why>", "binding answer", "committing nothing", "Moot —"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("chart-conflict prompt missing %q", want)
 		}
 	}
 }

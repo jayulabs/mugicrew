@@ -48,6 +48,7 @@ type Seams struct {
 	Repo       func(b bd.Bead) (git.Repo, string) // the bead's repo, "" for the cwd's
 	Strategy   func() (string, error)
 	Fetch      func(r git.Repo) error // FetchMainline, gitlab only
+	FetchPush  func(r git.Repo) error // FetchMainlineAt(push): helper-free, no answer proceeds on local main
 	Landed     func(r git.Repo, trailer string) (bool, error)
 	HasBranch  func(r git.Repo, name string) bool
 	Base       func(r git.Repo) (string, error)
@@ -66,6 +67,7 @@ var Real = Seams{
 	Repo:      contexts.RepoDirOf,
 	Strategy:  git.LandStrategyName,
 	Fetch:     func(r git.Repo) error { _, err := r.FetchMainline(); return err },
+	FetchPush: func(r git.Repo) error { _, err := r.FetchMainlineAt(git.LandStrategyPush); return err },
 	HasBranch: func(r git.Repo, n string) bool { return r.HasBranch(n) },
 	Landed: func(r git.Repo, trailer string) (bool, error) {
 		_, err := r.LandedBase(trailer)
@@ -122,6 +124,11 @@ func Request(s Seams, id string) (Outcome, error) {
 	gitlab := name == git.LandStrategyGitlab
 	if gitlab {
 		if err := s.Fetch(repo); err != nil {
+			return Outcome{}, err
+		}
+	}
+	if name == git.LandStrategyPush && s.FetchPush != nil {
+		if err := s.FetchPush(repo); err != nil {
 			return Outcome{}, err
 		}
 	}

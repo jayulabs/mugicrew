@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
@@ -23,6 +24,7 @@ import (
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/selfexe"
+	"jayulabs.org/mugicrew/strand"
 )
 
 // Nami is the concrete charting crewmate. It carries no state; bd access and the
@@ -55,8 +57,8 @@ func (Nami) Run(ctx contract.Ctx, bead contract.Bead) error {
 // runResearch is Nami's agentic AFK path for a kind:research defog bead (spec §5).
 // Unlike Reconcile's pure graph-driving, it reaches the harness:
 // it composes a bead-anchored Invocation whose prompt inlines the whole research
-// workflow (primary-sources discipline + the repo's docs/research/ landing
-// convention — no packaged-skill selector, no allowedTools change),
+// workflow (primary-sources discipline + the <docs-root>/docs/research/
+// landing convention — no packaged-skill selector, no allowedTools change),
 // runs it headless via ctx.Harness().Run, then closes the bead itself with the
 // agent's pointer line as the reason (ADR 0001/0003 — mutate the graph yourself).
 // Idempotent roll-forward, mirroring reconcileChart: an errored Run leaves the bead
@@ -65,23 +67,42 @@ func (Nami) Run(ctx contract.Ctx, bead contract.Bead) error {
 // between the agent's Write and this close converges on re-dispatch (no duplicate
 // doc, no double close).
 func runResearch(ctx contract.Ctx, bead contract.Bead) error {
-	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(researchPrompt(bead.ID), bead.ID, showBead))
+	inv, err := contract.NewInvocation(bead.ID, contexts.FocusUnder(researchPrompt(bead.ID), bead.ID, bd.Show))
 	if err != nil {
 		return err
 	}
-	_, reason, _, open, err := runSession(ctx, inv, showBead)
+	_, reason, _, open, err := bd.RunSession(ctx, inv, bd.Show)
 	if err != nil || !open {
 		return err // errored Run leaves the bead open for the next tick; closed (swept, or by a prior run): done
 	}
-	// The agent ends its run with the pointer line "Wrote docs/research/<slug>.md:
-	// <summary>"; that IS the close reason. Only the pointer means a doc landed to
-	// close against: an exit-0 run that printed some other final line (or none)
+	// The agent ends its run with the pointer line "Wrote <path>: <summary>", <path>
+	// being docs/research/<slug>.md or <context dir>/docs/research/<slug>.md (see
+	// bd.IsResearchedReason); that IS the close reason. Only the pointer means a
+	// doc landed to close against: an exit-0 run that printed some other final line (or none)
 	// must NOT false-close the bead, and is a failed effort: the error leaves the
 	// bead open and counts toward the failure pause (ADR 0078).
-	if !strings.HasPrefix(reason, researchDocPointer) {
+	if !bd.IsResearchedReason(reason) {
+		if chartLanded(bead.ID) {
+			// integrate was refused exit 3 and the agent stopped: the Chart landed past the
+			// finding, so it is a clean, unclosed finish and the backstop's landed arm
+			// carries the bead onto the Chart's Remnant (ADR 0434).
+			return nil
+		}
 		return fmt.Errorf("research %s: final line is not a %q pointer: %q", bead.ID, researchDocPointer, reason)
 	}
-	return closeBead(bead.ID, reason)
+	return bd.Close(bead.ID, reason)
+}
+
+// chartLanded says the Chart parenting bead has landed on mainline (its trailer is
+// there). A failed read or an unparented bead reads as not landed: the effort then
+// fails as any other non-pointer finish does.
+func chartLanded(beadID string) bool {
+	b, err := bd.Show(beadID)
+	if err != nil || b.Parent == "" {
+		return false
+	}
+	_, err = landedBase(git.TrailerFor(string(contract.KindChart), b.Parent))
+	return err == nil
 }
 
 // resolvedOutcome prefixes the chart-conflict agent's success line, "Resolved:
@@ -113,12 +134,18 @@ func resolvedCloseReason(summary string) string {
 // session-start tip and fails the effort, publishing nothing. A Chart has no
 // review gate, so the close alone re-drains it — no Review. "Escalate: <title>"
 // files a grilling (escalateChartConflict, ADR 0079) and runs no check, so
-// finished-rebase progress stays. Any other final line (empty, prose) is an
+// finished-rebase progress stays, except for a gate-failed one, which restores the
+// session-start tip first and so keeps no rebase and no doc commit (ADR 0443 §12). Any other final line (empty, prose) is an
 // error, so a confused agent counts toward ADR 0078's failure pause. No "already
 // resolved" fast path (ADR 0080 §6): the prompt's roll-forward makes a
 // re-dispatch one cheap session.
+//
+// It runs under the chart-conflict's claim, which its dispatcher takes: the
+// grilling spawn is serialized by bd.UnderClaim(chart-conflict). A hand-run
+// mugicrew reconcile <chart-conflict> holds no claim and is outside that
+// contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-ref-race…) §1).
 func runChartConflict(ctx contract.Ctx, bead contract.Bead) error {
-	b, err := showBead(bead.ID)
+	b, err := bd.Show(bead.ID)
 	if err != nil {
 		return err
 	}
@@ -138,22 +165,33 @@ func runChartConflict(ctx contract.Ctx, bead contract.Bead) error {
 	if err != nil {
 		return err
 	}
-	inv, err := contract.NewInvocation(bead.ID, contexts.FocusByID(chartConflictPrompt(bead.ID), b.Parent, showBead))
+	inv, err := contract.NewInvocation(bead.ID, contexts.FocusByID(chartConflictPrompt(bead.ID), b.Parent, bd.Show))
 	if err != nil {
 		return err
 	}
-	_, line, res, open, err := runSession(ctx, inv, showBead)
+	_, line, res, open, err := bd.RunSession(ctx, inv, bd.Show)
 	if err != nil || !open {
 		return err // errored Run: the bead stays open; closed (swept, or by a prior run): done, no check, no integrate
 	}
 	if title, ok := strings.CutPrefix(line, escalateOutcome); ok {
+		// A gate-failed escalation publishes nothing (ADR 0443 §12): the backstop's integrate
+		// would otherwise move the Chart branch with the session's rebase and doc commits, and
+		// the later Moot: or Resolved: run, cut at the old Tip:, could not undo or build on it.
+		if BodyVariant(b.Description) == ConflictGateFailed {
+			if err := restoreResolved(repo, start); err != nil {
+				return err
+			}
+		}
 		return escalateChartConflict(ctx, b, strings.TrimSpace(title), res.Output)
+	}
+	if why, ok := strings.CutPrefix(line, mootOutcome); ok {
+		return mootChartConflict(ctx, b, repo, start, strings.TrimSpace(why))
 	}
 	summary, ok := strings.CutPrefix(line, resolvedOutcome)
 	if !ok {
 		return fmt.Errorf("chart-conflict %s: final line %q is not a %s outcome", bead.ID, line, resolvedOutcome)
 	}
-	if err := checkResolved(repo, base, tip); err != nil {
+	if err := checkChartConflict(repo, b, base, tip, start); err != nil {
 		return errors.Join(err, restoreResolved(repo, start))
 	}
 	// Publish only a checked rewrite, and check it before the replay of commits
@@ -170,13 +208,44 @@ func runChartConflict(ctx contract.Ctx, bead contract.Bead) error {
 	default:
 		return fmt.Errorf("chart-conflict %s: mugicrew integrate exited %d; nothing was closed: %s", bead.ID, rc, strings.TrimSpace(out.String()))
 	}
-	if b, err = showBead(bead.ID); err != nil {
+	if b, err = bd.Show(bead.ID); err != nil {
 		return err
 	}
 	if b.Open() {
-		return closeOnPublish(ctx, bead.ID, resolvedCloseReason(summary), nil)
+		return bd.CloseOnPublish(ctx, bead.ID, resolvedCloseReason(summary), nil)
 	}
 	return nil // already closed by a prior run: no double close
+}
+
+// mootOutcome prefixes the chart-conflict agent's "Moot: <one-line why>" line, the door ADR 0443 §11
+// gives item 5's moot: close.
+const mootOutcome = "Moot:"
+
+// mootChartConflict is the Go half of Moot: a gate-failed chart-conflict whose closed answered:
+// grilling blocker says the fix is someone else's. It runs no check and no integrate, restores the
+// effort tree to its start (the Chart branch never moves, so its Approval stands) and closes the bead
+// moot: <why> on publish. Any other variant, or no answered grilling, is a failed run like any
+// unknown ending: the bead stays open.
+func mootChartConflict(ctx contract.Ctx, b bd.Bead, repo git.Repo, start, why string) error {
+	if BodyVariant(b.Description) != ConflictGateFailed {
+		return fmt.Errorf("chart-conflict %s: %s is only for a %s chart-conflict, not %q", b.ID, mootOutcome, ConflictGateFailed, BodyVariant(b.Description))
+	}
+	if why == "" {
+		return fmt.Errorf("chart-conflict %s: %s needs a one-line why", b.ID, mootOutcome)
+	}
+	gs, err := bd.BlockersOfKind(b.ID, contract.KindGrilling)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(gs, func(g bd.Bead) bool {
+		return g.Status == "closed" && strings.HasPrefix(g.CloseReason, bd.AnsweredReason)
+	}) {
+		return fmt.Errorf("chart-conflict %s: %s needs a closed %s grilling blocker whose answer says so", b.ID, mootOutcome, bd.AnsweredReason)
+	}
+	if err := restoreResolved(repo, start); err != nil {
+		return err
+	}
+	return bd.CloseOnPublish(ctx, b.ID, "moot: "+why, nil)
 }
 
 // escalateOutcome prefixes the chart-conflict agent's escalation line, "Escalate:
@@ -195,7 +264,7 @@ const (
 // one batch and the conflict leaves bd ready until a human closes the grilling.
 // No Blocks: payload or an empty title is a failed effort, not an empty question.
 func escalateChartConflict(ctx contract.Ctx, conflict bd.Bead, title, output string) error {
-	open, err := openBlockers(conflict.ID, contract.KindGrilling)
+	open, err := bd.OpenBlockersOfKind(conflict.ID, contract.KindGrilling)
 	if err != nil || len(open) > 0 {
 		return err
 	}
@@ -205,19 +274,20 @@ func escalateChartConflict(ctx contract.Ctx, conflict bd.Bead, title, output str
 	}
 	body := payload + fmt.Sprintf("\n\nAnswer each numbered question in this bead's notes under the same number, "+
 		"then open it with the TUI launch key: Nami records the answers and closes it %s. Do not close it by hand, commit to the Chart branch or close %s: the AFK resolve applies the answers (ADR 0079 (mugicrew-afk-chart-conflict-escalates…)).", bd.AnsweredReason, conflict.ID)
-	id, err := spawnChild(conflict.Parent, bd.Successor{Kind: contract.KindGrilling, Title: title, Description: body, DraftedBy: conflict.ID, DiscoveredFrom: conflict.ID})
+	id, err := bd.SpawnChild(conflict.Parent, bd.Successor{Kind: contract.KindGrilling, Title: title, Description: body, DraftedBy: conflict.ID, DiscoveredFrom: conflict.ID,
+		Serializer: bd.UnderClaim(conflict.ID)})
 	if err != nil {
 		return err
 	}
 	// ponytail: a fresh id can't hold the edge yet; kept per D6 so the publish
 	// never carries a line bd would reject (one bad line rolls the batch back).
 	var edges []bd.Edge
-	if held, err := hasEdge(conflict.ID, id, "blocks"); err != nil {
+	if held, err := bd.HasEdge(conflict.ID, id, "blocks"); err != nil {
 		return err
 	} else if !held {
 		edges = append(edges, bd.Edge{From: conflict.ID, To: id, Type: "blocks"})
 	}
-	return edgesOnPublish(ctx, conflict.ID, edges)
+	return bd.EdgesOnPublish(ctx, conflict.ID, edges)
 }
 
 // escalationPayload is the agent's payload block: from its last "Blocks:" line up
@@ -242,26 +312,35 @@ func (Nami) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchCommand
 	switch bead.Kind {
 	case contract.KindGrilling:
 		prompt = grillingPrompt(bead.ID)
-		if b, err := showBead(bead.ID); err == nil && hasSourceLine(b.Description) {
+		if b, err := bd.Show(bead.ID); err == nil && hasSourceLine(b.Description) {
 			prompt = sourceGrillingPrompt(bead.ID)
 		}
-		cc, open, err := openEscalation(bead.ID)
+		cc, open, err := bd.OpenChartConflict(bead.ID)
 		if err != nil {
 			return nil, err
 		}
 		if open {
 			prompt = escalationGrillingPrompt(bead.ID, cc)
 		}
-		prompt = contexts.FocusUnder(prompt, bead.ID, showBead)
+		prompt = contexts.FocusUnder(prompt, bead.ID, bd.Show)
 	case contract.KindSurvey:
-		b, err := showBead(bead.ID)
+		b, err := bd.Show(bead.ID)
 		if err != nil {
 			return nil, err
 		}
 		if b.Parent == "" {
 			return nil, fmt.Errorf("nami.Launch: survey %s has no parent Chart", bead.ID)
 		}
-		prompt = contexts.FocusByID(chartingPrompt(bead.ID, b.Parent), b.Parent, showBead)
+		prompt = contexts.FocusByID(chartingPrompt(bead.ID, b.Parent), b.Parent, bd.Show)
+	case contract.KindRemnant:
+		chart, ok, err := bd.RemnantLanded(bead.ID)
+		if err != nil {
+			return nil, fmt.Errorf("nami.Launch: %w", err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("nami.Launch: Remnant %s is a child of no landed Chart", bead.ID)
+		}
+		prompt = contexts.FocusByID(remnantPrompt(bead.ID, chart), chart, bd.Show)
 	default:
 		return nil, fmt.Errorf("nami.Launch: kind %q is not a launchable HITL kind", bead.Kind)
 	}
@@ -270,6 +349,17 @@ func (Nami) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchCommand
 		return nil, err
 	}
 	return ctx.Harness().LaunchCommand(inv)
+}
+
+// remnantPrompt is the walk-through a launched Chart Remnant runs (ADR 0434 point 2):
+// Zoro's Checkpoint walk-through over a landed Chart, with the same dry-run and
+// recommended exit.
+//
+//go:embed prompts/remnant.md
+var remnantTmpl string
+
+func remnantPrompt(remnantID, chartID string) string {
+	return fmt.Sprintf(remnantTmpl, remnantID, chartID)
 }
 
 // grillingPrompt is the interview workflow a Grilling defog bead's launched agent
@@ -331,20 +421,17 @@ func hasSourceLine(body string) bool {
 	return ok
 }
 
-// researchDocPointer is the prefix of the pointer line the research agent emits as
-// its final line ("Wrote docs/research/<slug>.md: <summary>") — the line Nami takes
-// as the close reason. Named once so the close guard and the prompt's emit line
-// (%[2]s) derive from the same string and can't drift (mirrors wayfinderMapFields).
-// Scope: this only keeps the guard and the emit line in lockstep; the prompt's
-// landing-convention prose hardcodes "docs/research/" separately, so editing this
-// moves the guard + emit line, not the landing path.
-const researchDocPointer = bd.ResearchedReason
+// researchDocPointer is the form of the pointer line the research agent emits as
+// its final line — the line Nami takes as the close reason. Named once so the
+// guard's error and the prompt's emit line (%[2]s) derive from the same string and
+// can't drift (mirrors wayfinderMapFields); bd.IsResearchedReason is the matcher.
+const researchDocPointer = bd.ResearchedReason + "<path>: <one-line summary of the finding>"
 
 // researchPrompt is the research workflow an AFK kind:research bead's agent runs
 // (spec §5.3: the prompt carries the workflow, embedded in-repo, not
 // the packaged skill). It reproduces the research skill's primary-sources discipline
-// and the repo's docs/research/ landing convention verbatim, tells
-// the agent to reuse an existing doc for this bead so crash-recovery converges, and
+// and the <docs-root>/docs/research/ landing convention (the focused context's
+// docs tree, else the root's) verbatim, tells the agent to reuse an existing doc for this bead so crash-recovery converges, and
 // hands the close back to Nami: the agent ends with the pointer line, Nami runs the
 // bd close. Pure — asserted through the Nami.Run seam test.
 //
@@ -374,7 +461,7 @@ var chartConflictTmpl string
 // completed reason is a decision, one closed with a skipped reason is not, and
 // any other reason is legacy and read as before (ADR 0399 §4).
 const (
-	completedDefogReasons = bd.AnsweredReason + ", " + bd.ResearchedReason + " or " + bd.PrototypedReason
+	completedDefogReasons = bd.AnsweredReason + ", " + bd.ResearchedReason + "<…>docs/research/<slug>.md or " + bd.PrototypedReason
 	skippedDefogReasons   = bd.ObsoleteReason + ", " + bd.SupersededReason + " or " + bd.WithdrawnReason
 )
 
@@ -417,8 +504,101 @@ func chartingPrompt(surveyID, chartID string) string {
 //go:embed prompts/speccing.md
 var speccingTmpl string
 
-func speccingPrompt(chartID string) string {
-	return fmt.Sprintf(speccingTmpl, chartID, wayfinderMapFields, completedDefogReasons, skippedDefogReasons)
+func speccingPrompt(chartID string) string { return speccingPromptWith(chartID, "") }
+
+// speccingPromptWith is speccingPrompt followed by remnant, the paragraph a landed
+// Chart's dropped or offshoot Remnant adds (remnantParagraph); "" leaves the prompt
+// unchanged.
+func speccingPromptWith(chartID, remnant string) string {
+	return fmt.Sprintf(speccingTmpl, chartID, wayfinderMapFields, completedDefogReasons, skippedDefogReasons) + remnant
+}
+
+// remnantParagraph tells the speccing session what a Chart's closed Remnant says is
+// absent (ADR 0434 point 4): its exit (rem's close reason), the Stranded: line, the
+// stranded beads and paths and the carried children. signalTitle names an offshoot's
+// Signal. Pure, "" for a Remnant that is not closed dropped or offshoot. A Remnant that
+// recorded the list as unknown carries no list: every decision closed after the last
+// Approval is absent.
+func remnantParagraph(rem bd.Bead, signalTitle string) string {
+	exit := rem.CloseReason
+	switch {
+	case exit == "dropped":
+	case strings.HasPrefix(exit, "offshoot:"):
+		if signalTitle != "" {
+			exit += " (" + signalTitle + ")"
+		}
+	default:
+		return ""
+	}
+	body := bd.ParseRemnantBody(rem.Description)
+	var b strings.Builder
+	b.WriteString("\n## What did not land\n\n")
+	fmt.Fprintf(&b, "This Chart landed at an earlier pin than its branch head, and its Remnant closed %s. The work stranded after the pin is absent from mainline and from your tree, so it is not a decision for this Spec.\n\n", exit)
+	if u := body.StrandedUnknown(); u != "" {
+		fmt.Fprintf(&b, "The Remnant could not read what was stranded (%s). Treat every decision closed after the last Approval as absent: do not synthesize it into the Spec.\n", u)
+		return b.String()
+	}
+	if l := body.StrandedLine(); l != "" {
+		b.WriteString(l + "\n")
+	}
+	for _, x := range body.StrandedBeads() {
+		b.WriteString("Stranded bead: " + x + "\n")
+	}
+	for _, x := range body.StrandedPaths() {
+		b.WriteString("Stranded path: " + x + "\n")
+	}
+	for _, c := range body.Children() {
+		b.WriteString("Child: " + c.Value + "\n")
+	}
+	b.WriteString("\nThe notes of those beads, and any Decisions-so-far line citing them, are not decisions for this Spec; skip them. Those paths are not on mainline, so do not ground the Spec in them.\n")
+	return b.String()
+}
+
+// respinParagraph is the paragraph of a respin Chart, rendered from the Remnant it is
+// caused-by (ADR 0434): the landed Chart's closed defog beads and Survey are the
+// session's own, and nothing is absent. Pure.
+func respinParagraph(landedID, landedTitle string) string {
+	var b strings.Builder
+	b.WriteString("\n## What landed before\n\n")
+	fmt.Fprintf(&b, "This Chart respins %q, which landed at an earlier pin than its branch head. The landed Chart is %s, and its title is the one this Chart shares. Read that Chart's closed defog beads and Survey as your own: they are decisions for this Spec. Nothing is absent.\n\n    bd show %s\n    bd dep list %s --direction=up --json     # the landed Chart's children\n", landedTitle, landedID, landedID, landedID)
+	return b.String()
+}
+
+// chartRemnantParagraph is the paragraph for chart's Remnant, "" when it has none. A
+// respin Chart caused-by a Remnant gets respinParagraph, followed by its own Remnant's
+// paragraph when it landed early itself.
+func chartRemnantParagraph(chart bd.Bead) (string, error) {
+	var out string
+	remID, ok, err := bd.CausedBy(chart.ID, contract.KindRemnant)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		landedID, ok, err := bd.RemnantLanded(remID)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			landed, err := bd.Show(landedID)
+			if err != nil {
+				return "", err
+			}
+			if landed.Kind == contract.KindChart {
+				out = respinParagraph(landed.ID, landed.Title)
+			}
+		}
+	}
+	rem, ok, err := bd.RemnantOf(chart.ID)
+	if err != nil || !ok {
+		return out, err
+	}
+	title := ""
+	if sig, ok := strings.CutPrefix(rem.CloseReason, "offshoot: "); ok {
+		if s, err := bd.Show(strings.Fields(sig + " ")[0]); err == nil {
+			title = s.Title
+		}
+	}
+	return out + remnantParagraph(rem, title), nil
 }
 
 // promoteOrStampPrompt is the AFK judge workflow reconcileChart dispatches over a
@@ -474,7 +654,7 @@ func chartTrailer(chartID string) string {
 // (ADR 0085), and records the carry. A carry error fails the reconcile, leaving
 // pred open for the next reconcile to retry.
 func carryOrdering(pred bd.Bead, succ string) error {
-	moved, skipped, err := carry(pred.ID, succ)
+	moved, skipped, err := bd.Carry(pred.ID, succ)
 	return eventlog.RecordCarry(pred, succ, moved, skipped, err)
 }
 
@@ -499,63 +679,54 @@ func specSuccessor(chart bd.Bead) bd.Successor {
 	}
 }
 
-// Seams over the bd/git legs reconcileChart and the chart-conflict arm drive, so
-// the drained-Chart→Spec flow (land → spawn → speccing session → close) is
-// testable with a fake harness and no live bd/git. These alias the real package funcs; the nami test
-// swaps them — the same package-level var seam loop.go uses for worktreeRun.
+// Seams over the git/forge/contexts/integrate legs reconcileChart and the
+// chart-conflict arm drive, so the drained-Chart→Spec flow (land → spawn →
+// speccing session → close) is testable with a fake harness and no live git.
+// These alias the real package funcs (effortRefs wraps the git read bd.RefsAcross); the nami test swaps them — the same package-level var seam loop.go uses for worktreeRun.
 var (
-	openChildren       = func(id string) (int, error) { return bd.OpenChildren(id, nil) }
-	landedBase         = git.LandedBase
-	spawnSignal        = bd.SpawnOffshootSignalIfAbsent
-	landedTip          = git.LandedTip
-	landingsOf         = bd.LandingsOf
-	closeBead          = bd.Close
-	spawnSuccessor     = bd.SpawnSuccessorIfAbsent
-	showBead           = bd.Show
-	runSession         = bd.RunSession
-	updateBody         = bd.Update
-	closeOnPublish     = bd.CloseOnPublish
-	spawnChildIfAbsent = bd.SpawnChildIfAbsent
-	branchHead         = git.Head
-	isAncestor         = git.IsAncestor
-	checkResolved      = git.Repo.CheckResolved
-	restoreResolved    = git.Repo.RestoreResolved
-	integrate          = integrateVerb
-	openBlockers       = bd.OpenBlockersOfKind
-	openAnyBlockers    = bd.OpenBlockers
-	openEscalation     = bd.OpenChartConflict
-	spawnChild         = bd.SpawnChild
-	hasEdge            = bd.HasEdge
-	edgesOnPublish     = bd.EdgesOnPublish
-	carry              = bd.Carry
-	initiativeOf       = bd.InitiativeOf
-	postLandClashes    = git.PostLandClashesAt
-	commitEmpty        = git.IsEmptyCommit
-	mergeShaOf         = bd.MergeShaOf
-	subtreeIDs         = bd.SubtreeIDs
-	cutBranch          = git.CutBranch
-	buildChildren      = bd.BuildChildren
-	repoDirOf          = contexts.RepoDirOf
-	forgeFindOpenMR    = forge.FindOpenMR
-	forgeCloseMR       = forge.CloseMR
-	fetchMainline      = git.Repo.FetchMainline
-	probeBase          = git.Repo.ResolveProbeBase
-	chartPatchID       = git.ChartPatchID
-	sequenceRules      = func(r git.Repo) ([]git.Rule, error) { return git.SequenceRules(r) }
-	verifyRenumber     = git.Repo.VerifyRenumber
-	approvedAtHead     = git.ApprovedAtHead
-	closedChildrenOf   = bd.ClosedChildrenOfKindBeads
-	openChildrenOf     = bd.OpenChildrenOfKindBeads
-	forgeProject       = func(r git.Repo) (forge.Project, error) { return git.SameHostProject(r, git.Repo.ForgeProject) }
+	landedBase = git.LandedBase
+	// effortRefs is the git read of effort branches the drain check hands bd, a git
+	// seam (not a bd one) so nami's tests run without a repo in the cwd.
+	effortRefs = func() (*git.EffortSet, error) {
+		refs, _, err := bd.RefsAcross()
+		return refs, err
+	}
+	landedTip     = git.LandedTip
+	branchHead    = git.Head
+	isAncestor    = git.IsAncestor
+	checkResolved = git.Repo.CheckResolved
+	// checkReplayResolved and seedCommit are the replay chart-conflict's check and its
+	// Remnant: trailer read, seams like checkResolved.
+	checkReplayResolved = git.Repo.CheckReplayResolved
+	// checkGateFailedResolved is the gate-failed chart-conflict's check: checkResolved with
+	// assertion 3 relaxed to Markdown paths (ADR 0443). The handler runs no gate.
+	checkGateFailedResolved = git.Repo.CheckGateFailedResolved
+	seedCommit              = git.Repo.NewestByTrailerKey
+	restoreResolved         = git.Repo.RestoreResolved
+	integrate               = integrateVerb
+	postLandClashes         = git.PostLandClashesAt
+	commitEmpty             = git.IsEmptyCommit
+	cutBranch               = git.CutBranch
+	repoDirOf               = contexts.RepoDirOf
+	forgeFindOpenMR         = forge.FindOpenMR
+	forgeCloseMR            = forge.CloseMR
+	fetchMainline           = git.Repo.FetchMainline
+	probeBase               = git.Repo.ResolveProbeBase
+	fetchPush               = func(r git.Repo) (string, error) { return r.FetchMainlineAt(git.LandStrategyPush) }
+	chartPatchID            = git.ChartPatchID
+	sequenceRules           = func(r git.Repo) ([]git.Rule, error) { return git.SequenceRules(r) }
+	verifyRenumber          = git.Repo.VerifyRenumber
+	approvedAtHead          = git.ApprovedAtHead
+	forgeProject            = func(r git.Repo) (forge.Project, error) { return git.SameHostProject(r, git.Repo.ForgeProject) }
 )
 
 // childTreeOfID is the child tree <cwd>/<dir> of the repo = container id, "" when
 // it names none (a no-context Workspace reads nothing about the Chart).
 func childTreeOfID(id string) (git.Repo, error) {
-	if contexts.RepoOfID(id, showBead) == "" {
+	if contexts.RepoOfID(id, bd.Show) == "" {
 		return "", nil
 	}
-	chart, err := showBead(id)
+	chart, err := bd.Show(id)
 	if err != nil {
 		return "", err
 	}
@@ -632,6 +803,14 @@ func integrateVerb(out io.Writer) int {
 // chart-conflict member (ADR 0011, ADR 0030) and closes obsolete. The post-land
 // steps run only once the "Chart: <id>" trailer is on mainline, after any
 // still-open Landing is closed landed: <sha>.
+//
+// It runs under the dispatched Chart's claim: every spawn and body write it makes (the Spec,
+// the Landings, the Approvals, the renumber Checkpoint and its Build) is serialized by
+// bd.UnderClaim(<the Chart>); the foreign-land hold Errand (through bd.HoldForeign), the
+// stale-pin offshoot Signal and the Rate limited: marker take the land lock instead
+// (ADR 0429, ADR 0450). A hand-run `mugicrew reconcile <chart>` holds no claim
+// and is outside that contract (ADR 0423 (mugicrew-hand-run-verbs-and-the-initiative-
+// ref-race…) §1); the code is unchanged for it.
 func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 	if chart.Description == contract.ChartPlaceholderBody {
 		return nil // un-charted gate: nothing to judge until the charting session writes the body (ADR 0021)
@@ -658,7 +837,7 @@ func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 	}
 	// The Chart never lands (ADR 0145): Jinbe's Landing does. The trailer on mainline
 	// is the landed fact; until then a drained, stamped Chart only spawns its Landing.
-	landings, err := landingsOf(chart.ID)
+	landings, err := bd.LandingsOf(chart.ID)
 	if err != nil {
 		return err
 	}
@@ -690,11 +869,17 @@ func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 			}
 			if hasLanding {
 				evBead = l
-				if err := FlagStalePin(l, chart, chartBranch(chart.ID), sha,
-					func(sha string) (string, bool) { return contexts.LandedTip(chart, sha, landedTip) },
-					func(ref string) (string, error) { return contexts.Head(chart, ref, branchHead) },
-					contexts.AncestorIn(contexts.RepoOf(chart), isAncestor), spawnSignal); err != nil {
-					return err
+				// the late re-run of Jinbe's filer: a nested Chart keeps its stale-pin Signal (ADR 0434)
+				if r != "" {
+					if err := FlagStalePin(l, chart, chartBranch(chart.ID), sha,
+						func(sha string) (string, bool) { return contexts.LandedTip(chart, sha, landedTip) },
+						func(ref string) (string, error) { return contexts.Head(chart, ref, branchHead) },
+						contexts.AncestorIn(contexts.RepoOf(chart), isAncestor),
+						func(origin, title, body string) (string, bool, error) {
+							return bd.SpawnOffshootSignalLocked(origin, title, body)
+						}); err != nil {
+						return err
+					}
 				}
 			}
 			err := closeLandedMR(evBead, chart.ID, r, nested) // before any bead closes, so a failure retries
@@ -710,9 +895,22 @@ func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 					return err
 				}
 			}
+			if r == "" { // after the mint, so the Renumber exists before the Remnant can be taken (ADR 0408 point 1)
+				if err := fileChartRemnant(chart, sha, l, hasLanding); err != nil {
+					return err
+				}
+			}
 		}
-		if err := bd.CloseLandings(landings, sha, closeBead); err != nil {
+		if err := bd.CloseLandings(landings, sha, bd.Close); err != nil {
 			return err
+		}
+		// A Remnant filed (or found) open this pass holds the Chart: the human's drop,
+		// offshoot or respin decision comes before the Spec (ADR 0434 point 1); the next
+		// tick's drained check keeps it.
+		if rem, ok, err := bd.RemnantOf(chart.ID); err != nil {
+			return err
+		} else if ok && rem.Open() {
+			return nil
 		}
 	} else {
 		for _, l := range landings {
@@ -720,34 +918,39 @@ func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 				return nil // its Landing is landing it
 			}
 		}
-		if held, err := openAnyBlockers(chart.ID); err != nil || len(held) > 0 {
+		if held, err := bd.OpenBlockers(chart.ID); err != nil || len(held) > 0 {
 			return err // any open blocker (a human's Errand, an offshoot Signal) freezes the Chart (ADR 0268)
 		}
 		return gateChart(chart)
 	}
 	succ := specSuccessor(chart)
-	if succ.Parent, err = initiativeOf(chart); err != nil {
+	succ.Serializer = bd.UnderClaim(chart.ID) // the dispatched Chart's claim serializes the Spec spawn
+	if succ.Parent, err = bd.InitiativeOf(chart); err != nil {
 		return err
 	}
-	specID, _, err := spawnSuccessor(chart.ID, succ)
+	specID, _, err := bd.SpawnSuccessorIfAbsent(chart.ID, succ)
 	if err != nil {
 		return err
 	}
-	spec, err := showBead(specID)
+	spec, err := bd.Show(specID)
 	if err != nil {
 		return err
 	}
 	if spec.Description == placeholderSpecBody {
 		// Body not yet authored: run the speccing session over the Chart. It writes
 		// the Spec body via `bd update` (speccing.md); on failure the Chart stays open.
-		inv, err := contract.NewInvocation(specID, contexts.Focus(speccingPrompt(chart.ID), chart))
+		remnant, err := chartRemnantParagraph(chart)
+		if err != nil {
+			return err
+		}
+		inv, err := contract.NewInvocation(specID, contexts.Focus(speccingPromptWith(chart.ID, remnant), chart))
 		if err != nil {
 			return err
 		}
 		if _, err := ctx.Harness().Run(ctx, inv); err != nil {
 			return err
 		}
-		if spec, err = showBead(specID); err != nil {
+		if spec, err = bd.Show(specID); err != nil {
 			return err
 		}
 	}
@@ -760,7 +963,7 @@ func reconcileChart(ctx contract.Ctx, chart bd.Bead) error {
 		if err := carryOrdering(chart, specID); err != nil {
 			return err
 		}
-		return closeOnPublish(ctx, chart.ID, bd.SpeccedReason+" "+specID, nil) // body authored: the Chart's terminal artifact exists, close it with the Spec's publish
+		return bd.CloseOnPublish(ctx, chart.ID, bd.SpeccedReason+" "+specID, nil) // body authored: the Chart's terminal artifact exists, close it with the Spec's publish
 	}
 	return nil
 }
@@ -785,6 +988,8 @@ func gateChart(chart bd.Bead) error {
 	var mainline string
 	if name == git.LandStrategyGitlab {
 		mainline, err = fetchMainline(repo)
+	} else if name == git.LandStrategyPush { // the remote's truth, helper-free
+		mainline, err = fetchPush(repo)
 	} else {
 		mainline, err = probeBase(repo)
 	}
@@ -792,25 +997,28 @@ func gateChart(chart bd.Bead) error {
 		return err
 	}
 	branch := chartBranch(chart.ID)
+	claim := bd.UnderClaim(chart.ID) // the dispatched Chart's claim serializes every spawn below
 	head, err := contexts.Head(chart, "refs/heads/"+branch, branchHead)
 	if err != nil {
 		return err
 	}
 	if contexts.AncestorIn(repo, isAncestor)(head, mainline) {
-		_, _, err = spawnChildIfAbsent(chart.ID, bd.Successor{
+		_, _, err = bd.SpawnChildIfAbsent(chart.ID, bd.Successor{
+			Serializer:  claim,
 			Kind:        contract.KindLanding,
 			Title:       chart.Title,
 			Description: git.CommitPin(head),
 		})
 		return err
 	}
-	closed, err := closedChildrenOf(chart.ID, contract.KindApproval)
+	closed, err := bd.ClosedChildrenOfKindBeads(chart.ID, contract.KindApproval)
 	if err != nil {
 		return err
 	}
 	if a := contexts.ApprovedAtHead(chart, closed, approvedAtHead, branch); a != nil {
 		pin, _ := git.ParseCommit(a.Description)
-		_, _, err = spawnChildIfAbsent(chart.ID, bd.Successor{
+		_, _, err = bd.SpawnChildIfAbsent(chart.ID, bd.Successor{
+			Serializer:  claim,
 			Kind:        contract.KindLanding,
 			Title:       chart.Title,
 			Description: git.CommitPin(pin),
@@ -818,14 +1026,14 @@ func gateChart(chart bd.Bead) error {
 		})
 		return err
 	}
-	open, err := openChildrenOf(chart.ID, contract.KindApproval)
+	open, err := bd.OpenChildrenOfKindBeads(chart.ID, contract.KindApproval)
 	if err != nil {
 		return err
 	}
 	var atHead *bd.Bead
 	for i, a := range open {
 		if got, ok := git.ParseCommit(a.Description); !ok || got != head {
-			if err := closeBead(a.ID, bd.ApprovalObsoletedReason); err != nil {
+			if err := bd.Close(a.ID, bd.ApprovalObsoletedReason); err != nil {
 				return err
 			}
 		} else {
@@ -837,7 +1045,8 @@ func gateChart(chart bd.Bead) error {
 		return err
 	}
 	if id == "" { // commits that cancel out: the net diff is empty, so nothing lands to approve
-		_, _, err = spawnChildIfAbsent(chart.ID, bd.Successor{
+		_, _, err = bd.SpawnChildIfAbsent(chart.ID, bd.Successor{
+			Serializer:  claim,
 			Kind:        contract.KindLanding,
 			Title:       chart.Title,
 			Description: git.CommitPin(head),
@@ -846,7 +1055,7 @@ func gateChart(chart bd.Bead) error {
 	}
 	body := chartApprovalBody(head, id)
 	if atHead != nil && bd.IsCarriedApproval(atHead.Description) { // a carry whose close a crash cut short: finish it
-		return closeBead(atHead.ID, bd.ApprovedReason)
+		return bd.Close(atHead.ID, bd.ApprovedReason)
 	}
 	// An Approval session already open at the head means the check ran for this head.
 	if old, ok := bd.NewestApproved(closed); ok && atHead == nil {
@@ -855,17 +1064,19 @@ func gateChart(chart bd.Bead) error {
 			return err
 		}
 		if carried != "" {
-			newID, _, err := spawnChildIfAbsent(chart.ID, bd.Successor{
-				Kind: contract.KindApproval, Title: chart.Title, Description: carried, CausedBy: old.ID,
+			newID, _, err := bd.SpawnChildIfAbsent(chart.ID, bd.Successor{
+				Serializer: claim,
+				Kind:       contract.KindApproval, Title: chart.Title, Description: carried, CausedBy: old.ID,
 			})
 			if err != nil {
 				return err
 			}
-			return closeBead(newID, bd.ApprovedReason)
+			return bd.Close(newID, bd.ApprovedReason)
 		}
 		body += "\n\n" + note
 	}
-	_, _, err = spawnChildIfAbsent(chart.ID, bd.Successor{
+	_, _, err = bd.SpawnChildIfAbsent(chart.ID, bd.Successor{
+		Serializer:  claim,
 		Kind:        contract.KindApproval,
 		Title:       chart.Title,
 		Description: body,
@@ -906,6 +1117,7 @@ func carryRenumber(repo git.Repo, mainline, head, patchID string, old bd.Bead) (
 // so an error leaves the Chart open and the re-run files no duplicate. Nami only
 // calls the mint: the Checkpoint routes to Jinbe from then on.
 func mintRenumber(chart bd.Bead, sha string) error {
+	claim := bd.UnderClaim(chart.ID)
 	merge, err := mergeBehindEmptyLand(chart, sha)
 	if err != nil {
 		return err
@@ -915,10 +1127,21 @@ func mintRenumber(chart bd.Bead, sha string) error {
 		return err
 	}
 	_, err = MintRenumber(chart, sha, clashes, RenumberSeams{
-		SpawnSuccessor: spawnSuccessor, CutBranch: cutBranch, BuildChildren: buildChildren,
-		SpawnBuild: spawnChildIfAbsent, InitiativeOf: initiativeOf, SubtreeIDs: subtreeIDs, CausedBy: bd.CausedBy,
+		SpawnSuccessor: UnderClaim(claim, bd.SpawnSuccessorIfAbsent),
+		CutBranch:      cutBranch, BuildChildren: bd.BuildChildren,
+		SpawnBuild:   UnderClaim(claim, bd.SpawnChildIfAbsent),
+		InitiativeOf: bd.InitiativeOf, SubtreeIDs: bd.SubtreeIDs, CausedBy: bd.CausedBy,
 	})
 	return err
+}
+
+// UnderClaim wraps a successor spawn so every spawn it makes is serialized by claim;
+// Jinbe binds the renumber seams through it so the container's claim serializes them too.
+func UnderClaim(claim bd.Serializer, spawn func(string, bd.Successor) (string, bool, error)) func(string, bd.Successor) (string, bool, error) {
+	return func(id string, s bd.Successor) (string, bool, error) {
+		s.Serializer = claim
+		return spawn(id, s)
+	}
 }
 
 // mergeBehindEmptyLand is the MR merge sha post-land clash detection diffs when sha, the
@@ -930,7 +1153,7 @@ func mergeBehindEmptyLand(chart bd.Bead, sha string) (string, error) {
 	if err != nil || !empty {
 		return "", err
 	}
-	merge, why, err := mergeShaOf(chart.ID)
+	merge, why, err := bd.MergeShaOf(chart.ID)
 	if err != nil {
 		return "", err
 	}
@@ -951,10 +1174,34 @@ const (
 	ConflictRequested = "requested"
 	// ConflictReplay is a respin's conflicting seed replay (Spec mc-d8xi1 D6): Base: is
 	// the mainline the respin was cut at, Tip: the stranded branch's old head, and
-	// Replay-from: the range start. It rebases nothing; Franky three-way merges the range
-	// and integrates the result as the respin's seed commit.
+	// Replay-from: the range start. It rebases nothing; Franky (a Checkpoint's, a
+	// conflict) or Nami (a Chart's, a chart-conflict) three-way merges the range and
+	// integrates the result as the respin's seed commit.
 	ConflictReplay = "replay"
+	// ConflictSweep is a respin Chart's last member after a Renumber Checkpoint landed
+	// moves (ADR 0408 §4): no rebase and no history rewrite, a sweep of the references
+	// to the moved numbers that the Chart's own files and beads still carry.
+	ConflictSweep = bd.ConflictSweepVariant
+	// ConflictGateFailed is a Chart Landing's failed land gate (ADR 0443): the composed
+	// commit failed the Workspace's gate, so the land was refused. Base: and Tip: pin the
+	// attempt; Nami resolves it by editing docs until the gate passes.
+	ConflictGateFailed = "gate-failed"
 )
+
+// GateFailedChartConflictTitle is the title of a Chart's gate-failed chart-conflict.
+func GateFailedChartConflictTitle(chartTitle string) string {
+	return chartTitle + " fails the land gate"
+}
+
+// GateFailedChartConflictBody is the body of a Chart Landing's gate-failed chart-conflict
+// (ADR 0443 (mugicrew-a-chart-s-local-land-is-gated…)): the branch, the Base: and Tip: pins
+// the gate saw, variant: gate-failed and the gate's rendered evidence (Exit:/Drv:, log, Repro:), in the line format the pin
+// parsers and BodyVariant read. Pure.
+func GateFailedChartConflictBody(chartID, base, tip, evidence string) string {
+	return `Chart-land gate failure (ADR 0443 (mugicrew-a-chart-s-local-land-is-gated…)). The composed squash of this Chart failed the land gate, so it did not land. It is resolved AFK by editing docs only until the gate passes; closing it re-drains the Chart and reconcileChart re-lands it.
+
+branch: ` + chartBranch(chartID) + "\n" + git.BasePin(base) + "\n" + git.TipPin(tip) + "\nvariant: " + ConflictGateFailed + "\n" + evidence
+}
 
 // ChartConflictBody is the payload the chart-conflict bead carries for its
 // resolve session (ADR 0011 §1, ADR 0030 §3): the branch, the mainline base SHA
@@ -1004,12 +1251,45 @@ func ReplayConflictTitle(landedTitle string) string {
 // (the landed squash's Tip: and the old branch head) onto Mainline.
 type ReplayRange struct{ Mainline, Tip, Head string }
 
-// ReplayConflictBody is the body of a respin's replay Conflict: the pins
+// ReplayConflictBody is the body of a Checkpoint respin's replay Conflict: the pins
 // (Base: mainline, Tip: old head), the Replay-from: range start, and the seed
 // commit's subject and trailers Franky stamps on its one commit. Pure.
 func ReplayConflictBody(remnantID, landedTitle string, r ReplayRange) string {
+	return replayBody("Franky", remnantID, landedTitle, r)
+}
+
+// ReplayChartConflictBody is the body of a Chart respin's replay chart-conflict: the
+// same body worded for Nami, with the respin Chart's branch: line. Pure.
+func ReplayChartConflictBody(remnantID, landedTitle, respinID string, r ReplayRange) string {
+	return "branch: " + chartBranch(respinID) + "\n" + replayBody("Nami", remnantID, landedTitle, r)
+}
+
+// SweepChartConflictTitle is the title of a respin Chart's sweep chart-conflict.
+func SweepChartConflictTitle(moves []string) string {
+	return "Sweep references to renumbered " + strings.Join(moves, ", ")
+}
+
+// SweepChartConflictBody is the body of a respin Chart's sweep chart-conflict: the
+// pins (Base: the cut mainline, Tip: the Chart's head when filed), crew doc
+// sequence-renumber.md step 5 over each move, scoped to the respin Chart's branch and
+// its own beads. Pure.
+func SweepChartConflictBody(chartID, base, tip string, moves []string) string {
+	var b strings.Builder
+	b.WriteString("variant: " + ConflictSweep + "\n")
+	b.WriteString("branch: " + chartBranch(chartID) + "\n" + git.BasePin(base) + "\n" + git.TipPin(tip) + "\n")
+	b.WriteString("A Renumber Checkpoint landed these moves on mainline, and the respin Chart's replayed and new work may still cite the old numbers. " +
+		"Read crew doc sequence-renumber.md and do step 5 (sweep stale references to each moved number) for each move:\n\n")
+	for _, m := range moves {
+		b.WriteString("Move: " + m + "\n")
+	}
+	b.WriteString("\nFile sweep: the files this branch changed (git diff --name-only <base> HEAD).\n")
+	b.WriteString("Bead sweep: Chart " + chartID + ", its defog beads and its member beads (bd children " + chartID + "); no other bead.\n")
+	return b.String()
+}
+
+func replayBody(resolver, remnantID, landedTitle string, r ReplayRange) string {
 	return "variant: " + ConflictReplay + "\n" +
-		"replay conflict: stranded work of " + landedTitle + " did not replay cleanly onto mainline; Franky resolves it into the respin's seed commit\n" +
+		"replay conflict: stranded work of " + landedTitle + " did not replay cleanly onto mainline; " + resolver + " resolves it into the respin's seed commit\n" +
 		git.BasePin(r.Mainline) + "\n" + git.TipPin(r.Head) + "\nReplay-from: " + r.Tip + "\n" +
 		"Seed-subject: " + ReplaySeedSubject(landedTitle) + "\n" +
 		seedTrailerLines(r, remnantID)
@@ -1066,6 +1346,41 @@ func chartConflictPins(b bd.Bead) (base, tip string, err error) {
 	return base, tip, nil
 }
 
+// checkChartConflict is the post-resolve check of a chart-conflict. A replay one first
+// needs the seed's Remnant: trailer on a commit past Base: (an empty cut, or an agent
+// that committed nothing, is not a resolve) and anchors the stray-path check on the
+// stranded range Replay-from..Tip.
+func checkChartConflict(repo git.Repo, b bd.Bead, base, tip, start string) error {
+	switch BodyVariant(b.Description) {
+	case ConflictSweep:
+		// the Chart's head has moved since the pin as its members integrated: the sweep
+		// may edit any path the Chart held when this session began
+		return checkResolved(repo, base, start)
+	case ConflictGateFailed:
+		return checkGateFailedResolved(repo, base, tip)
+	case ConflictReplay:
+	default:
+		return checkResolved(repo, base, tip)
+	}
+	seed, err := seedCommit(repo, base+"..HEAD", SeedTrailerKey)
+	if err != nil {
+		return err
+	}
+	if seed == "" {
+		return &git.ResolveCheckFailed{Assertion: 1, Reason: "no seed commit carrying the " + SeedTrailerKey + ": trailer on top of " + base}
+	}
+	from := ""
+	for _, line := range strings.Split(b.Description, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Replay-from:"); ok {
+			from = strings.TrimSpace(v)
+		}
+	}
+	if from == "" {
+		return fmt.Errorf("chart-conflict %s: replay body has no Replay-from: line", b.ID)
+	}
+	return checkReplayResolved(repo, base, tip, from)
+}
+
 // legacyBase greps the pre-Tip: body's lowercase "base: <sha>" line.
 func legacyBase(body string) string {
 	for _, line := range strings.Split(body, "\n") {
@@ -1104,10 +1419,18 @@ func holdRateLimited(b bd.Bead, err error, nested []any) error {
 	return nil
 }
 
-// writeMarker applies edit to b's current body, not the tick-start copy. A failed read or
-// write only warns: the next tick logs again and retries.
+// writeMarker applies edit to b's current body, not the tick-start copy, under the land
+// lock: b is the Landing or the Chart, whose body is a multi-writer container body because
+// Jinbe's Landing writes its Anchor: pin, so the Chart's claim does not serialize it. The
+// lock is taken here, after the git and forge work has returned, and nami wraps it itself
+// since it cannot import Jinbe (ADR 0429 (mugicrew-a-guard-or-body-two-held-claims-write-
+// takes-the-land-lock) §2). A failed lock, read or write only warns: the next tick logs
+// again and retries.
 func writeMarker(b bd.Bead, edit func(body string) string) {
-	if err := bd.EditBody(showBead, updateBody, b.ID, edit); err != nil {
+	err := bd.WithLandLock(func(land bd.Serializer) error {
+		return bd.EditBodyUnder(b.ID, edit, land)
+	})
+	if err != nil {
 		slog.Warn("land.dedup_write_failed", append(eventlog.BeadAttrs(b), "err", err)...)
 	}
 }
@@ -1128,6 +1451,19 @@ func closeLandedMR(evBead bd.Bead, chartID string, r git.Repo, nested []any) err
 	return nil
 }
 
+// fileChartRemnant is the late re-run of Jinbe's Remnant filer for a Workspace Chart the
+// reconcile finds landed at an earlier pin with no open Landing to file it: one Remnant
+// collecting what is left, and nothing when Jinbe already filed (a repeat call is idempotent).
+func fileChartRemnant(chart bd.Bead, sha string, landing bd.Bead, hasLanding bool) error {
+	return strand.File(chart, chartBranch(chart.ID), sha, landing, hasLanding, bd.UnderClaim(chart.ID), strand.FileSeams{
+		LandedTip:  func(sha string) (string, bool) { return contexts.LandedTip(chart, sha, landedTip) },
+		Head:       func(ref string) (string, error) { return contexts.Head(chart, ref, branchHead) },
+		IsAncestor: contexts.AncestorIn(contexts.RepoOf(chart), isAncestor),
+		Kept:       strand.KeptLiner(func(ref string) (string, error) { return branchHead(ref) }),
+		IsHold:     func(string) bool { return false }, // a Chart writes no Errand: line
+	})
+}
+
 // StalePinTitle is the title of the stranded-commits Signal FlagStalePin files for cp.
 func StalePinTitle(cp bd.Bead) string {
 	return cp.Title + ": commits after the landed Tip: are not on mainline"
@@ -1140,9 +1476,15 @@ func StalePinTitle(cp bd.Bead) string {
 // any other head-read error is returned so the Landing stays open and retries. A
 // landed Tip: that is not an ancestor of the head means the branch was rewritten after
 // the pin, so tip..head would list every rebased commit as lost: the body points at
-// git range-diff instead (Spec FR 39).
+// git range-diff instead (Spec FR 39). Only a nested Chart or Checkpoint reaches it now: a
+// Workspace Chart's strand is the Remnant's (ADR 0434).
 func FlagStalePin(l, cp bd.Bead, branch, sha string, landedTip func(string) (string, bool),
 	head func(string) (string, error), isAncestor func(a, b string) bool, signal func(origin, title, body string) (string, bool, error)) error {
+	if cp.Kind == contract.KindChart { // a Chart with a Remnant, in any status, never earns this Signal (ADR 0434)
+		if _, ok, err := bd.RemnantOf(cp.ID); err != nil || ok {
+			return err
+		}
+	}
 	tip, ok := landedTip(sha)
 	if !ok {
 		return nil
@@ -1164,4 +1506,14 @@ func FlagStalePin(l, cp bd.Bead, branch, sha string, landedTip func(string) (str
 	}
 	_, _, err = signal(l.ID, StalePinTitle(cp), body)
 	return err
+}
+
+// openChildren counts the Chart's open children with an explicit effort-ref set,
+// so bd never falls back to its own live git read.
+func openChildren(id string) (int, error) {
+	efforts, err := effortRefs()
+	if err != nil {
+		return 0, err
+	}
+	return bd.OpenChildren(id, efforts)
 }

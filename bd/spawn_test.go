@@ -199,3 +199,124 @@ func TestSpawnFailedSourceReadCreatesNothing(t *testing.T) {
 		t.Error("a successor was created despite the failed read")
 	}
 }
+
+func TestCreateDraftAndRaiseDraftCarryTheirFieldsAtBdsDefaultPriority(t *testing.T) {
+	f := bdtest.New(t,
+		bdtest.Claimed(bd.Bead{ID: "t-sig", Kind: contract.KindSignal, Status: "open", Priority: 0}),
+		bd.Bead{ID: "t-cp", Kind: contract.KindCheckpoint, Status: "open", Container: true},
+		bdtest.Claimed(bd.Bead{ID: "t-err", Kind: contract.KindErrand, Status: "open", Priority: 0}))
+	s := bd.Successor{Kind: contract.KindPivot, Title: "p", Description: "d", DraftedBy: "t-sig", Parent: "t-cp",
+		Metadata: `{"raise_merges":["x"]}`, Serializer: bd.UnderClaim("t-sig")}
+	reroute, err := bd.CreateDraft("t-sig", s, "discovered-from:t-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := f.Bead(reroute)
+	if b.Status != "deferred" || b.Parent != "t-cp" || b.Priority != 2 || !b.HasLabel("drafted-by:t-sig") || !b.HasLabel("kind:pivot") || string(b.Metadata["raise_merges"]) != `["x"]` {
+		t.Errorf("reroute draft = %+v", b)
+	}
+	if got, want := edgeTypes(t, f, reroute), []string{"caused-by:t-sig", "discovered-from:t-err", "parent-child:t-cp"}; !slices.Equal(got, want) {
+		t.Errorf("reroute edges = %v, want %v", got, want)
+	}
+	s.DraftedBy, s.Serializer = "t-err", bd.UnderClaim("t-err")
+	raise, err := bd.CreateRaiseDraft(s, "discovered-from:t-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := f.Bead(raise); b.Priority != 2 || b.Parent != "t-cp" || !b.HasLabel("drafted-by:t-err") || string(b.Metadata["raise_merges"]) != `["x"]` {
+		t.Errorf("raise draft = %+v", b)
+	}
+	if got, want := edgeTypes(t, f, raise), []string{"discovered-from:t-err", "parent-child:t-cp"}; !slices.Equal(got, want) {
+		t.Errorf("raise edges = %v, want %v", got, want)
+	}
+}
+
+func TestDraftCreatesAreRefusedWithoutTheClaim(t *testing.T) {
+	ft := &fakeT{TB: t}
+	bdtest.New(ft, bd.Bead{ID: "t-sig", Kind: contract.KindSignal, Status: "open"})
+	s := bd.Successor{Kind: contract.KindPivot, Title: "p", DraftedBy: "t-sig", Serializer: bd.UnderClaim("t-sig")}
+	if _, err := bd.CreateDraft("t-sig", s); err == nil || !ft.failed {
+		t.Errorf("unclaimed CreateDraft = %v, failed %v; want a refusal", err, ft.failed)
+	}
+}
+
+func TestSpawnChildSerializerRefusesUnheldAndNilCreates(t *testing.T) {
+	ft := &fakeT{TB: t}
+	bdtest.New(ft, bd.Bead{ID: "t-cp", Kind: contract.KindCheckpoint, Status: "open", Container: true})
+	if _, err := bd.SpawnChild("t-cp", bd.Successor{Kind: contract.KindGrilling, Title: "g", Serializer: bd.UnderClaim("t-cp")}); err == nil || !ft.failed {
+		t.Errorf("unheld SpawnChild = %v, failed %v; want a refusal", err, ft.failed)
+	}
+	f := bdtest.New(t, bd.Bead{ID: "t-cp", Kind: contract.KindCheckpoint, Status: "open", Container: true})
+	id, err := bd.SpawnChild("t-cp", bd.Successor{Kind: contract.KindGrilling, Title: "g"})
+	if err != nil || f.Bead(id).Parent != "t-cp" {
+		t.Errorf("nil-Serializer SpawnChild = %q, %v, %+v", id, err, f.Bead(id))
+	}
+}
+
+func TestOffshootSignalLaysDiscoveredFromAndInitiativeParent(t *testing.T) {
+	f := bdtest.New(t,
+		bdtest.Claimed(bd.Bead{ID: "t-chart", Kind: contract.KindChart, Status: "open", Parent: "t-init", Container: true}),
+		bd.Bead{ID: "t-init", Kind: contract.KindInitiative, Status: "open", Container: true})
+	id, made, err := bd.SpawnOffshootSignalIfAbsent("t-chart", "Lost", "body")
+	if err != nil || !made {
+		t.Fatalf("SpawnOffshootSignalIfAbsent = %q, %v, %v", id, made, err)
+	}
+	if b := f.Bead(id); b.Status != "open" || b.Parent != "t-init" || !b.HasLabel("kind:signal") {
+		t.Errorf("offshoot = %+v", b)
+	}
+	if got, want := edgeTypes(t, f, id), []string{"discovered-from:t-chart", "parent-child:t-init"}; !slices.Equal(got, want) {
+		t.Errorf("edges = %v, want %v", got, want)
+	}
+	ft := &fakeT{TB: t}
+	bdtest.New(ft, bd.Bead{ID: "t-c2", Kind: contract.KindChart, Status: "open"})
+	if _, err := bd.CreateLoopOffshootUnder("t-c2", "x", "b", bd.UnderClaim("t-c2")); err == nil || !ft.failed {
+		t.Errorf("unheld serialized offshoot = %v, failed %v; want a refusal", err, ft.failed)
+	}
+}
+
+// A blocked sweep chart-conflict beside an open one is allowed; an unblocked chart-conflict
+// swallows a second, and a new one filed past a blocked sweep unblocks only after it.
+func TestSpawnChildIfAbsentKeepsOneUnblockedChartConflictPerChart(t *testing.T) {
+	sweepBody := "variant: " + bd.ConflictSweepVariant
+	f := bdtest.New(t,
+		bdtest.Claimed(bd.Bead{ID: "t-chart", Kind: contract.KindChart, Status: "open", Container: true}),
+		bd.Bead{ID: "t-replay", Kind: contract.KindChartConflict, Status: "open", Parent: "t-chart", Description: "variant: replay"},
+		bd.Bead{ID: "t-sweep", Kind: contract.KindChartConflict, Status: "open", Parent: "t-chart", Description: sweepBody})
+	if err := f.AddEdge("t-sweep", "t-replay", "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	spawn := func() (string, bool) {
+		id, made, err := bd.SpawnChildIfAbsent("t-chart", bd.Successor{Kind: contract.KindChartConflict, Title: "rebase", Description: "variant: rebase-conflict", Serializer: bd.UnderClaim("t-chart")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, made
+	}
+	if id, made := spawn(); made || id != "t-replay" {
+		t.Fatalf("an open replay chart-conflict did not swallow a second: %q made %v", id, made)
+	}
+	if err := f.Close([]string{"t-replay"}, "resolved", false); err != nil {
+		t.Fatal(err)
+	}
+	// the sweep is now unblocked, so it is the one open chart-conflict
+	if id, made := spawn(); made || id != "t-sweep" {
+		t.Fatalf("an unblocked sweep did not swallow a second: %q made %v", id, made)
+	}
+}
+
+func TestSpawnChildIfAbsentFilesPastABlockedSweepAndBlocksItOnTheNewOne(t *testing.T) {
+	f := bdtest.New(t,
+		bdtest.Claimed(bd.Bead{ID: "t-chart", Kind: contract.KindChart, Status: "open", Container: true}),
+		bd.Bead{ID: "t-member", Kind: contract.KindBuild, Status: "open", Parent: "t-chart"},
+		bd.Bead{ID: "t-sweep", Kind: contract.KindChartConflict, Status: "open", Parent: "t-chart", Description: "variant: " + bd.ConflictSweepVariant})
+	if err := f.AddEdge("t-sweep", "t-member", "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	id, made, err := bd.SpawnChildIfAbsent("t-chart", bd.Successor{Kind: contract.KindChartConflict, Title: "rebase", Description: "variant: rebase-conflict", Serializer: bd.UnderClaim("t-chart")})
+	if err != nil || !made {
+		t.Fatalf("spawn past a blocked sweep = %q, %v, %v", id, made, err)
+	}
+	if got := edgeTypes(t, f, "t-sweep"); !slices.Contains(got, "blocks:"+id) {
+		t.Errorf("the blocked sweep does not wait on the new chart-conflict: %v", got)
+	}
+}

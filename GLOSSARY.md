@@ -169,8 +169,9 @@ _Avoid_: tail pane, live view
 
 **Forge**:
 The remote hosting service for a Workspace's repo, such as GitLab. It is the
-source of truth for mainline when a Workspace is remote-truth. Only the
-`gitlab` land strategy talks to one (ADR 0147).
+source of truth for mainline under the `gitlab` land strategy, which drives it
+through its API. The `push` land strategy reaches a remote only through git and
+needs no Forge (ADR 0147, ADR 0456).
 _Avoid_: host, remote service, PR system
 
 **Merge Request**:
@@ -194,11 +195,15 @@ _Avoid_: tab action, per-tab key
 
 **Land strategy**:
 The Workspace's choice of how a Landing puts a commit on mainline, set by the
-layered config key `land_strategy` (`local` | `gitlab`, default `local`). `local`
-rebases, squashes and fast-forwards local mainline; `gitlab` opens a Merge Request,
+layered config key `land_strategy` (`local` | `push` | `gitlab`, default `local`).
+`local` rebases, squashes and fast-forwards local mainline, and touches no remote;
+`push` composes and gates like `local`, then lands by a plain push of the squash to
+the remote's main and fast-forwards local mainline only after the remote accepts
+(ADR 0456); `gitlab` opens a Merge Request,
 returns pending, and mirrors the MR's state into the Landing (ADR 0185, ADR
-0189). An unusable value is an
-error, never a silent fallback to `local` (ADR 0147).
+0189). `push` and `gitlab` are the **remote-truth** strategies: the remote's main
+is mainline's source of truth and local mainline is never ahead of it. An unusable
+value is an error, never a silent fallback to `local` (ADR 0147).
 _Avoid_: merge strategy, land mode
 
 ## Crewmates
@@ -297,16 +302,16 @@ session on demand, never fetched from the Workspace or an installed skill
 (ADR 0086). _Avoid:_ skills, context docs, `.agents/docs`.
 
 **Actionable:** the section that opens the Ideate, Defog and Execute tabs: the
-tab's HITL sessions waiting on you, then its takeable frontier (the items you could
+tab's HITL sessions waiting on you and, after them in the same band, its Dead sessions (ADR 0439), then its takeable frontier (the items you could
 start from that tab now; on Execute that includes every open, unblocked Errand, wherever
 it sits), then its paused band: leaves carrying their own paused:* label that are
 otherwise ready (not blocked, Live, waiting, launching or exited), HITL and AFK alike
 (on Execute, every open Checkpoint member; AFK beads join only this band); on every tab it lists every
 own-paused, otherwise-ready bead whose home tab is that tab (ADR 0183), whatever container it sits under; each tab's
 own container kind joins it when own-paused, open and unblocked: Ideate's P0–P2 Initiatives
-(as ADR 0180's combined row; a P3 or P4 one is Actionable only while its cut session waits, ADR 0314), Defog's Charts and Execute's Checkpoints (as their
+(as ADR 0180's combined row; a P3 or P4 one is Actionable only while its cut session waits or is dead, ADR 0314, ADR 0439), Defog's Charts and Execute's Checkpoints (as their
 section rows); beads paused only by an ancestor stay out. On Defog, a listed stamped Chart's
-review grillings join the queue like any listed Chart's leaves. A live session the agent is
+review grillings join the queue like any listed Chart's leaves, and so does a listed Chart's Approval (HITL or awaiting un-draft; Execute lists none of a Chart's). A live session the agent is
 working is not Actionable (ADR 0179). _Avoid:_ ready, queue, todo.
 
 **Live:** the section directly below Actionable on the Ideate, Defog and Execute
@@ -399,9 +404,11 @@ keeps for other senders).
   the world is true). A land's own Forge state is Jinbe's, not Brook's (ADR 0188). Not
   the out-of-band channel ADR 0003 ruled out. See ADR 0115, ADR 0222.
 - **Robin** — explain the Workspace read-only from cited sources and, with a
-  human's yes, draft Signals and Initiatives from what a conversation finds; owns `discussion`.
-  Never writes a repo file; a service query that could write runs only on the
-  human's yes. See ADR 0191, ADR 0193, ADR 0194.
+  human's yes, draft Signals and Initiatives from what a conversation finds and
+  reject, duplicate, merge, adopt and edit (title, body, priority) eligible Signals
+  (open, no `drafted-by` label) from a numbered list the human said yes to; owns
+  `discussion`. Never writes a repo file; a service query that could write runs
+  only on the human's yes. See ADR 0191, ADR 0193, ADR 0194, ADR 0435.
 - **Chopper** — the crew's doctor (not `mugicrew doctor`, see **doctor**): keep the bead graph healthy and valid; recovers a
   bead stranded by a dead effort, only on a human's command (deterministic code, no
   session), and diagnoses and repairs a broken bead with a human in a **Checkup**.
@@ -423,14 +430,19 @@ keeps for other senders).
   (a `file://` path on an off-machine mount or a credentialed remotesapi), kept current by a
   push, not by `bd backup` or `bd sync`. Doctor warns when none is configured or the oldest
   unpushed commit is over 24 h old. Setup, recurrence and the restore drill are in
-  install.md's Backup section. See ADR 0367, ADR 0368, ADR 0369, ADR 0370, ADR 0384.
+  install.md's Backup section. See ADR 0367, ADR 0368, ADR 0369, ADR 0370, ADR 0384, ADR 0455.
   _Avoid:_ bd backup (a different, local copy), sync.
 - **backup remote** — the Dolt remote with the fixed name `backup` on the graph's database,
   added once per clone; its absence means no off-machine backup is configured. See ADR 0367.
 - **mugicrew backup push** — the verb that performs one push of the graph's `main` to the
-  backup remote. Never forces, never starts the sql-server, lock-guarded, a no-op with
-  nothing unpushed; records `backup.pushed` or `backup.failed`. The loop runs it hourly.
-  See ADR 0370.
+  backup remote, authenticating with the credential `backup.env` holds at that moment.
+  Forces only when a human passes `--force`, never starts the sql-server, lock-guarded, a
+  no-op with nothing unpushed; records `backup.pushed` or `backup.failed`. The loop runs
+  it hourly. See ADR 0370, ADR 0455.
+- **backup relay** — the per-clone local copy of the graph's `main` that every backup push
+  passes through, so the push authenticates outside the sql-server. The verb builds it and
+  rebuilds it when missing; deleting it loses nothing. See ADR 0455.
+  _Avoid:_ "mirror", "cache", "staging".
 
 ## Bead kinds
 
@@ -472,6 +484,14 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     Checkpoint) files a pivot and/or Critique on that **host**, or merges
     evidence into an open pivot on the same FR, and spawns no successor — see
     **Reroute** (ADR 0322).
+    **Loose triage** (a Signal with no parent, outside Require Initiatives) lists
+    the open Initiatives that have a Done when and may **adopt** the Signal into one
+    on the human's explicit yes, after REROUTE and INITIATIVE are settled; it then
+    runs `mugicrew triage member` to place the Signal in the Phases or park it, as
+    member triage does (ADR 0431, amending ADR 0255).
+    Adoption at triage on every path (Loose Signal, Require Initiatives, the
+    Adoption offer of an offshoot, and a move out of an Initiative) is followed by
+    `mugicrew triage member`.
   - _Notes:_ Filed by any external actor — a human _or_ a system
     (`system-alert`); the ontology models only the intake, never the source (so
     an external monitor is in scope; it is not Chopper) (ADR 0126). May
@@ -545,8 +565,9 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   - _Owner:_ Nami
   - _Structure:_ leaf
   - _Operations:_ resolve (investigate) → close, contributing to the Chart's
-    defog. Closes: `Wrote docs/research/<slug>.md: <summary>` (completed, by Go
-    from the agent's last line); `obsolete: <decider id>`; `superseded: <new id>`;
+    defog. Closes: `Wrote <path>: <summary>`, <path> being `docs/research/<slug>.md` or
+    `<context dir>/docs/research/<slug>.md` (completed, by Go from the agent's
+    last line); `obsolete: <decider id>`; `superseded: <new id>`;
     `withdrawn`; `cancelled: <initiative>`, by the same doors as a Grilling.
   - _Notes:_ One of the "Fog" defog beads. Born `discovered-from` the bead whose work raised it (the Survey, the grilling being resolved, the prototype, the chart-conflict, the Forge Review or the Approval), written in the same create; Nami's promote-or-stamp on a drained Chart is the exception, its drafter being the Chart, already its parent (ADR 0401 (mugicrew-a-landing-s-follow-up-is-born-discovered-from-it) §1).
 - **Prototype** — a defog bead resolved by a high-fidelity prototype that
@@ -723,7 +744,8 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   - _Carried:_ a **carried Approval** is one Go writes, closed approved at birth, when the
     head differs from the last approved one only by a renumber of the branch's own numbered
     files. It succeeds the Approval it carries, and its authority is that of its **origin**,
-    the first Approval up that chain that was not carried (ADR 0397, ADR 0398).
+    the first Approval up that chain that was not carried (ADR 0397, ADR 0398; ADR 0436
+    for a number one file leaves and another keeps).
     _Avoid:_ auto-approved (that names an AFK session's stamp), skipped Approval.
 - **Decision Packet** — the written case for approving a Checkpoint, kept on its
   Approval and carried into its land commit (and, for a remote-truth Workspace,
@@ -772,11 +794,17 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     pre-review or requested one carries no provenance edge.
 - **Chart-conflict** — the Chart-land counterpart of Conflict: a collision that
   stops a Chart's Landing from landing the Chart branch, or a human's request to
-  rebase the Chart branch onto mainline. One kind, three **variants**: a
+  rebase the Chart branch onto mainline. One kind, four **variants**: a
   textual **rebase-conflict**, an **number-clash** (the Chart adds a numbered
-  file whose number mainline already has; legacy token `adr-number-clash`), or a
+  file whose number mainline already has; legacy token `adr-number-clash`), a
+  **gate-failed** (under the local land strategy the Chart's composed commit
+  fails the land gate; resolving it edits docs only, never code, and its
+  post-resolve check lets a stray Markdown path pass) (ADR 0443), or a
   human-filed **requested** rebase (ADR 0262); its CLI door (`mugicrew rebase`)
-  refuses a crewmate session, as for a Conflict.
+  refuses a crewmate session, as for a Conflict. A respin Chart adds two more:
+  **replay** (the stranded work conflicts with mainline; resolving it writes the
+  seed) and **sweep** (references to numbers a Renumber Checkpoint moved, swept
+  last) (ADR 0434).
   - _Owner:_ Nami
   - _Structure:_ leaf (member of the Chart)
   - _Operations:_ Jinbe's Landing files it on the Chart carrying the branch, the **target base commit
@@ -789,8 +817,9 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     judgment call it **escalates**: a grilling bead on the Chart blocks the
     chart-conflict until the human answers, then the AFK writer applies the
     answer.
-  - _Notes:_ See ADR 0011, ADR 0030, ADR 0219, ADR 0079, ADR 0080, ADR 0261, ADR 0262, ADR 0400. At most
-    one is open per Chart, whatever its variant; Landing supersedes an unclaimed
+  - _Notes:_ See ADR 0011, ADR 0030, ADR 0219, ADR 0079, ADR 0080, ADR 0261, ADR 0262, ADR 0400, ADR 0434. At most
+    one unblocked one is open per Chart, whatever its variant (a respin Chart's
+    sweep waits, blocked, behind its replay); Landing supersedes an unclaimed
     requested one (ADR 0261). One the Chart's Landing raises is born discovered-from
     that Landing (ADR 0401); a requested one carries no provenance edge. It closes
     `resolved: <summary>`, `superseded: <title>`, `moot: …`, `withdrawn` or
@@ -853,23 +882,30 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     never reopened. Agents never file one. See ADR 0047, ADR 0048, ADR 0049,
     ADR 0208.
 - **Remnant** — the in-flight work that a Forge merge left off mainline when it
-  landed a Checkpoint at an earlier approved pin. It is also the HITL bead that asks
-  the human which exit to take: drop, offshoot or respin.
-  - _Owner:_ Zoro
-  - _Structure:_ leaf (one per landed Checkpoint; discovered-from the Landing,
-    `related` to the landed Checkpoint)
-  - _Notes:_ See ADR 0402, ADR 0407, ADR 0409.
+  landed a Checkpoint or a Chart at an earlier approved pin. It is also the HITL
+  bead that asks the human which exit to take: drop, offshoot or respin.
+  - _Owner:_ Zoro for a landed Checkpoint, Nami for a landed Chart
+  - _Structure:_ leaf, one per landed container, discovered-from the Landing. A
+    Checkpoint's is unparented and `related` to the landed Checkpoint. A Chart's is
+    a child of the landed Chart, which stays open and unspecced while it is open.
+  - _Notes:_ Drop and offshoot release a landed Chart to spec without the stranded
+    work; respin closes it `respun: <respin Chart>`. See ADR 0402, ADR 0407,
+    ADR 0409, ADR 0434.
   _Avoid:_ Split, Recovery.
-- **Respin** — the Remnant exit that cuts a new Checkpoint for the landed
-  Checkpoint's Spec from fresh mainline, seeded with the stranded work. It is also
-  that new Checkpoint.
-  - _Structure:_ container (kind:checkpoint), caused by its Remnant, with no new
-    Spec; in the landed Checkpoint's Initiative while that is unclosed
-  - _Notes:_ It goes through the full Review and Approval, because nothing it
-    replays was approved onto mainline. See ADR 0407.
+- **Respin** — the Remnant exit that cuts a new container from fresh mainline,
+  seeded with the stranded work. It is also that new container: a **respin
+  Checkpoint** for the landed Checkpoint's Spec, or a **respin Chart** that takes
+  over from the landed Chart and writes its one Spec.
+  - _Structure:_ container of the landed container's kind, caused by its Remnant,
+    in the landed container's Initiative while that is unclosed. A respin
+    Checkpoint has no new Spec. A respin Chart has no Survey, keeps the landed
+    Chart's title and body, and is what the landed Chart `supersedes`.
+  - _Notes:_ A respin Checkpoint goes through the full Review and Approval, and a
+    respin Chart through its own Approval, because nothing it replays was approved
+    onto mainline. See ADR 0407, ADR 0434.
   _Avoid:_ rollback successor, re-cut.
-- **Renumber Checkpoint** — a Spec-less Checkpoint filed on the landed container's
-  reconcile pass (Jinbe for a Checkpoint, Nami for a Chart), owned by Jinbe, when a landed
+- **Renumber Checkpoint** — a Spec-less Checkpoint filed when the landed container's
+  land is seen (by Jinbe, with Nami's reconcile as a Chart's fallback), owned by Jinbe, when a landed
   gitlab container is the later side of a numbered-file clash (two Forge merges
   gave two files the same ADR or sequence number).
   - _Owner:_ Jinbe
@@ -885,13 +921,15 @@ Each kind records a short **description** (top line), then as sub-bullets: its
 - **Landing** — one bead per attempt to land a container's branch on mainline,
   pinned (`Commit: <sha>`) to the base it will land. Its outcomes: _landed_
   closes it `landed: <sha>`; _conflict_ closes it `obsolete: conflict` and files
-  the container's conflict bead; _pending_ leaves it open; _branch advanced_
+  the container's conflict bead; _pending_ leaves it open (an unmerged Merge
+  Request, or a push land whose remote gave no answer); _branch advanced_
   closes it `obsolete: branch advanced without landing`;
-  _build failed_ closes it `obsolete: build failed` and files a Critique on the
-  Checkpoint; _pipeline failed_ closes it `obsolete: pipeline failed` and files
+  _build failed_ closes it `obsolete: build failed` and files a Critique on a
+  Checkpoint, or a gate-failed chart-conflict on a Chart; _pipeline failed_ closes it `obsolete: pipeline failed` and files
   a Critique on a Checkpoint, or a hold Errand on a Chart; _merge request
   closed_ closes it `obsolete: merge request closed` and holds the container on
-  an Errand.
+  an Errand; _push refused_ closes it `obsolete: push refused` and holds the
+  container on an Errand (ADR 0456).
   _Avoid:_ the act of landing, which is **Land**.
   - _Structure:_ leaf (member of a Checkpoint or a Chart; at most one open per
     container); AFK, Mechanical, no session
@@ -1002,12 +1040,13 @@ when the URL is unknown).
     "runbook"/"playbook", "TODO", "manual".
 - **Hold Errand** — an Errand Go files to block a container or Rollback until a
   Forge or mainline condition clears (a closed or trailerless merge request, a
-  failed pipeline, a foreign land), found again by a whole fact line such as
-  `Closed MR: !N`. Its Checks probe through `mugicrew probe` (ADR 0336). It
+  failed pipeline, a foreign land, a refused push), found again by a whole fact
+  line such as `Closed MR: !N` or `Push refused: <remote>`. Its Checks probe through `mugicrew probe` (ADR 0336). It
   joins its container's Initiative like any Errand (ADR 0352).
   Its closure outcomes are `completed` (the guide, after the human's yes),
   `cleared: <key line>` and `obsolete: …` (Go's hold clearing step, for the
-  variants it reads) and `withdrawn…` (as Errand). A foreign land (`Foreign:`)
+  variants it reads) and `withdrawn…` (as Errand). A foreign land (`Foreign:`),
+  a refused push (`Push refused:`)
   and every Chart `Pipeline:` hold are guide-only for clearing, but Go still
   closes them `obsolete:` when the bead they block is closed (ADR 0393, ADR 0396).
   It is born open, not as a Draft, because Go files it with no session to
@@ -1022,32 +1061,43 @@ when the URL is unknown).
   _Avoid:_ "foreign hold" for the foreign-land Errand (that term names a
   checked-out effort branch), "blocker".
 - **Latch** — a bead that blocks other work until a fact in the outside world
-  is true; today, a Jira ticket reaching a done status, or a GitLab MR being merged.
+  is true. It watches one of three built-in facts: a Jira ticket reaching a done
+  status, a GitLab MR being merged, or an MR's landed commit being deployed to a
+  named GitLab environment (_deploy-reach_). There is no script watch.
   - _Owner:_ Brook
   - _Structure:_ leaf, free-standing like an Errand (never a Chart child,
     Checkpoint member, Spec child or Initiative member). Placed only by the
     `blocks` edges it holds; it may block any bead but an
     Initiative (ADR 0348).
   - _Operations:_ filed by a human or a session (as a Draft) through one verb,
-    at most one open per watched item; re-checked unattended by the loop on an
+    at most one open per watched item and condition (one MR may hold a merged
+    Latch and a deploy-reach Latch per environment); re-checked unattended by the loop on an
     interval, no session; closes `completed` once its fact holds, `orphaned`
     when nothing open waits on it, or `withdrawn` by a human, and never
-    reopens. A watched MR closed unmerged or missing pauses it _unmet_;
-    repeated failed reads, including a gone Jira ticket, pause it _failing_.
+    reopens. It pauses _unmet_ when its fact can never hold: the watched MR is closed
+    unmerged or missing, the watched environment is gone, or a merged MR's
+    landed commit can't be named; the pause also writes one `unmet:<case>` label
+    (`mr`, `environment`, `landed-commit`) that the TUI's pause line reads to print
+    only that case's words and fix, then the Watches value. Repeated failed reads,
+    including a gone Jira ticket, pause it _failing_.
   - _Notes:_ Carry makes an open Latch also block a blocked bead's
-    successor; a Latch whose blocked beads are all closed closes itself. See ADR 0222 (a-jira-latch-is-one-per-key…), ADR 0223 (an-orphaned-latch-closes…), ADR 0389 (a-latch-whose-mr-is-closed-or-missing…). _Avoid:_ gate (the
+    successor; a Latch whose blocked beads are all closed closes itself. See ADR 0222 (a-jira-latch-is-one-per-key…), ADR 0223 (an-orphaned-latch-closes…), ADR 0389 (a-latch-whose-mr-is-closed-or-missing…), ADR 0432 (a-latchs-watches-line…), ADR 0433 (a-deploy-reach-latch-on-an-mr-merged-with-no-squash…). _Avoid:_ gate (the
     Survey's name; "gate" stays informal for land and review gates), fence,
     external.
 - **Discussion** — one human-started session with Robin, in which she
-  explains the Workspace and, with the human's yes, drafts Signals and Initiatives, as a bead.
+  explains the Workspace and, with the human's yes, drafts Signals and Initiatives
+  and fixes eligible Signals, as a bead.
   - _Owner:_ Robin
   - _Structure:_ leaf, free-standing and off the spine, like an Errand: never a
     member of a Chart, Checkpoint or Initiative.
   - _Operations:_ only a human launches, resumes or drops one; the loop never
     does. Robin closes it `completed` when the human says they are finished; a drop
-    closes it `dropped`. Each Signal
-    or Initiative she drafts is an offshoot (`discovered-from`) of it. A retrospective keeps
-    its title: "Retrospective <target title>", not "Discussion <time>".
+    closes it `dropped`. On the human's yes to a numbered list she rejects,
+    duplicates, merges, adopts and edits eligible Signals (ADR 0435); a drop does not
+    undo them, and the closing notes list each one. Each Signal
+    or Initiative she drafts is an offshoot (`discovered-from`) of it. Robin keeps any title
+    the human typed, and a retrospective's "Retrospective <target title>"; she
+    renames only a bead still titled "Discussion <time>".
   - _Notes:_ See ADR 0194. _Avoid:_ chat, conversation, Robin session (for the
     bead).
 - **Retrospective** — a Discussion Robin runs on a finished **target** (a Signal,
@@ -1083,9 +1133,10 @@ when the URL is unknown).
     no branch and no land, since each member Checkpoint lands on its own
   - _Operations:_ **membership** covers the whole chain: a member Signal's
     successors join the Initiative as each is born. **Adoption**: a human pulls
-    an existing chain in by its unclosed head; its closed predecessors stay
-    where they are, as lineage. Moving a chain between Initiatives is a release,
-    then an adoption. **Phases** enter one at a time, each as one or more
+    an existing chain in by its unclosed head, or Robin does on the human's yes
+    to an adopt row (ADR 0435); its closed predecessors stay
+    where they are, as lineage. Moving a chain between Initiatives is one
+    adoption, which replaces any prior Initiative. **Phases** enter one at a time, each as one or more
     member Signals (one per touched repo context, at most one per context)
     (ADR 0252); the next is cut only once the Initiative is **drained** (no
     unclosed member), against the **Done when** finish line written at its
@@ -1108,6 +1159,9 @@ when the URL is unknown).
     and the replaced one is cancelled.
     A **parked member** is a later-phase Signal closed with a `later:` reason
     and kept under the Initiative; it never holds the drain (ADR 0255).
+    Triage may adopt a Signal into an open Initiative on every path (loose,
+    Require Initiatives, Adoption offer, move); each adoption is followed by
+    `mugicrew triage member`, which places or parks it (ADR 0431).
   - _Lifecycle:_ derived, first match wins: **closed** → **drained** (no
     unclosed member, Drafts included) → **under way**. A drained Initiative
     waits for the human: done (closed for good) or a next phase.
@@ -1379,7 +1433,9 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   (ADR 0066). _Avoid:_ calling a session done because the agent said so, or
   because it detached.
 - **Waiting (HITL session)** — the session's agent has ended its turn, or is
-  asking a question or permission, and the human hasn't replied yet. Only a
+  asking a question or permission, and the human hasn't replied yet. A turn
+  that ended with background work still pending is not Waiting until that work
+  finishes or a grace period runs out (ADR 0447). Only a
   reply clears it; looking at the session does not. Done takes precedence over
   it (ADR 0099); in the TUI an armed Auto-exit and Closing do too, as Done
   does. _Avoid:_ "idle" (a quiet pane is not necessarily waiting) and
@@ -1406,6 +1462,15 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   effort's tree once the human has released its claim and lifted its pause. It
   still holds its branch. It is never resumed. The human drops it when the next
   launch on that bead finds it; the effort branch is kept (ADR 0041, ADR 0105).
+- **Dead session** — a bead's HITL session that ended without finishing and
+  now needs the human: an _exited_ detached session, or a _gone_ one, which is
+  an in_progress HITL leaf or Initiative with no session, not being launched,
+  claimed by this device's actor or by nobody, and not of a kind that rests
+  claimed (Surgery, Errand, Discussion, Checkup). Resume or drop ends an exited
+  one; only recover ends a gone one. It is never Waiting (HITL session), which
+  needs an alive session.
+  _Avoid:_ "dead" for an AFK effort's liveness verdict when a session is
+  meant, "orphaned" (a worktree or an AFK claim), "stranded".
 - **Orphaned claim** — an AFK bead's claim (`in_progress`) that no live host
   holds: no dispatcher holds it, no process carries it, and no process runs
   inside its tree. It takes no AFK pool slot, and only the human's recover
@@ -1452,7 +1517,8 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   Checkpoint; a run-now re-run that integrates or the human lifts it, ADR
   0248), _unmet_ (Brook wrote it on a Latch whose watched MR is closed
   unmerged or missing; a human unpause, or a run-now that reads the MR open
-  or merged, lifts it, ADR 0389), _profile_ (its kind
+  or merged, lifts it, ADR 0389; the pause writes an `unmet:<case>` label naming which
+  unmet case hit, and the lift removes it; the check never reads it), _profile_ (its kind
   resolves to an unrunnable Agent Profile; the loop paused it before any claim
   and lifts it once the profile runs again), _checkup_ (Chopper's fence on a
   Checkup's target while the Checkup is open; the session lifts it last, and
@@ -1519,7 +1585,8 @@ born already **cut**; Review/Critique/Approval beads are spawned on demand.
   Landing, the MR sub-state, forge review, retrying) ride beside it, never in it
   (ADR 0198, ADR 0226, ADR 0230, ADR 0320). _Avoid:_ branch-state, branch-state chip, status.
 - **Chart status word** — an open Chart's one status word for where it is on its
-  way to a Spec, derived by a waterfall (first match wins): speccing, landed,
+  way to a Spec, derived by a waterfall (first match wins): speccing, remnant
+  (landed at an earlier pin, its Remnant still open), landed,
   land failed, landing, conflict, blocked on <Kind>, failing/paused,
   charting/survey due, in defog session/your turn, defogging/defog queued, fog
   blocked on <Kind>, drafts pending, integrate due, judging, judge due, landing

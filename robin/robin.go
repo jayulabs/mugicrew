@@ -15,6 +15,7 @@ package robin
 import (
 	_ "embed"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
@@ -62,8 +63,30 @@ var discussionTmpl string
 
 // discussionPrompt is Robin's procedure over one discussion bead (Spec D11).
 // Pure — asserted through the Launch seam test.
-func discussionPrompt(id string) string {
-	return fmt.Sprintf(discussionTmpl, id, contract.DraftInstruction(id))
+func discussionPrompt(id string, retitle bool) string {
+	return fmt.Sprintf(discussionTmpl, id, contract.DraftInstruction(id), doneStep(id, retitle))
+}
+
+// timestampTitle is a Discussion's unnamed title in its entirety: "Discussion "
+// then YYYY-MM-DD HH:MM. A title the human typed in exactly this form counts as
+// unnamed and is renamed (accepted).
+var timestampTitle = regexp.MustCompile(`^Discussion \d{4}-\d{2}-\d{2} \d{2}:\d{2}$`)
+
+// doneStep is the Done paragraph: the timestamp title is renamed to the topic;
+// any other title (a typed one, a Retrospective's) is kept, notes only.
+func doneStep(id string, retitle bool) string {
+	if retitle {
+		return fmt.Sprintf(`Only when the human says they are finished: retitle and note your bead, then
+close it.
+
+    bd update %[1]s --title "<the topic>" --notes "<short summary, incl. the Signals and Initiatives drafted and the changes made to Signals>"
+    bd close %[1]s --reason completed`, id)
+	}
+	return fmt.Sprintf(`Only when the human says they are finished: note your bead, then close it. Keep
+the bead's title: it is not the Discussion timestamp title, so never pass --title.
+
+    bd update %[1]s --notes "<short summary, incl. the Signals and Initiatives drafted and the changes made to Signals>"
+    bd close %[1]s --reason completed`, id)
 }
 
 // retrospectiveTmpl is the retrospective section placed before the
@@ -73,25 +96,23 @@ func discussionPrompt(id string) string {
 //go:embed prompts/retrospective.md
 var retrospectiveTmpl string
 
-// showBead is the body-read seam, swapped in tests.
-var showBead = bd.Show
-
 // launchPrompt reads the bead body: no Target: line is the plain discussion
 // prompt; Target: with a Spine: line is the framing in front of it. Target:
 // without a Spine:, or a failed read, is a loud error, never a fallback. A
 // quoted "> Target:" never starts a line with the key, so it never matches.
 func launchPrompt(id string) (string, error) {
-	b, err := showBead(id)
+	b, err := bd.Show(id)
 	if err != nil {
 		return "", fmt.Errorf("robin.Launch: read %s: %w", id, err)
 	}
+	retitle := timestampTitle.MatchString(b.Title)
 	if _, ok := git.ParseLine(b.Description, "Target:"); !ok {
-		return withLayout(discussionPrompt(id)), nil
+		return withLayout(discussionPrompt(id, retitle)), nil
 	}
 	if spine, _ := git.ParseLine(b.Description, "Spine:"); strings.TrimSpace(spine) == "" {
 		return "", fmt.Errorf("robin.Launch: retrospective %s has a Target: line but no Spine: line", id)
 	}
-	return withLayout(retrospectiveTmpl + "\n" + discussionPrompt(id)), nil
+	return withLayout(retrospectiveTmpl + "\n" + discussionPrompt(id, retitle)), nil
 }
 
 // withLayout appends the Workspace layout to a rendered prompt, or returns it

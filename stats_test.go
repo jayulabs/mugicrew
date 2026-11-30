@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/contract"
 )
 
 // stubStatsLog points the stats verb at a temp events.jsonl holding lines.
@@ -28,15 +30,15 @@ func stubStatsLog(t *testing.T, lines ...string) {
 	old := statsLog
 	t.Cleanup(func() { statsLog = old })
 	statsLog = func() (string, error) { return p, nil }
-	stubLineage(t, bd.NewLineage(nil))
+	bdtest.New(t)
 }
 
-// stubLineage points the stats verb's bd lineage read at l.
-func stubLineage(t *testing.T, l *bd.Lineage) {
-	t.Helper()
-	old := statsLineage
-	t.Cleanup(func() { statsLineage = old })
-	statsLineage = func() (*bd.Lineage, error) { return l, nil }
+// statsKid is a seeded bead under parent: the parent-child edge a stats scope walks.
+func statsKid(id, parent string) bd.Bead { return bd.Bead{ID: id, Parent: parent, Status: "open"} }
+
+// statsSpineBead is a seeded bead of kind, created n seconds after the epoch.
+func statsSpineBead(id, kind string, n int64) bd.Bead {
+	return bd.Bead{ID: id, Status: "open", Kind: contract.Kind(kind), Labels: []string{"kind:" + kind}, Created: time.Unix(n, 0)}
 }
 
 // endEv is one end event line; extra is raw JSON attrs appended to the record.
@@ -82,10 +84,7 @@ func TestStatsChartScopeAndRetries(t *testing.T) {
 		endEv(now, "session.ended", "ws-other", "", cost1),
 		`not json`,
 	)
-	stubLineage(t, bd.NewLineage([][]string{
-		{"e", "ws-ch.1", "ws-ch", "parent-child"},
-		{"e", "ws-ch.1.1", "ws-ch.1", "parent-child"},
-	}))
+	bdtest.New(t, statsKid("ws-ch.1", "ws-ch"), statsKid("ws-ch.1.1", "ws-ch.1"))
 	got := runStatsJSON(t, "ws-ch")
 	if len(got.Rows) != 3 || got.Rows[0]["key"] != "ws-ch.1" || got.Rows[1]["key"] != "ws-ch" || got.Rows[2]["key"] != "ws-ch.1.1" {
 		t.Fatalf("rows = %v, want ws-ch.1 (costliest), ws-ch, then the counted grandchild", got.Rows)
@@ -289,7 +288,7 @@ func TestStatsByWithScopeAndSince(t *testing.T) {
 		endEv(now.Add(-100*time.Hour), "session.ended", "ws-ch.1", "ws-ch", cost1), // outside --since
 		endEv(now, "session.ended", "ws-other", "", cost1),                         // outside scope
 	)
-	stubLineage(t, bd.NewLineage([][]string{{"e", "ws-ch.1", "ws-ch", "parent-child"}}))
+	bdtest.New(t, statsKid("ws-ch.1", "ws-ch"))
 	got := runStatsJSON(t, "ws-ch", "--since", "72h", "--by", "model")
 	if len(got.Rows) != 1 || got.Rows[0]["key"] != "claude-opus" || got.Rows[0]["cost_usd"] != 1.5 || got.Total["sessions"] != 1.0 {
 		t.Errorf("rows = %v total = %v", got.Rows, got.Total)
@@ -360,21 +359,31 @@ func TestStatsLineageSeam(t *testing.T) {
 		t.Errorf("unknown bead total = %v, want itself summed", got.Total)
 	}
 	// A failed bd read exits 1 with bd's error, no fallback to the log.
-	old := statsLineage
-	t.Cleanup(func() { statsLineage = old })
-	statsLineage = func() (*bd.Lineage, error) { return nil, errors.New("bd: boom") }
+	f := bdtest.New(t)
+	f.FailOn("Skeleton", "*", errors.New("bd: boom"))
 	if err := runStats([]string{"mc-gone"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "bd: boom") {
 		t.Errorf("bd failure err = %v, want bd's error", err)
 	}
 	// No bead means no bd call.
-	statsLineage = func() (*bd.Lineage, error) { t.Fatal("lineage read with no bead"); return nil, nil }
+	before := len(f.Calls())
 	if got := runStatsJSON(t); got.Total["sessions"] != 1.0 {
 		t.Errorf("whole-log total = %v", got.Total)
 	}
+	if got := f.Calls(); len(got) != before {
+		t.Errorf("no bead must not read bd: %v", got[before:])
+	}
+}
+
+// spineBeads seeds the spine sig -> ch (with ch.1) -> sp -> cp, cp waiting on pv, plus extra.
+func spineBeads(t *testing.T, extra ...bd.Bead) *bdtest.Fake {
+	t.Helper()
+	ch, sp, cp := statsSpineBead("ch", "chart", 2), statsSpineBead("sp", "spec", 3), statsSpineBead("cp", "checkpoint", 4)
+	ch.CausedBy, sp.CausedBy, cp.CausedBy, cp.BlockedBy = "sig", "ch", "sp", []string{"pv"}
+	return bdtest.New(t, append([]bd.Bead{statsSpineBead("sig", "signal", 1), ch, sp, cp, statsSpineBead("pv", "pivot", 5), statsKid("ch.1", "ch")}, extra...)...)
 }
 
 // spineFixture: sig -> ch (with ch.1) -> sp -> cp (no sessions); cp has a pivot pv.
-func spineFixture(t *testing.T) {
+func spineFixture(t *testing.T) *bdtest.Fake {
 	now := time.Now()
 	stubStatsLog(t,
 		endEv(now, "session.ended", "sig", "", cost1),
@@ -383,12 +392,7 @@ func spineFixture(t *testing.T) {
 		endEv(now, "session.ended", "pv", "", cost1),
 		endEv(now, "session.ended", "other", "", cost1),
 	)
-	stubLineage(t, bd.NewLineage([][]string{
-		{"b", "sig", "kind:signal", "1"}, {"b", "ch", "kind:chart", "2"}, {"b", "sp", "kind:spec", "3"},
-		{"b", "cp", "kind:checkpoint", "4"}, {"b", "pv", "kind:pivot", "5"},
-		{"e", "ch", "sig", "caused-by"}, {"e", "sp", "ch", "caused-by"}, {"e", "cp", "sp", "caused-by"},
-		{"e", "ch.1", "ch", "parent-child"}, {"e", "cp", "pv", "blocks"},
-	}))
+	return spineBeads(t)
 }
 
 func TestStatsSpine(t *testing.T) {
@@ -418,13 +422,9 @@ func TestStatsSpine(t *testing.T) {
 func TestStatsSpineRerouted(t *testing.T) {
 	spineFixture(t)
 	stubStatsLog(t, endEv(time.Now(), "session.ended", "rr", "", cost1), endEv(time.Now(), "session.ended", "pv", "", cost1))
-	stubLineage(t, bd.NewLineage([][]string{
-		{"b", "sig", "kind:signal", "1"}, {"b", "ch", "kind:chart", "2"}, {"b", "sp", "kind:spec", "3"},
-		{"b", "cp", "kind:checkpoint", "4"}, {"b", "pv", "kind:pivot", "5"}, {"b", "rr", "kind:signal", "0"},
-		{"b", "cr", "kind:critique", "6"},
-		{"e", "ch", "sig", "caused-by"}, {"e", "sp", "ch", "caused-by"}, {"e", "cp", "sp", "caused-by"}, {"e", "cp", "pv", "blocks"},
-		{"e", "cr", "cp", "parent-child"}, {"e", "cr", "rr", "caused-by"},
-	}))
+	cr := statsSpineBead("cr", "critique", 6)
+	cr.Parent, cr.CausedBy = "cp", "rr"
+	spineBeads(t, statsSpineBead("rr", "signal", 0), cr)
 	for _, from := range []string{"rr", "cr", "sp"} {
 		got := runStatsJSON(t, from, "--spine")
 		var keys []any
@@ -446,7 +446,7 @@ func TestStatsSpineBy(t *testing.T) {
 }
 
 func TestStatsSpineErrors(t *testing.T) {
-	spineFixture(t)
+	f := spineFixture(t)
 	for _, argv := range [][]string{{"--spine"}, {"gone", "--spine"}} {
 		err := runStats(argv, &bytes.Buffer{})
 		var ec exitCode
@@ -457,13 +457,16 @@ func TestStatsSpineErrors(t *testing.T) {
 	if err := runStats([]string{"gone", "--spine"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "gone is not on a spine") {
 		t.Errorf("err = %v", err)
 	}
-	statsLineage = func() (*bd.Lineage, error) { return nil, errors.New("bd down") }
+	f.FailOn("Skeleton", "*", errors.New("bd down"))
 	if err := runStats([]string{"sp"}, &bytes.Buffer{}); err == nil || errors.As(err, new(exitCode)) {
 		t.Errorf("bd failure err = %v, want plain (exit 1)", err)
 	}
-	statsLineage = func() (*bd.Lineage, error) { t.Fatal("no bead must not read bd"); return nil, nil }
+	before := len(f.Calls())
 	if err := runStats(nil, &bytes.Buffer{}); err != nil {
 		t.Error(err)
+	}
+	if got := len(f.Calls()); got != before {
+		t.Errorf("no bead must not read bd: %v", f.Calls()[before:])
 	}
 }
 

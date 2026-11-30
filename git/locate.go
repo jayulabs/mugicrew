@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // The read-only primitives the triage locate verb composes (ADR 0322). Each takes the
@@ -19,9 +20,34 @@ func (r Repo) TrailerOn(ref, trailer string) (sha string, ok bool, err error) {
 // FetchTracking fetches the Forge's mainline into refs/remotes/<remote>/<main> and
 // returns that ref's name. It never moves local main and takes no land lock.
 func (r Repo) FetchTracking(remote string) (string, error) {
+	return r.fetchTracking(remote, LandStrategyGitlab)
+}
+
+// FetchTrackingPush is FetchTracking under land_strategy=push: helper-free with
+// prompts disabled, so no glab call. A remote that gives no answer is *RemoteNoAnswer.
+func (r Repo) FetchTrackingPush(remote string) (string, error) {
+	return r.fetchTracking(remote, LandStrategyPush)
+}
+
+// fetchTracking is FetchTracking under a land strategy: gitlab injects glab's
+// credential helper, any other strategy runs helper-free with prompts disabled.
+// A remote that gives no answer (git exit 128) is *RemoteNoAnswer.
+func (r Repo) fetchTracking(remote, strategy string) (string, error) {
+	return r.fetchTrackingWithin(remote, strategy, fetchDeadline)
+}
+
+// fetchTrackingWithin is fetchTracking killed at deadline rather than fetchDeadline.
+func (r Repo) fetchTrackingWithin(remote, strategy string, deadline time.Duration) (string, error) {
 	tracking := "refs/remotes/" + remote + "/" + r.mainline()
-	if _, err := r.runForge(remote, "fetch", "--quiet", remote, "+refs/heads/"+r.mainline()+":"+tracking); err != nil {
-		return "", err
+	refspec := "+refs/heads/" + r.mainline() + ":" + tracking
+	if strategy == LandStrategyGitlab { // unchanged from before push: no deadline, no no-answer wrap
+		if _, err := r.runForge(remote, "fetch", "--quiet", remote, refspec); err != nil {
+			return "", err
+		}
+		return tracking, nil
+	}
+	if _, err := r.runWithin(deadline, helperFreeEnv, "fetch", "--quiet", remote, refspec); err != nil {
+		return "", noAnswer(remote, err)
 	}
 	return tracking, nil
 }

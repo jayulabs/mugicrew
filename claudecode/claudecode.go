@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"jayulabs.org/mugicrew/claudeenv"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/crewdocs"
 	"jayulabs.org/mugicrew/eventlog"
@@ -83,11 +84,11 @@ func (b *Backend) Run(_ contract.Ctx, inv contract.Invocation) (contract.Result,
 		inv.SessionID = contract.NewSessionID()
 	}
 	cmd := execCommand("claude", b.runArgs(inv)...)
-	if len(b.Env) > 0 { // on top of the inherited env: exec keeps a duplicate key's last value
-		cmd.Env = os.Environ()
-		for k, v := range b.Env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
+	// The launcher's environment minus its agent-session CLAUDE* variables, then
+	// the profile env on top: exec keeps a duplicate key's last value.
+	cmd.Env = claudeenv.Scrub(os.Environ())
+	for k, v := range b.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // a loop's Ctrl-C drains; it must not kill the session (ADR 0050)
 	// Own the stderr capture (the stdlib only keeps it on a non-zero exit), bounded
@@ -191,7 +192,7 @@ func (w *tailWriter) Write(p []byte) (int, error) {
 //
 // LaunchCommand returns the agent command a human runs in their own terminal
 // (spec §5.3): `claude "<prompt>" --session-id <uuid> [--model X] [--name <bead>]
-// --add-dir <crewdocs> --settings <waiting hooks>`, with the profile Env, default manual permissions, TTY supplied by the human's
+// --settings <HITL settings>`, with the profile Env, default manual permissions, TTY supplied by the human's
 // shell. The session id
 // is pre-assigned (and returned) so the TUI can record it (research §4). The
 // prompt carries the workflow. It returns — it does not exec, write bd, or
@@ -205,27 +206,33 @@ func (b *Backend) LaunchCommand(inv contract.Invocation) (contract.LaunchCommand
 	if inv.BeadID != "" {
 		argv = append(argv, "--name", inv.BeadID)
 	}
-	dir, err := crewDocsDir()
+	settings, err := hitlSettings()
 	if err != nil {
 		return nil, err
 	}
-	hooks, err := waitingHooks()
-	if err != nil {
-		return nil, err
-	}
-	argv = append(argv, "--add-dir", dir, "--settings", hooks)
+	argv = append(argv, "--settings", settings)
 	if inv.ReadOnly {
 		argv = append(argv, "--disallowedTools", "Edit,Write,NotebookEdit")
 	}
 	return contract.AgentCommand{Argv: argv, SessionID: id, Env: b.Env}, nil
 }
 
-// waitingHooks is the --settings JSON HITL launch and resume pass (ADR 0099,
-// Spec D5): one sync command hook per waiting edge, each running this binary's
-// hidden hitl-hook, which finds its pane from hitl-run's env var, so no bead id
-// rides here. Claude Code merges it with the user's and Workspace's hooks and no
-// file is written; a policy that silences hooks just means never waiting.
-func waitingHooks() (string, error) {
+// hitlSettings is the --settings JSON HITL launch and resume pass (ADR 0099,
+// Spec D5), built here once so the two can't drift. It carries one sync command
+// hook per waiting edge, each running this binary's hidden hitl-hook, which
+// finds its pane from hitl-run's env var, so no bead id rides here. It also
+// carries the Crew doc grant, a permissions.allow Read rule on the crewdocs/
+// parent, so a manual-mode human isn't asked to approve each Crew doc Read. A
+// rule replaced --add-dir because, since Claude Code 2.1.x, --add-dir raises a
+// per-session directory-trust dialog; a rule is not a working directory and
+// names only a path, so it stays content-blind. Claude Code merges it with the
+// user's and Workspace's hooks and permissions and no file is written; a policy
+// that silences hooks just means never waiting.
+func hitlSettings() (string, error) {
+	grant, err := crewDocsRead()
+	if err != nil {
+		return "", err
+	}
 	exe, err := selfexe.Path()
 	if err != nil {
 		return "", fmt.Errorf("hitl-hook path: %w", err)
@@ -246,30 +253,34 @@ func waitingHooks() (string, error) {
 	for _, ev := range []string{"Stop", "StopFailure", "PermissionRequest", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure"} {
 		hooks[ev] = []matcher{{Hooks: cmd}}
 	}
+	type permissions struct {
+		Allow []string `json:"allow"`
+	}
 	js, err := json.Marshal(struct {
 		DisableAllHooks bool                 `json:"disableAllHooks"`
 		Hooks           map[string][]matcher `json:"hooks"`
-	}{false, hooks})
+		Permissions     permissions          `json:"permissions"`
+	}{false, hooks, permissions{[]string{grant}}})
 	return string(js), err
 }
 
-// crewDocsDir is the --add-dir HITL launch and resume pass so a manual-mode
-// human isn't asked to approve each Crew doc Read (Spec D5). It names
-// the crewdocs/ parent, not this build's <hash> leaf: probed (claude -p
-// --permission-mode default) — the parent suppresses the prompt for
-// reads in its hash subdirs, so a session resumed after the loop moved onto a
-// newer build still reads its original hash dir. It is a launch flag, not
-// session state, hence resume passes it again. Only a path; content-blind.
-func crewDocsDir() (string, error) {
+// crewDocsRead is the permission rule granting Read on Crew docs (Spec D5). It
+// names the crewdocs/ parent, not this build's <hash> leaf: probed (claude -p
+// --permission-mode default) — the parent covers reads in its hash subdirs, so
+// a session resumed after the loop moved onto a newer build still reads its
+// original hash dir. Read only, matching the crewmate preamble; the // prefix
+// is Claude Code's absolute-path form. It rides in the --settings launch flag,
+// so resume passes it again.
+func crewDocsRead() (string, error) {
 	d, err := crewdocs.Dir()
 	if err != nil {
 		return "", fmt.Errorf("crew docs: %w", err)
 	}
-	return filepath.Dir(d), nil
+	return "Read(/" + filepath.Dir(d) + "/**)", nil
 }
 
-// ResumeCommand returns `claude --resume <uuid> [--model X] --add-dir <crewdocs>
-// --settings <waiting hooks>`, with the profile Env, for an
+// ResumeCommand returns `claude --resume <uuid> [--model X]
+// --settings <HITL settings>`, with the profile Env, for an
 // exited session (ADR 0039 §1): the caller runs it in the session's kept
 // worktree through hitl-run. It errors when the transcript is gone — claude prunes ~/.claude/projects/*/
 // <uuid>.jsonl after about 30 days (§3) — so the path knowledge stays here.
@@ -280,11 +291,7 @@ func (b *Backend) ResumeCommand(sessionID string, readOnly bool) (contract.Agent
 	if _, err := transcript(sessionID); err != nil {
 		return contract.AgentCommand{}, err
 	}
-	dir, err := crewDocsDir()
-	if err != nil {
-		return contract.AgentCommand{}, err
-	}
-	hooks, err := waitingHooks()
+	settings, err := hitlSettings()
 	if err != nil {
 		return contract.AgentCommand{}, err
 	}
@@ -292,7 +299,7 @@ func (b *Backend) ResumeCommand(sessionID string, readOnly bool) (contract.Agent
 	if b.Model != "" { // --model binds only the session it launched, so resume passes it again
 		argv = append(argv, "--model", b.Model)
 	}
-	argv = append(argv, "--add-dir", dir, "--settings", hooks)
+	argv = append(argv, "--settings", settings)
 	if readOnly { // a resumed discussion stays read-only, as at launch (ADR 0191)
 		argv = append(argv, "--disallowedTools", "Edit,Write,NotebookEdit")
 	}

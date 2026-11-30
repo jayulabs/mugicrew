@@ -4,18 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 )
 
-// The rule points of ADR 0397's renumber-only check, as a reject names them.
+// The rule points of ADR 0397's renumber-only check, as a reject names them;
+// PointSplit is ADR 0436's, for a split number's token that resolves to no one file.
 const (
 	PointPair     = "pair"
 	PointReplay   = "replay"
 	PointCompare  = "compare"
 	PointOwnLines = "own-lines"
 	PointSweep    = "sweep"
+	PointSplit    = "split"
 )
 
 // Renamed is one numbered file the new head carries under a new number: its
@@ -41,8 +44,8 @@ func rejectRenumber(point, file, format string, a ...any) RenumberVerdict {
 }
 
 // VerifyRenumber judges whether newHead is oldPin, the approved squash, replayed
-// onto a new base modulo its own renumber (ADR 0397 points 1–6): the check both the
-// Jinbe and Nami hooks call. Each side's base is merge-base(mainline, tip). The
+// onto a new base modulo its own renumber (ADR 0397 points 1–6, amended for a split
+// number by ADR 0436): the check both the Jinbe and Nami hooks call. Each side's base is merge-base(mainline, tip). The
 // replay needs git >= 2.40 (merge-tree --write-tree with --merge-base, like
 // Revert's). Every git failure is an error, so the caller retries next tick.
 func (r Repo) VerifyRenumber(rules []Rule, oldPin, newHead, mainline string) (RenumberVerdict, error) {
@@ -64,11 +67,11 @@ func (r Repo) VerifyRenumber(rules []Rule, oldPin, newHead, mainline string) (Re
 	if err != nil {
 		return RenumberVerdict{}, err
 	}
-	renames, mapping, bad := pairRenumbered(rules, oldAdded, newAdded)
+	renames, mapping, split, bad := pairRenumbered(rules, oldAdded, newAdded)
 	if bad != nil {
 		return *bad, nil
 	}
-	if len(mapping) == 0 {
+	if len(mapping) == 0 && len(split) == 0 {
 		return rejectRenumber(PointPair, "", "no numbered file changes its number: not a renumber lap"), nil
 	}
 
@@ -87,7 +90,7 @@ func (r Repo) VerifyRenumber(rules []Rule, oldPin, newHead, mainline string) (Re
 	}
 	tree, _, _ := strings.Cut(out, "\n")
 
-	// compare, own-lines, sweep
+	// compare, own-lines, sweep, split
 	oldPaths := map[string]string{} // new path -> old path
 	for _, rn := range renames {
 		oldPaths[rn.Path] = rn.OldPath
@@ -147,8 +150,15 @@ func (r Repo) VerifyRenumber(rules []Rule, oldPin, newHead, mainline string) (Re
 		own := added[op]
 		for i, t := range tl {
 			n := nl[i]
+			if t == n && !own[t] {
+				continue
+			}
+			want, why := substituteLine(tl, i, op, mapping, split)
 			if t == n {
-				if own[t] && substituteTokens(t, mapping) != t {
+				if why != "" {
+					return rejectRenumber(PointSplit, p, "line %d: %s: %q", i+1, why, t), nil
+				}
+				if want != t {
 					return rejectRenumber(PointSweep, p, "line %d keeps its old number: %q", i+1, t), nil
 				}
 				continue
@@ -156,7 +166,10 @@ func (r Repo) VerifyRenumber(rules []Rule, oldPin, newHead, mainline string) (Re
 			if !own[t] {
 				return rejectRenumber(PointOwnLines, p, "line %d changes a line the approved squash did not add: %q", i+1, t), nil
 			}
-			if substituteTokens(t, mapping) != n {
+			if why != "" {
+				return rejectRenumber(PointSplit, p, "line %d: %s: %q", i+1, why, t), nil
+			}
+			if want != n {
 				return rejectRenumber(PointCompare, p, "line %d is not its renumbered substitution: %q → %q", i+1, t, n), nil
 			}
 		}
@@ -179,11 +192,20 @@ func (r Repo) addedPaths(base, tip string) ([]string, error) {
 	return ps, nil
 }
 
+// splitFile is one paired file under a split number: its path in the pin, its name
+// stem (base name without the number, the dash after it and the extension), its
+// path and number in the new head (the old number for the keeper).
+type splitFile struct {
+	Path, Stem, NewPath, New string
+}
+
 // pairRenumbered pairs the numbered files the old squash adds with the new
-// squash's, one to one by (rule, path minus its digits), and returns the renames
-// and the old→new number map (changed numbers only). A non-nil reject names the
-// first path that does not pair.
-func pairRenumbered(rules []Rule, oldAdded, newAdded []string) ([]Renamed, map[string]string, *RenumberVerdict) {
+// squash's, one to one by (rule, path minus its digits), and returns the renames,
+// the old→new number map for a number every file leaves to one new number, and
+// the split numbers (ADR 0436): an old number some paired file leaves and some
+// keeps, with every paired file under it. A non-nil reject names the first path
+// that does not pair.
+func pairRenumbered(rules []Rule, oldAdded, newAdded []string) ([]Renamed, map[string]string, map[string][]splitFile, *RenumberVerdict) {
 	type key struct {
 		rule int
 		slug string
@@ -210,14 +232,15 @@ func pairRenumbered(rules []Rule, oldAdded, newAdded []string) ([]Renamed, map[s
 	}
 	om, bad := index(oldAdded)
 	if bad != nil {
-		return nil, nil, bad
+		return nil, nil, nil, bad
 	}
 	nm, bad := index(newAdded)
 	if bad != nil {
-		return nil, nil, bad
+		return nil, nil, nil, bad
 	}
 	var renames []Renamed
-	mapping := map[string]string{}
+	groups := map[string][]splitFile{} // old number -> every paired file under it
+	var order []string                 // old numbers, first seen first
 	keys := make([]key, 0, len(om))
 	for k := range om {
 		keys = append(keys, k)
@@ -228,20 +251,18 @@ func pairRenumbered(rules []Rule, oldAdded, newAdded []string) ([]Renamed, map[s
 		np, ok := nm[k]
 		if !ok {
 			v := rejectRenumber(PointPair, op, "the approved squash adds this numbered file; the new head does not (dropped, or its slug or directory changed)")
-			return nil, nil, &v
+			return nil, nil, nil, &v
 		}
 		delete(nm, k)
 		_, _, od := seqParts(rules[k.rule], op)
 		_, _, nd := seqParts(rules[k.rule], np)
-		if od == nd {
-			continue
+		if _, seen := groups[od]; !seen {
+			order = append(order, od)
 		}
-		if prev, dup := mapping[od]; dup && prev != nd {
-			v := rejectRenumber(PointPair, np, "number %s maps to both %s and %s", od, prev, nd)
-			return nil, nil, &v
+		groups[od] = append(groups[od], splitFile{Path: op, Stem: nameStem(rules[k.rule], op), NewPath: np, New: nd})
+		if od != nd {
+			renames = append(renames, Renamed{Path: np, OldPath: op, Old: od, New: nd})
 		}
-		mapping[od] = nd
-		renames = append(renames, Renamed{Path: np, OldPath: op, Old: od, New: nd})
 	}
 	if len(nm) > 0 {
 		var extra []string
@@ -250,9 +271,42 @@ func pairRenumbered(rules []Rule, oldAdded, newAdded []string) ([]Renamed, map[s
 		}
 		slices.Sort(extra)
 		v := rejectRenumber(PointPair, extra[0], "the new head adds this numbered file; the approved squash does not")
-		return nil, nil, &v
+		return nil, nil, nil, &v
 	}
-	return renames, mapping, nil
+	mapping := map[string]string{}
+	split := map[string][]splitFile{}
+	for _, od := range order {
+		var movers []splitFile
+		for _, f := range groups[od] {
+			if f.New != od {
+				movers = append(movers, f)
+			}
+		}
+		switch {
+		case len(movers) == 0: // not part of the lap
+		case len(movers) < len(groups[od]): // a keeper stays: a split number
+			split[od] = groups[od]
+		default:
+			for _, m := range movers[1:] {
+				if m.New != movers[0].New {
+					v := rejectRenumber(PointPair, m.NewPath, "number %s maps to both %s and %s", od, movers[0].New, m.New)
+					return nil, nil, nil, &v
+				}
+			}
+			mapping[od] = movers[0].New
+		}
+	}
+	return renames, mapping, split, nil
+}
+
+// nameStem is p's base name without the rule's number, the dash after it and the
+// extension: what a slug after a token must prefix.
+func nameStem(r Rule, p string) string {
+	m := r.re.FindStringSubmatchIndex(p)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(p[m[3]:], "-"), path.Ext(p))
 }
 
 // addedLines is, per file the squash base..tip touches, the set of lines it adds.
@@ -304,14 +358,112 @@ func (r Repo) blobLines(rev, path string) ([]string, bool, error) {
 
 var alnumRun = regexp.MustCompile(`[0-9A-Za-z]+`)
 
-// substituteTokens rewrites each old number standing alone in line (no letter or
-// digit beside it) to its new one, in a single pass so a chain 0394 → 0395 → 0396
-// cannot double-step. An unpadded 394 is never a token.
-func substituteTokens(line string, mapping map[string]string) string {
-	return alnumRun.ReplaceAllStringFunc(line, func(run string) string {
-		if n, ok := mapping[run]; ok {
-			return n
+var slugRun = regexp.MustCompile(`^[0-9A-Za-z-]+`)
+
+// slugAfter is the slug that follows the token ending at column e of lines[i]: the
+// path form NNNN-slug, or NNNN (slug…), the parenthesis on the next line when the
+// number ends its own. "" is a bare token.
+func slugAfter(lines []string, i, e int) string {
+	rest := lines[i][e:]
+	if strings.HasPrefix(rest, "-") {
+		return slugRun.FindString(rest[1:])
+	}
+	trim := strings.TrimLeft(rest, " \t")
+	if trim == "" && i+1 < len(lines) {
+		trim = strings.TrimLeft(lines[i+1], " \t")
+	}
+	if strings.HasPrefix(trim, "(") {
+		return slugRun.FindString(trim[1:])
+	}
+	return ""
+}
+
+// fileOfSlug is the one file whose stem the slug prefixes; nil, with why, when it
+// prefixes none or several.
+func fileOfSlug(files []splitFile, slug string) (*splitFile, string) {
+	var hit *splitFile
+	for k := range files {
+		if strings.HasPrefix(files[k].Stem, slug) {
+			if hit != nil {
+				return nil, fmt.Sprintf("slug %q names several files", slug)
+			}
+			hit = &files[k]
 		}
-		return run
-	})
+	}
+	if hit == nil {
+		return nil, fmt.Sprintf("slug %q names no file", slug)
+	}
+	return hit, ""
+}
+
+// resolveSplitToken is the file under a split number that the token of num at
+// lines[i][s:e] (in the file at pin path fpath) means (ADR 0436 points 3–5): a
+// slug-qualified token is the file its slug names; a bare one on the first line of
+// one of the files is that file, else the one file every slug-qualified reference
+// above it names. Nil, with why, when no one file. A pure function: no git call.
+func resolveSplitToken(files []splitFile, num, fpath string, lines []string, i, s, e int) (*splitFile, string) {
+	if slug := slugAfter(lines, i, e); slug != "" {
+		return fileOfSlug(files, slug)
+	}
+	if i == 0 {
+		for k := range files {
+			if files[k].Path == fpath {
+				return &files[k], ""
+			}
+		}
+	}
+	var hit *splitFile
+	for j := 0; j <= i; j++ {
+		for _, loc := range alnumRun.FindAllStringIndex(lines[j], -1) {
+			if lines[j][loc[0]:loc[1]] != num || (j == i && loc[0] >= s) {
+				continue
+			}
+			slug := slugAfter(lines, j, loc[1])
+			if slug == "" {
+				continue
+			}
+			f, why := fileOfSlug(files, slug)
+			if f == nil {
+				return nil, "a reference above it does not resolve: " + why
+			}
+			if hit != nil && hit != f {
+				return nil, "references above it name two files"
+			}
+			hit = f
+		}
+	}
+	if hit == nil {
+		return nil, "no slug-qualified reference above it"
+	}
+	return hit, ""
+}
+
+// substituteLine is the expected form of lines[i] in the new head: a token of a
+// split number becomes the new number of the file it resolves to, any other goes
+// through mapping. why is non-empty when a split token resolved to no one file
+// (that token is left as written).
+func substituteLine(lines []string, i int, fpath string, mapping map[string]string, split map[string][]splitFile) (want, why string) {
+	line := lines[i]
+	var b strings.Builder
+	at := 0
+	for _, loc := range alnumRun.FindAllStringIndex(line, -1) {
+		run := line[loc[0]:loc[1]]
+		b.WriteString(line[at:loc[0]])
+		at = loc[1]
+		if files, isSplit := split[run]; isSplit {
+			f, w := resolveSplitToken(files, run, fpath, lines, i, loc[0], loc[1])
+			if f == nil {
+				if why == "" {
+					why = w
+				}
+			} else {
+				run = f.New
+			}
+		} else if n, ok := mapping[run]; ok {
+			run = n
+		}
+		b.WriteString(run)
+	}
+	b.WriteString(line[at:])
+	return b.String(), why
 }

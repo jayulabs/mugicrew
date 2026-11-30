@@ -54,7 +54,16 @@ func NestedAttrs(b bd.Bead, r git.Repo, dir string) []any {
 // RepoDirOf is RepoOf plus the entry's dir as declared (relative to the Workspace
 // root), for the nested cut that materializes at <host>/<dir>.
 func RepoDirOf(b bd.Bead) (git.Repo, string) {
-	name := bd.ContextOf(b)
+	return repoDirOfContext(bd.ContextOf(b))
+}
+
+// RepoOfContext is RepoOf for a context named before any bead carries it.
+func RepoOfContext(name string) git.Repo {
+	r, _ := repoDirOfContext(name)
+	return r
+}
+
+func repoDirOfContext(name string) (git.Repo, string) {
 	if name == "" || len(repos(".")) == 0 { // config first: a subtree-only Workspace pays no git call
 		return "", ""
 	}
@@ -82,9 +91,6 @@ func RepoOfID(id string, show show) git.Repo {
 	return RepoOf(b)
 }
 
-// ShowBead reads a container for Owner; a seam so a test scripts the graph.
-var ShowBead = bd.Show
-
 // Owner is the bead whose context: label decides b's repo. Leaves don't carry
 // context: (ADR 0166), so for an effort routed onto container it is the container's
 // bead. b itself when no repo = is declared (a no-context Workspace reads no bead),
@@ -97,7 +103,7 @@ func Owner(b bd.Bead, container string) bd.Bead {
 	if id == "" {
 		return b
 	}
-	if c, err := ShowBead(id); err == nil {
+	if c, err := bd.Show(id); err == nil {
 		return c
 	}
 	return b
@@ -143,9 +149,6 @@ func hostOf(p, dir string) string {
 	return strings.TrimSuffix(p, string(filepath.Separator)+filepath.Clean(dir))
 }
 
-// addStamp writes the repo:<dir> label; a seam so a test sees the write.
-var addStamp = bd.StampRepo
-
 // StampCut stamps repo:<dir> on target, the container about to be cut from src, when
 // branch does not yet exist in r and src carries no stamp to have copied (a re-cut, or
 // a successor that copied one, writes nothing). It runs BEFORE the cut, so a crash or
@@ -162,10 +165,10 @@ func StampCut(src bd.Bead, target string, r git.Repo, branch string) error {
 		return nil
 	}
 	// a stamp written before a failed cut stays on target; a second would hold it (bd adds, never replaces)
-	if t, err := ShowBead(target); err == nil && bd.RepoStampOf(t) != "" {
+	if t, err := bd.Show(target); err == nil && bd.RepoStampOf(t) != "" {
 		return nil
 	}
-	return addStamp(target, dir)
+	return bd.StampRepo(target, dir)
 }
 
 func init() { git.DeclaredRepos = Repos }

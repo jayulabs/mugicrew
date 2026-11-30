@@ -54,9 +54,9 @@ func TestGraphWindowedGolden(t *testing.T) {
 	}
 	text := strings.Join(got, "\n") + "\n"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.WriteFile("testdata/graphwindowed.golden", []byte(text), 0o644)
+		os.WriteFile(golden("graphwindowed.golden"), []byte(text), 0o644)
 	}
-	want, err := os.ReadFile("testdata/graphwindowed.golden")
+	want, err := os.ReadFile(golden("graphwindowed.golden"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"jayulabs.org/mugicrew/contract"
-	"jayulabs.org/mugicrew/git"
 )
 
 // EditChartBody is `mugicrew chart append|drop` (Spec D9, ADR 0103 §4):
@@ -24,7 +23,7 @@ func EditChartBody(chartID, section, line string, drop bool) error {
 	if strings.TrimSpace(line) == "" || strings.Contains(line, "\n") {
 		return fmt.Errorf("chart: line must be one non-empty line, got %q", line)
 	}
-	return git.WithLandLock(func() error {
+	return WithLandLock(func(land Serializer) error {
 		b, err := Show(chartID)
 		if err != nil {
 			return err
@@ -33,8 +32,7 @@ func EditChartBody(chartID, section, line string, drop bool) error {
 		if err != nil || !changed {
 			return err
 		}
-		_, err = run("update", chartID, "--description", body)
-		return err
+		return core.SetField(chartID, Description, body, land)
 	})
 }
 
@@ -86,7 +84,7 @@ func editSection(body, section, line string, drop bool) (string, bool, error) {
 // already stamped chart:defogged then succeeds without a write and a relaunched
 // session can re-check. It never writes notes or decisions, and records no assent.
 func FinishChart(chartID, surveyID string) error {
-	return git.WithLandLock(func() error {
+	return WithLandLock(func(Serializer) error {
 		chart, err := Show(chartID)
 		if err != nil {
 			return err
@@ -140,8 +138,7 @@ func FinishChart(chartID, surveyID string) error {
 		if chart.HasLabel(contract.LabelDefogged) {
 			return nil
 		}
-		_, err = run("update", chartID, "--add-label", contract.LabelDefogged)
-		return err
+		return core.AddLabels(chartID, contract.LabelDefogged)
 	})
 }
 

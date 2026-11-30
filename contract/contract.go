@@ -46,7 +46,7 @@ const (
 	KindInitiative    Kind = "initiative" // Luffy-owned HITL container above the spine: branchless, no land; member chains are its children (ADR 0128, 0135)
 	KindDiscussion    Kind = "discussion" // Robin-owned HITL leaf: a human-started read-only session that explains the Workspace and drafts Signals and bodyless Initiatives (ADR 0194, ADR 0381 (robin-may-draft-a-bodyless-initiative…))
 	KindCheckup       Kind = "checkup"    // Chopper-owned HITL leaf: a human-started session that diagnoses and repairs one broken bead (ADR 0272)
-	KindRemnant       Kind = "remnant"    // Zoro-owned HITL leaf: the in-flight work a Forge merge left off mainline when it landed a Checkpoint early; no parent, related to the landed Checkpoint
+	KindRemnant       Kind = "remnant"    // HITL leaf: the in-flight work a Forge merge left off mainline when it landed a container early (ADR 0434). Two structures: a landed Checkpoint's is unparented and related to it; a landed Chart's is a child of the Chart. The owner is derived: parent a Chart → Nami, otherwise Zoro (registry.RemnantOwner)
 )
 
 // The Checkpoint tail kinds, in spine order: a landed Spec's Checkpoint
@@ -163,7 +163,7 @@ func DraftInstruction(creator string) string {
 - Add every edge between your Drafts, and from them to existing beads, before you exit.
 - Create every Draft before you close your own bead.
 - Never publish: do not set a Draft's status to open and do not remove its %[1]s label.
-- A bead that must wait on the outside world: run `+"`mugicrew latch jira <KEY> --blocks <bead> --drafted-by %[2]s`"+` for a Jira ticket, or `+"`mugicrew latch mr <ref> --blocks <bead> --drafted-by %[2]s`"+` for a GitLab merge request (GitLab-landing Workspaces only); it files the latch as your Draft.`, DraftedBy(creator), creator)
+- A bead that must wait on the outside world: run `+"`mugicrew latch jira <KEY> --blocks <bead> --drafted-by %[2]s`"+` for a Jira ticket, or `+"`mugicrew latch mr <ref> --blocks <bead> --drafted-by %[2]s`"+` for a GitLab merge request (GitLab-landing Workspaces only; add `+"`--until deployed:<env>`"+` to wait until the MR's merged change is deployed to a GitLab environment, not just merged); it files the latch as your Draft.`, DraftedBy(creator), creator)
 }
 
 // Render executes an embedded prompt template over data. The templates are

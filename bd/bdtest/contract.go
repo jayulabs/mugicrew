@@ -1,7 +1,9 @@
 package bdtest
 
 import (
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,8 +17,10 @@ import (
 // through the core's own writes and read back the ids it mints, so none assumes an empty
 // graph or a literal id; they run serially on the one graph. The core has no status or
 // assignee setter, so set is the per-leg hook that puts a bead in a state its writes can't
-// reach: the fake mutates it, the real leg runs bd update.
-func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T, id, status, assignee string)) {
+// reach: the fake mutates it, the real leg runs bd update. where is the per-leg hook of the
+// GraphDir row: it returns a root inside the graph, a root outside any graph, and the graph's
+// absolute dir (it may unpin the leg's scratch env for the row, undone at the subtest's end).
+func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T, id, status, assignee string), where func(t *testing.T) (in, out, want string)) {
 	c := mk(t)
 	create := func(t *testing.T, s bd.CreateSpec) string {
 		t.Helper()
@@ -105,6 +109,43 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 	})
 
+	t.Run("a create's external ref reads back on the bead through Show and List", func(t *testing.T) {
+		a := create(t, bd.CreateSpec{Title: "ref carrier", ExternalRef: "ct-ref-rb"})
+		if got, err := c.Show(a); err != nil || got.ExternalRef != "ct-ref-rb" {
+			t.Fatalf("Show ExternalRef = %q, %v; want ct-ref-rb", got.ExternalRef, err)
+		}
+		got, err := c.List(bd.Query{ExternalRef: "ct-ref-rb"})
+		if err != nil || len(got) != 1 || got[0].ID != a || got[0].ExternalRef != "ct-ref-rb" {
+			t.Fatalf("List ExternalRef = %+v, %v; want %s carrying ct-ref-rb", got, err, a)
+		}
+	})
+
+	t.Run("closed search finds a closed bead by title or id in any case, never an open one", func(t *testing.T) {
+		closedByTitle := create(t, bd.CreateSpec{Title: "Zqxwv Closed Hit"})
+		closedOther := create(t, bd.CreateSpec{Title: "unrelated closed"})
+		open := create(t, bd.CreateSpec{Title: "zqxwv open miss"})
+		if err := c.Close([]string{closedByTitle, closedOther}, "done", false); err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.SearchClosed("ZQXWV")
+		if err != nil || !slices.Equal(ids(got), []string{closedByTitle}) {
+			t.Fatalf("SearchClosed(title word) = %v, %v; want [%s] (open %s absent)", ids(got), err, closedByTitle, open)
+		}
+		byID, err := c.SearchClosed(strings.ToUpper(closedOther))
+		if err != nil || !slices.Contains(ids(byID), closedOther) || slices.Contains(ids(byID), open) {
+			t.Fatalf("SearchClosed(id) = %v, %v; want it to hold %s", ids(byID), err, closedOther)
+		}
+	})
+
+	t.Run("list filters by an exact label", func(t *testing.T) {
+		a := create(t, bd.CreateSpec{Title: "a", Labels: []string{"ct:exact"}})
+		create(t, bd.CreateSpec{Title: "b", Labels: []string{"ct:exact:longer"}})
+		create(t, bd.CreateSpec{Title: "c", Labels: []string{"ct:other"}})
+		if got, err := c.List(bd.Query{All: true, Label: "ct:exact"}); err != nil || !slices.Equal(ids(got), []string{a}) {
+			t.Fatalf("List Label = %v, %v; want [%s]", ids(got), err, a)
+		}
+	})
+
 	t.Run("ready hides a blocked child until its blocker closes", func(t *testing.T) {
 		blocker := create(t, bd.CreateSpec{Title: "blocker"})
 		child := create(t, bd.CreateSpec{Title: "child"})
@@ -188,6 +229,22 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 	})
 
+	t.Run("Edges(parent, Up, parent-child) lists the parent's children", func(t *testing.T) {
+		parent := create(t, bd.CreateSpec{Title: "parent"})
+		kid1 := create(t, bd.CreateSpec{Title: "kid one", Parent: parent})
+		kid2 := create(t, bd.CreateSpec{Title: "kid two", Parent: parent})
+		create(t, bd.CreateSpec{Title: "stranger"})
+		rows, err := c.Edges(parent, bd.Up, "parent-child")
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("Edges(parent, up, parent-child) = %+v, %v; want the two children", rows, err)
+		}
+		got := []string{rows[0].ID, rows[1].ID}
+		slices.Sort(got)
+		if want := []string{kid1, kid2}; !slices.Equal(got, want) || rows[0].Type != "parent-child" {
+			t.Fatalf("children = %v (%s), want %v via parent-child", got, rows[0].Type, want)
+		}
+	})
+
 	t.Run("comments come back oldest first", func(t *testing.T) {
 		id := create(t, bd.CreateSpec{Title: "talked"})
 		for _, text := range []string{"first", "second"} {
@@ -198,6 +255,55 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		cs, err := c.Comments(id)
 		if err != nil || len(cs) != 2 || cs[0].Text != "first" || cs[1].Text != "second" {
 			t.Fatalf("Comments = %+v, %v", cs, err)
+		}
+	})
+
+	t.Run("AppendNotes onto empty notes writes the line", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "noted"})
+		if err := c.AppendNotes(id, "first line"); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := c.Show(id); err != nil || strings.TrimSpace(b.Notes) != "first line" {
+			t.Fatalf("Show notes = %q, %v; want the one line", b.Notes, err)
+		}
+	})
+
+	t.Run("a second AppendNotes reads back as two lines in order", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "noted twice"})
+		for _, l := range []string{"one", "two"} {
+			if err := c.AppendNotes(id, l); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, err := c.Show(id)
+		if err != nil || strings.Split(strings.TrimSpace(b.Notes), "\n")[0] != "one" || strings.TrimSpace(b.Notes) != "one\ntwo" {
+			t.Fatalf("Show notes = %q, %v; want \"one\\ntwo\"", b.Notes, err)
+		}
+	})
+
+	t.Run("AppendNotes of an unknown id is not found", func(t *testing.T) {
+		if err := c.AppendNotes("bdct-zz-nope", "x"); !bd.IsNotFound(err) {
+			t.Fatalf("AppendNotes(unknown) = %v, want not found", err)
+		}
+	})
+
+	t.Run("a second close of a closed bead leaves the first reason, plain and forced", func(t *testing.T) {
+		for _, force := range []bool{false, true} {
+			id := create(t, bd.CreateSpec{Title: "closed twice"})
+			if err := c.Close([]string{id}, "first", false); err != nil {
+				t.Fatal(err)
+			}
+			err := c.Close([]string{id}, "second", force)
+			b, serr := c.Show(id)
+			if serr != nil || b.Status != "closed" {
+				t.Fatalf("force=%v: Show = %+v, %v; want still closed", force, b, serr)
+			}
+			if err != nil {
+				t.Fatalf("force=%v: second close = %v, want no error", force, err)
+			}
+			if b.CloseReason != "first" {
+				t.Fatalf("force=%v: reason after second close = %q, want %q", force, b.CloseReason, "first")
+			}
 		}
 	})
 
@@ -229,6 +335,97 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 		if _, err := c.Show(id); !bd.IsNotFound(err) {
 			t.Fatalf("Show(deleted) = %v, want not found", err)
+		}
+	})
+
+	t.Run("SetField Description writes the whole body and Show reads it back", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "body", Description: "old\nbody"})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetField(id, bd.Description, "new body\nline two", bd.UnderClaim(holder)); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := c.Show(id); err != nil || strings.TrimSpace(b.Description) != "new body\nline two" {
+			t.Fatalf("Show = %q, %v; want the whole new body", b.Description, err)
+		}
+	})
+
+	t.Run("SetField Parent re-parents a bead and an empty value clears its parent, and Show reads both back", func(t *testing.T) {
+		p1 := create(t, bd.CreateSpec{Type: "epic", Title: "parent one"})
+		p2 := create(t, bd.CreateSpec{Type: "epic", Title: "parent two"})
+		id := create(t, bd.CreateSpec{Title: "member", Parent: p1})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct{ to, want string }{{p2, p2}, {"", ""}} {
+			if err := c.SetField(id, bd.ParentField, step.to, bd.UnderClaim(holder)); err != nil {
+				t.Fatalf("SetField Parent %q: %v", step.to, err)
+			}
+			if b, err := c.Show(id); err != nil || b.Parent != step.want {
+				t.Fatalf("after SetField Parent %q, Show parent = %q, %v; want %q", step.to, b.Parent, err, step.want)
+			}
+		}
+	})
+
+	t.Run("SetFields writes several fields in one call and Show reads them all back", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "old", Description: "old body"})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		err := c.SetFields(id, []bd.FieldValue{
+			{Field: bd.TitleField, Value: "new title"},
+			{Field: bd.Priority, Value: "1"},
+			{Field: bd.Description, Value: "new body\nline two"},
+		}, bd.UnderClaim(holder))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := c.Show(id)
+		if err != nil || b.Title != "new title" || b.Priority != 1 || strings.TrimSpace(b.Description) != "new body\nline two" {
+			t.Fatalf("Show = %+v, %v; want the new title, priority 1 and body", b, err)
+		}
+	})
+
+	t.Run("SetField Metadata merges: a key absent from the value is kept, a present key is overwritten", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "meta"})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetField(id, bd.Metadata, `{"keep":"a","drop":"b"}`, bd.UnderClaim(holder)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetField(id, bd.Metadata, `{"keep":"a2"}`, bd.UnderClaim(holder)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := c.Show(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b.Metadata["drop"]) != `"b"` || string(b.Metadata["keep"]) != `"a2"` || len(b.Metadata) != 2 {
+			t.Fatalf("Metadata = %v; want drop=b kept and keep=a2", b.Metadata)
+		}
+	})
+
+	t.Run("UnsetMetadata removes only that key", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "meta", Metadata: bd.Meta{"keep": json.RawMessage(`"a"`), "drop": json.RawMessage(`"b"`)}})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.UnsetMetadata(id, "drop", bd.UnderClaim(holder)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := c.Show(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := b.Metadata["drop"]; ok || string(b.Metadata["keep"]) != `"a"` || len(b.Metadata) != 1 {
+			t.Fatalf("Metadata = %v; want only keep=a", b.Metadata)
 		}
 	})
 
@@ -561,6 +758,91 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		})
 	})
 
+	t.Run("create with metadata reads back its keys through Show", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "meta", Metadata: bd.Meta{"raise_merges": json.RawMessage(`"mc-1"`), "n": json.RawMessage(`3`)}})
+		b, err := c.Show(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b.Metadata["raise_merges"]) != `"mc-1"` || string(b.Metadata["n"]) != `3` {
+			t.Fatalf("Show metadata = %v; want raise_merges and n", b.Metadata)
+		}
+	})
+
+	t.Run("create with an incoming blocks dep lays from-blocked-by-new", func(t *testing.T) {
+		from := create(t, bd.CreateSpec{Title: "from"})
+		other := create(t, bd.CreateSpec{Title: "other"})
+		id := create(t, bd.CreateSpec{Title: "new", Deps: []bd.Edge{{To: other, Type: "related"}}, Incoming: []bd.Edge{{From: from, Type: "blocks"}}})
+		es, err := c.Edges(from, bd.Down, "blocks")
+		if err != nil || len(es) != 1 || es[0].ID != id {
+			t.Fatalf("Edges(from, down, blocks) = %+v, %v; want the new bead", es, err)
+		}
+		if es, err := c.Edges(id, bd.Down, "blocks"); err != nil || len(es) != 0 {
+			t.Fatalf("Edges(new, down, blocks) = %+v, %v; want none", es, err)
+		}
+		t.Run("a hierarchy refusal leaves no bead", func(t *testing.T) {
+			const label = "ct:refused-incoming"
+			parent := create(t, bd.CreateSpec{Title: "parent", Type: "epic"})
+			if _, err := c.Create(bd.CreateSpec{Title: "child", Labels: []string{label}, Parent: parent, Incoming: []bd.Edge{{From: parent, Type: "blocks"}}}); err == nil {
+				t.Fatal("Create blocking its own parent succeeded")
+			}
+			if left, err := c.List(bd.Query{Label: label, All: true}); err != nil || len(left) != 0 {
+				t.Fatalf("List = %v, %v; want no bead left by a refused create", ids(left), err)
+			}
+		})
+		t.Run("a cycle leaves no bead", func(t *testing.T) {
+			const label = "ct:cycle-incoming"
+			a := create(t, bd.CreateSpec{Title: "a"})
+			if _, err := c.Create(bd.CreateSpec{Title: "cyc", Labels: []string{label}, Deps: []bd.Edge{{To: a, Type: "blocks"}}, Incoming: []bd.Edge{{From: a, Type: "blocks"}}}); err == nil {
+				t.Fatal("Create closing a blocks cycle succeeded")
+			}
+			if left, err := c.List(bd.Query{Label: label, All: true}); err != nil || len(left) != 0 {
+				t.Fatalf("List = %v, %v; want no bead left by a refused create", ids(left), err)
+			}
+		})
+	})
+
+	t.Run("create with two incoming blocks deps lays both, and a refusal of the second leaves no bead and no first edge", func(t *testing.T) {
+		a := create(t, bd.CreateSpec{Title: "a"})
+		b := create(t, bd.CreateSpec{Title: "b"})
+		id := create(t, bd.CreateSpec{Title: "new", Incoming: []bd.Edge{{From: a, Type: "blocks"}, {From: b, Type: "blocks"}}})
+		for _, from := range []string{a, b} {
+			if es, err := c.Edges(from, bd.Down, "blocks"); err != nil || len(es) != 1 || es[0].ID != id {
+				t.Fatalf("Edges(%s, down, blocks) = %+v, %v; want the new bead", from, es, err)
+			}
+		}
+		const label = "ct:two-incoming-refused"
+		first := create(t, bd.CreateSpec{Title: "first"})
+		parent := create(t, bd.CreateSpec{Title: "parent", Type: "epic"})
+		if _, err := c.Create(bd.CreateSpec{Title: "child", Labels: []string{label}, Parent: parent,
+			Incoming: []bd.Edge{{From: first, Type: "blocks"}, {From: parent, Type: "blocks"}}}); err == nil {
+			t.Fatal("Create whose second incoming edge blocks its parent succeeded")
+		}
+		if left, err := c.List(bd.Query{Label: label, All: true}); err != nil || len(left) != 0 {
+			t.Fatalf("List = %v, %v; want no bead left by a refused create", ids(left), err)
+		}
+		if es, err := c.Edges(first, bd.Down, "blocks"); err != nil || len(es) != 0 {
+			t.Fatalf("Edges(first, down, blocks) = %+v, %v; want no edge from the refused create", es, err)
+		}
+	})
+
+	t.Run("a create refused for a cycle or a hierarchy edge carries the text CarrySkipReason classifies", func(t *testing.T) {
+		t.Run("a cycle", func(t *testing.T) {
+			a := create(t, bd.CreateSpec{Title: "a"})
+			_, err := c.Create(bd.CreateSpec{Title: "cyc", Deps: []bd.Edge{{To: a, Type: "blocks"}}, Incoming: []bd.Edge{{From: a, Type: "blocks"}}})
+			if err == nil || bd.CarrySkipReason(err) != "cycle" {
+				t.Fatalf("Create closing a cycle = %v, CarrySkipReason %q; want cycle", err, skipReason(err))
+			}
+		})
+		t.Run("an incoming edge from the new bead's own parent", func(t *testing.T) {
+			p := create(t, bd.CreateSpec{Title: "p", Type: "epic"})
+			_, err := c.Create(bd.CreateSpec{Title: "child", Parent: p, Incoming: []bd.Edge{{From: p, Type: "blocks"}}})
+			if err == nil || bd.CarrySkipReason(err) != "hierarchy" {
+				t.Fatalf("Create blocking its parent = %v, CarrySkipReason %q; want hierarchy", err, skipReason(err))
+			}
+		})
+	})
+
 	// The fake refuses an unheld claim (bdtest_test.go); the real leg, which ignores the Serializer,
 	// passes a held one.
 	t.Run("create under a Serializer is refused when the claim is not held", func(t *testing.T) {
@@ -650,4 +932,92 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 	})
 
+	t.Run("graph dir resolves an in-graph dir to the graph's path and outside one is a NoGraphError", func(t *testing.T) {
+		in, out, want := where(t)
+		got, err := c.GraphDir(in)
+		gotReal, err1 := filepath.EvalSymlinks(got)
+		wantReal, err2 := filepath.EvalSymlinks(want)
+		if err != nil || err1 != nil || err2 != nil || gotReal != wantReal {
+			t.Fatalf("GraphDir(%s) = %q, %v; want %q", in, got, err, want)
+		}
+		_, err = c.GraphDir(out)
+		var ng *bd.NoGraphError
+		if !errors.As(err, &ng) {
+			t.Fatalf("GraphDir(%s) = %v, want a *bd.NoGraphError", out, err)
+		}
+	})
+
+	t.Run("a forced close closes an open bead that has an open blocker or an open child", func(t *testing.T) {
+		blocked := create(t, bd.CreateSpec{Title: "blocked"})
+		blocker := create(t, bd.CreateSpec{Title: "blocker"})
+		if err := c.AddEdge(blocked, blocker, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		parent := create(t, bd.CreateSpec{Type: "epic", Title: "parent"})
+		child := create(t, bd.CreateSpec{Title: "child", Parent: parent})
+		if err := c.Close([]string{parent}, "x", false); err == nil || !strings.Contains(err.Error(), "open child") {
+			t.Fatalf("Close(parent with open child) = %v, want a refusal naming the child", err)
+		}
+		if err := c.Close([]string{blocked, parent}, "forced", true); err != nil {
+			t.Fatalf("forced Close = %v", err)
+		}
+		for _, id := range []string{blocked, parent} {
+			if b := show(t, id); b.Status != "closed" {
+				t.Errorf("forced close left %s %s", id, b.Status)
+			}
+		}
+		if b := show(t, blocker); b.Status == "closed" {
+			t.Error("forced close closed the blocker")
+		}
+		if b := show(t, child); b.Status == "closed" {
+			t.Error("forced close closed the child")
+		}
+	})
+
+	// ADR 0442 §1: the one read DefaultIDs, ListSubtree, LoadLineage, Kinds and Spine walk. A real
+	// graph that cannot run bd sql (the scratch leg's embedded Dolt) skips it.
+	t.Run("skeleton reads every edge and every bead's shape, no prose", func(t *testing.T) {
+		parent := create(t, bd.CreateSpec{Type: "epic", Title: "p", Labels: []string{"kind:chart"}})
+		child := create(t, bd.CreateSpec{Title: "c", Labels: []string{"kind:build"}, Parent: parent})
+		other := create(t, bd.CreateSpec{Title: "o"})
+		if err := c.AddEdge(other, child, "related"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close([]string{child}, "done: it", false); err != nil {
+			t.Fatal(err)
+		}
+		sk, err := c.Skeleton()
+		if err != nil && strings.Contains(err.Error(), "embedded mode") {
+			t.Skipf("this graph cannot run bd sql: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("Skeleton = %v", err)
+		}
+		beads := map[string]bd.SkeletonBead{}
+		for _, b := range sk.Beads {
+			beads[b.ID] = b
+		}
+		if p := beads[parent]; p.Kind != "chart" || p.Status != "open" || p.Type != "epic" || !p.Closed.IsZero() {
+			t.Errorf("parent = %+v", p)
+		}
+		if ch := beads[child]; ch.Kind != "build" || ch.Status != "closed" || ch.Type != "task" || ch.CloseReason != "done: it" || ch.Closed.IsZero() {
+			t.Errorf("child = %+v", ch)
+		}
+		if o := beads[other]; o.Kind != "" || o.Status != "open" {
+			t.Errorf("other = %+v", o)
+		}
+		for _, e := range []bd.SkeletonEdge{{From: child, To: parent, Type: "parent-child"}, {From: other, To: child, Type: "related"}} {
+			if !slices.Contains(sk.Edges, e) {
+				t.Errorf("skeleton lacks edge %+v", e)
+			}
+		}
+	})
+}
+
+// skipReason is CarrySkipReason for a possibly nil error, for failure messages.
+func skipReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	return bd.CarrySkipReason(err)
 }

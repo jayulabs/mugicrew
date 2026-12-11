@@ -6,11 +6,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git/gittest"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/peerliveness"
 )
 
 // checkupWorld scripts runCheckup over a seeded bdtest graph: the target, its refusal and
@@ -198,6 +201,83 @@ func TestCheckupCloseRefusals(t *testing.T) {
 		}
 		if !strings.Contains(msg, "repaired: <what changed>") {
 			t.Errorf("%s: stderr lacks the usage line: %q", name, msg)
+		}
+	}
+}
+
+// takeoverRig scripts takeOverCheckup's seams over one claimed Checkup.
+type takeoverRig struct {
+	io      takeoverIO
+	prompts []string
+	handed  []string
+	answer  bool
+	out     graphsync.HandoverOutcome
+}
+
+func newTakeoverRig(rec peerliveness.Record) (*takeoverRig, bd.Bead) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	r := &takeoverRig{}
+	r.io = takeoverIO{
+		Records: func() (map[string]peerliveness.Record, error) {
+			return map[string]peerliveness.Record{"desk": rec}, nil
+		},
+		Now:  func() time.Time { return now },
+		Hold: func() string { return "" },
+		Confirm: func(p string) bool {
+			r.prompts = append(r.prompts, p)
+			return r.answer
+		},
+		Handover: func(b bd.Bead, holder string) (graphsync.HandoverOutcome, error) {
+			r.handed = append(r.handed, b.ID+" from "+holder)
+			return r.out, nil
+		},
+	}
+	return r, bd.Bead{ID: "ck-1", Kind: contract.KindCheckup, Status: "in_progress", Assignee: "al@desk", Started: now.Add(-time.Hour)}
+}
+
+func noSessionRecord() peerliveness.Record {
+	return peerliveness.Record{Device: "desk", WrittenAt: time.Date(2026, 12, 10, 11, 59, 0, 0, time.UTC)}
+}
+
+func TestTakeOverCheckupYHandsOverAfterTheQuestion(t *testing.T) {
+	r, b := newTakeoverRig(noSessionRecord())
+	r.answer = true
+	if err := takeOverCheckup(r.io, b); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.prompts) != 1 || r.prompts[0] != "take over ck-1 from desk? [y/N] " || len(r.handed) != 1 || r.handed[0] != "ck-1 from al@desk" {
+		t.Errorf("prompts %q handed %q", r.prompts, r.handed)
+	}
+}
+
+func TestTakeOverCheckupNWritesNothing(t *testing.T) {
+	r, b := newTakeoverRig(noSessionRecord())
+	if err := takeOverCheckup(r.io, b); err == nil || len(r.handed) != 0 {
+		t.Fatalf("n refuses without handing over: %v %q", err, r.handed)
+	}
+}
+
+func TestTakeOverCheckupLiveAndUnknownRefuseNamingTheReading(t *testing.T) {
+	live := noSessionRecord()
+	live.Claims = []string{"ck-1"}
+	stale := noSessionRecord()
+	stale.WrittenAt = stale.WrittenAt.Add(-time.Hour)
+	for want, rec := range map[string]peerliveness.Record{"live on desk": live, "liveness unknown": stale} {
+		r, b := newTakeoverRig(rec)
+		r.answer = true
+		err := takeOverCheckup(r.io, b)
+		if err == nil || !strings.Contains(err.Error(), want) || len(r.prompts) != 0 || len(r.handed) != 0 {
+			t.Errorf("%s: %v prompts %q handed %q", want, err, r.prompts, r.handed)
+		}
+	}
+}
+
+func TestTakeOverCheckupRefusesAHandoverThatDidNotWin(t *testing.T) {
+	for _, out := range []graphsync.HandoverOutcome{graphsync.HandoverLost, graphsync.HandoverHeld, graphsync.HandoverNoRemote, graphsync.HandoverFailed} {
+		r, b := newTakeoverRig(noSessionRecord())
+		r.answer, r.out = true, out
+		if err := takeOverCheckup(r.io, b); err == nil {
+			t.Errorf("outcome %v starts anyway", out)
 		}
 	}
 }

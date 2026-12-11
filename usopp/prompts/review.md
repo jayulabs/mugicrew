@@ -39,6 +39,8 @@ findings→beads protocol below instead of a report.
 The Spec axis's source is {{.SpecID}}: read its body with `bd show {{.SpecID}}`.
 Read crew doc checkpoint-rules.md: judge the **effective** Spec (its AMENDMENT
 rule), and file Critiques and pivots as it says, with the commands below.
+A dropped FR (`AMENDMENT (<build>): FR <n> — dropped: <why>`) is neither missing
+nor scope creep: never file it, and never flag code built for it.
 {{- if .Surgeries}}
 
 For commits trailered `Surgery: <id>` run the Surgery check (missing/partial and

@@ -1,8 +1,8 @@
 // Package registry is the static kind → {owner, mode, container} map — the
 // total owner-from-kind function and the AFK/HITL source. Nothing is derived or
 // stored elsewhere (spec §4.2), with one live exception: ModeOf derives an
-// Approval's mode from the Workspace auto-approve snapshot and the bead's
-// auto-approve:failed label — AFK while the snapshot is on and the label is
+// Approval's mode from the per-stamp Decision snapshot and the bead's
+// auto-approve:failed label — AFK while its Decision says so and the label is
 // absent (ADR 0346, mugicrew-an-approval-is-afk-while…; fallback to HITL per
 // ADR 0341, mugicrew-a-failing-afk-approval-falls-back…).
 package registry
@@ -97,46 +97,64 @@ func RemnantOwner(landed contract.Kind) string {
 // session failed three times in a row (ADR 0341): it makes the Approval HITL again.
 const AutoApproveFailedLabel = "auto-approve:failed"
 
-// autoApprove is the Workspace auto-approve snapshot, stamped by the loop at the
-// start of every tick (as git.LandStrategyName is wired from loop config), so
-// registry never imports cfglayer. Off until set.
-var autoApprove atomic.Bool
+// approvalModes is the per-stamp Approval mode snapshot: bead ID → the mode its
+// resolver Decision gave (Spec D4). The loop, the TUI and the one-shot verbs stamp
+// it from the bead list they hold, so registry never imports the resolver or
+// cfglayer. An Approval absent from it reads HITL.
+var approvalModes atomic.Pointer[map[string]Mode]
 
-// SetAutoApprove stamps the auto-approve snapshot ModeOf reads.
-func SetAutoApprove(on bool) { autoApprove.Store(on) }
+// SetApprovalModes swaps in the snapshot ModeOf reads for Approvals; it replaces
+// the previous one whole. It is the twin of approvalmode.SetDecisions: both are
+// stamped from one resolve, registry keeping only the Mode because it cannot
+// import approvalmode.
+func SetApprovalModes(modes map[string]Mode) { approvalModes.Store(&modes) }
 
-// ResetModeSnapshots turns the auto-approve and gitlab snapshots off; tests call it in Cleanup.
-func ResetModeSnapshots() { autoApprove.Store(false); gitlab.Store(false) }
+// ResetModeSnapshots clears the Approval snapshot and turns the gitlab snapshot off;
+// tests call it in Cleanup.
+func ResetModeSnapshots() { approvalModes.Store(nil); gitlab.Store(false) }
 
-// gitlab is the land-strategy snapshot, stamped beside autoApprove at the same call
-// sites: under gitlab an Approval runs AFK whether or not auto-approve is on, since the
-// human approves by un-drafting the MR, not in a session. Off (local) until set.
+// gitlab is the land-strategy snapshot, stamped beside the Approval modes at the
+// same call sites: under gitlab an Approval runs AFK whatever its Decision says,
+// since the human approves by un-drafting the MR, not in a session. Off (local)
+// until set.
 var gitlab atomic.Bool
 
 // SetGitlab stamps the land-strategy snapshot ModeOf reads.
 func SetGitlab(on bool) { gitlab.Store(on) }
 
-// ModeOf is a bead's dispatch mode: Lookup's static Mode, except an Approval is
-// AFK while the auto-approve or gitlab snapshot is on and labels lack auto-approve:failed
-// (ADR 0346). An unknown kind reads HITL, so nothing unowned is dispatched.
-func ModeOf(kind contract.Kind, labels []string) Mode {
+// ModeOf is a bead's dispatch mode: Lookup's static Mode, except an Approval's
+// follows the snapshot (ADR 0346): labels with auto-approve:failed give HITL; else
+// gitlab gives AFK; else the mode the stamped Decision for id gave, HITL when id is
+// absent. An unknown kind reads HITL, so nothing unowned is dispatched.
+func ModeOf(id string, kind contract.Kind, labels []string) Mode {
 	e, err := Lookup(kind)
 	if err != nil {
 		return HITL
 	}
-	if kind == contract.KindApproval && (autoApprove.Load() || gitlab.Load()) && !slices.Contains(labels, AutoApproveFailedLabel) {
+	if kind != contract.KindApproval {
+		return e.Mode
+	}
+	switch {
+	case slices.Contains(labels, AutoApproveFailedLabel):
+		return HITL
+	case gitlab.Load():
 		return AFK
 	}
-	return e.Mode
+	if m := approvalModes.Load(); m != nil {
+		if mode, ok := (*m)[id]; ok {
+			return mode
+		}
+	}
+	return HITL
 }
 
 // IsMode reports whether a bead's ModeOf is mode; an unknown kind is in no mode
 // (not even HITL), so callers need no separate Lookup guard.
-func IsMode(kind contract.Kind, labels []string, mode Mode) bool {
+func IsMode(id string, kind contract.Kind, labels []string, mode Mode) bool {
 	if _, err := Lookup(kind); err != nil {
 		return false
 	}
-	return ModeOf(kind, labels) == mode
+	return ModeOf(id, kind, labels) == mode
 }
 
 // SessionKinds is every non-Mechanical kind, sorted: the kinds whose sessions
@@ -165,3 +183,38 @@ var AllKinds = sync.OnceValue(func() []contract.Kind {
 	slices.Sort(ks)
 	return ks
 })
+
+// Branch is how a kind's work relates to a container's branch: which bead's Device
+// stamp decides whether this Device may run it (Spec mc-wuaek.10 D9).
+type Branch string
+
+const (
+	BranchNone     Branch = ""         // the work needs no container branch
+	BranchSelf     Branch = "self"     // a container decides for itself
+	BranchParent   Branch = "parent"   // a leaf's parent container decides
+	BranchHost     Branch = "host"     // a Pivot's Checkpoint decides
+	BranchStranded Branch = "stranded" // a Remnant's stranded container decides
+)
+
+// branchRules is the per-kind rule; every table kind has a row (a test holds it). A Signal
+// needs none on its accept, fast-lane and Initiative legs; its reroute leg is guarded by
+// the verbs that file under a container instead.
+var branchRules = map[contract.Kind]Branch{
+	contract.KindSignal: BranchNone, contract.KindInitiative: BranchNone, contract.KindErrand: BranchNone,
+	contract.KindLatch: BranchNone, contract.KindDiscussion: BranchNone, contract.KindCheckup: BranchNone,
+	contract.KindSpec: BranchNone, contract.KindRollback: BranchNone, // Spec and Rollback make a first cut: the stamp write, not the refusal, covers them
+
+	contract.KindChart: BranchSelf, contract.KindCheckpoint: BranchSelf,
+
+	contract.KindSurvey: BranchParent, contract.KindGrilling: BranchParent, contract.KindResearch: BranchParent,
+	contract.KindPrototype: BranchParent, contract.KindChartConflict: BranchParent, contract.KindBuild: BranchParent,
+	contract.KindCritique: BranchParent, contract.KindConflict: BranchParent, contract.KindSurgery: BranchParent,
+	contract.KindReview: BranchParent, contract.KindForgeReview: BranchParent, contract.KindApproval: BranchParent,
+	contract.KindLanding: BranchParent, contract.KindMRWatch: BranchParent,
+
+	contract.KindPivot: BranchHost, contract.KindRemnant: BranchStranded,
+}
+
+// BranchOf is the rule saying whose container stamp decides for a kind; BranchNone for a
+// kind that needs no container branch, and for an unknown one.
+func BranchOf(kind contract.Kind) Branch { return branchRules[kind] }

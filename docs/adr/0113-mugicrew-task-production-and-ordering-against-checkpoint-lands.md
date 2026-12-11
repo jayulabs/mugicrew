@@ -1,6 +1,7 @@
 # ADR 0113: mugicrew Task — free-standing, filed by Zoro, a session or a human, ordered against Checkpoint lands by blocking edges
 
 Status: Accepted
+Amended by ADR 0499 (an-errand-ordered-after-build…) (§6: `after: build <work>` joins the Errand ordering lines).
 Amended by ADR 0352 (every-task-joins-the-initiative…) (§2: a Task joins the Initiative of the member it is ordered against).
 Date: 2026-10-09
 

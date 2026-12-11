@@ -1203,6 +1203,11 @@ func (t execTab) body(r eRow, tagW int, hot bool, trail string) (string, string)
 	if r.kind == eAct && r.b.HasLabel(registry.AutoApproveFailedLabel) {
 		s += sep() + warnSt.Render(autoApproveFailedWord)
 	}
+	if r.kind == eAct {
+		if q := approvalQualifier(r.b, rowQualifierMax); q != "" {
+			s += sep() + q
+		}
+	}
 	if r.kind == eLanded {
 		s += sep() + dimSt.Render("landed "+sha8(strings.TrimPrefix(r.members[0].CloseReason, "landed: "))+" · "+HumanAge(r.members[0].Closed))
 	}

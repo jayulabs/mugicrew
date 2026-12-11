@@ -1,6 +1,6 @@
 # ADR 0427: The lens pages are retired, and their diagrams move into Learn
 
-Status: Accepted
+Status: Accepted; §3 amended by ADR 0489 (tutorial-snapshots-are-real-tui-renders…): no diagram carries over into the tutorial
 Date: 2026-11-03
 Supersedes: ADR 0363 (explainer-is-pick-your-lens…) in full; ADR 0366 (explainer-is-five-pages-for-the-deciding-stranger…) §2 (pages) and §6 (navigation); ADR 0403 (the-site-gains-a-learn-section…) §2 (the three lenses stay) and §5's "the five explainer pages stay sidebar-less".
 

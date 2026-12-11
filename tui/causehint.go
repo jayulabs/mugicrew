@@ -7,6 +7,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/loop"
 )
@@ -120,6 +121,12 @@ func causeHint(b bd.Bead, v loop.Verdict) string {
 		return id + ": Checkpoint not ready to land — it has no members yet"
 	case loop.CauseLandHeld:
 		return id + ": " + landHeldNote(bd.Titles(holderBeads(v.Holders)))
+	case loop.CauseSyncHold:
+		return cmp.Or(v.Reason, eventlog.SyncHoldConflictLine)
+	case loop.CauseMainBehindGraph:
+		return cmp.Or(v.Reason, "main is behind the graph: run `git pull`")
+	case loop.CauseBranchOnDevice:
+		return bd.BranchOnLine(v.Device)
 	case loop.CauseReviewDue:
 		return id + ": review due — the loop spawns it"
 	}

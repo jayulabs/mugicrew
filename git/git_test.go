@@ -1063,6 +1063,34 @@ func TestComposeMovesNothingAndMatchesLandLocal(t *testing.T) {
 	}
 }
 
+// A failed Graph id read returns before Compose touches the land tree: no detach,
+// rebase or reset, HEAD and index as before.
+func TestComposeGraphIDFailureLeavesLandTreeUnmodified(t *testing.T) {
+	landRepo(t)
+	headBefore := mustGit(t, "rev-parse", "HEAD")
+	refBefore := mustGit(t, "rev-parse", "--abbrev-ref", "HEAD")
+	indexBefore := mustGit(t, "write-tree")
+
+	defer SetGraphID("")()
+	oldRoot, oldPrefix := readGraphRoot, readIssuePrefix
+	defer SetBdReads(oldRoot, oldPrefix)
+	boom := errors.New("graph id read failed")
+	SetBdReads(func() (string, error) { return "", boom }, oldPrefix)
+
+	if _, _, _, err := Compose("checkpoint/x", "Checkpoint: x", "", ""); !errors.Is(err, boom) {
+		t.Fatalf("Compose err = %v, want %v", err, boom)
+	}
+	if got := mustGit(t, "rev-parse", "HEAD"); got != headBefore {
+		t.Errorf("HEAD moved: %s != %s", got, headBefore)
+	}
+	if got := mustGit(t, "rev-parse", "--abbrev-ref", "HEAD"); got != refBefore {
+		t.Errorf("HEAD detached or switched: %s != %s", got, refBefore)
+	}
+	if got := mustGit(t, "write-tree"); got != indexBefore {
+		t.Errorf("index changed: %s != %s", got, indexBefore)
+	}
+}
+
 func TestSameBaseLandFastForwardsToComposed(t *testing.T) {
 	pre := landRepo(t)
 	composed, base, _, err := Compose("checkpoint/x", "Checkpoint: x", "", "")
@@ -2430,14 +2458,18 @@ func TestGraphIDCachesAndErrorsLoudly(t *testing.T) {
 	if _, err := GraphID(); err == nil {
 		t.Fatal("GraphID with bd down = nil error, want loud failure")
 	}
+	readGraphRoot = func() (string, error) { calls++; return "", fmt.Errorf("check: %w", ErrGraphRootUnread) }
+	if _, err := GraphID(); !errors.Is(err, ErrGraphRootUnread) {
+		t.Fatalf("GraphID sentinel failure = %v, want errors.Is ErrGraphRootUnread", err)
+	}
 	readGraphRoot = func() (string, error) { calls++; return "root1", nil }
 	for range 2 {
 		if id, err := GraphID(); id != "root1" || err != nil {
 			t.Fatalf("GraphID = %q, %v", id, err)
 		}
 	}
-	if calls != 2 {
-		t.Errorf("readGraphRoot calls = %d, want 2 (one failed, one cached)", calls)
+	if calls != 3 {
+		t.Errorf("readGraphRoot calls = %d, want 3 (two failed, one cached)", calls)
 	}
 }
 

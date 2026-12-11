@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/rebase"
@@ -391,10 +392,18 @@ func (m Model) retry(d dialog, prefix string, err error) (tea.Model, tea.Cmd) {
 // enterResume rewrites the shared refusal's resume hint to the single enter token.
 func enterResume(why string) string { return strings.Replace(why, "l to resume", "enter to resume", 1) }
 
+// surgeryRepoDir is the child repo dir of a repo = context, "" for none or a path context; a var so a test fakes it.
+var surgeryRepoDir = func(context string) string {
+	if context == "" {
+		return ""
+	}
+	return contexts.Repos()[context]
+}
+
 // fileSurgery files the Surgery, on a fresh Checkpoint (in Initiative ini, if any) or (join != "") as a member of
 // that one, then launches it (ADR 0107). A failure after a bead exists
 // names the orphan; a launch failure leaves the Surgery idle.
-func (m Model) fileSurgery(pend, title string, d dialog, join, ini string) (tea.Model, tea.Cmd) {
+func (m Model) fileSurgery(pend, title string, d dialog, join, ini, context string) (tea.Model, tea.Cmd) {
 	return m.startWrite(pend, "filing", func() writeDoneMsg {
 		if err := bd.RefuseLegacyTasks(""); err != nil { // before filing: a refusal leaves no unlaunched bead
 			return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
@@ -406,21 +415,25 @@ func (m Model) fileSurgery(pend, title string, d dialog, join, ini string) (tea.
 		var err error
 		cp, filed := join, ""
 		if join == "" {
-			id, cp, err = bd.NewSurgeryUnder(title, "", ini, m.initiatives.Required, bd.AcceptedRace("0438", "2: surgery fresh checkpoint"))
+			id, cp, err = bd.NewSurgeryIn(title, "", ini, context, surgeryRepoDir(context), m.initiatives.Required, bd.AcceptedRace("0438", "2: surgery fresh checkpoint"))
 			filed = cp // a fresh Checkpoint is an orphan if the Surgery failed
 		} else {
 			id, err = bd.NewSurgeryOnUnder(join, title, "", bd.AcceptedRace("0438", "2: surgery joins checkpoint"))
 		}
 		return writeDoneMsg{pend, func(m Model) (tea.Model, tea.Cmd) {
 			var jr bd.JoinRefusal
+			var bl *bd.BranchLeft
 			switch {
+			case errors.As(err, &bl):
+				m.setStatus(err.Error()) // BranchLeft already reads "surgery new: …"
+				return m, m.load()
 			case errors.As(err, &jr):
 				m.setStatus(enterResume(string(jr)))
 				return m, m.load()
 			case err != nil && id == "" && filed == "":
 				return m.retry(d, "create", err)
 			case err != nil:
-				m.setStatus("create: " + err.Error() + " (filed " + strings.TrimSpace(id+" "+filed) + ")")
+				m.setStatus("create: " + err.Error() + " (left behind " + strings.TrimSpace(id+" "+filed) + ")")
 				return m, m.load()
 			}
 			return m.launchNow(bd.Bead{ID: id, Kind: contract.KindSurgery, Status: "in_progress", Title: title, Parent: cp}, false)

@@ -45,6 +45,9 @@ func runRemnant(argv []string, w io.Writer) error {
 	for _, id := range res.Errands {
 		fmt.Fprintln(w, "closed errand", id)
 	}
+	for _, id := range res.Released {
+		fmt.Fprintln(w, "released errand", id, "(left open, now unordered)")
+	}
 	if res.Signal != "" {
 		fmt.Fprintln(w, "filed", res.Signal)
 	}

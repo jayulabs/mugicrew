@@ -11,6 +11,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/git"
 )
 
 // realIntegrateIn is integrateIn's production body, kept for the one test that runs it.
@@ -26,6 +27,14 @@ func TestMain(m *testing.M) {
 		launchTUI(sock, filepath.Dir(sock), os.Getenv(launcherExe))
 		os.Exit(0)
 	}
+	// The real checkout's marker, resolved before any stub: a run that leaves it behind
+	// changes how this Device's Work log behaves, so it fails the suite below.
+	marker, markerBefore := "", false
+	if dir, err := git.CommonDir(); err == nil {
+		marker = filepath.Join(dir, "mugicrew", WorklogMarker)
+		_, serr := os.Stat(marker)
+		markerBefore = serr == nil
+	}
 	// Throwaway tmux servers get /bin/sh panes: killing one must not hang up a login shell mid-startup, which dumps core.
 	os.Setenv("SHELL", "/bin/sh")
 	bd.PinActor(bdtest.Actor) // never bd's actor probe; the process exits, so the restore is dropped
@@ -37,6 +46,10 @@ func TestMain(m *testing.M) {
 	integrateIn = func(wt string, _ io.Writer) int {
 		panic("integrateIn called unstubbed (cwd " + wt + "): install stubBackstop's integrateIn stub")
 	}
+	syncPublished = func(string) {}               // never reach a sync remote
+	worklogEnabled = func() bool { return false } // never read the checkout's config or reach a graph
+	worklogUsed = func() bool { return false }    // never read the checkout's marker
+	worklogMarkUsed = func() {}                   // never write the checkout's marker
 	code := m.Run()
 	restoreCore()
 	restorePath()
@@ -44,6 +57,12 @@ func TestMain(m *testing.M) {
 	if msg := bdtest.LeakVerdict("session", string(logged)); msg != "" {
 		fmt.Fprintln(os.Stderr, msg)
 		code = 1
+	}
+	if marker != "" && !markerBefore {
+		if _, err := os.Stat(marker); err == nil {
+			fmt.Fprintf(os.Stderr, "session: the suite left the Work log marker %s in the real checkout; a test reached worklogMarkUsed unsealed\n", marker)
+			code = 1
+		}
 	}
 	os.RemoveAll(guardDir)
 	os.Exit(code)

@@ -587,13 +587,13 @@ func TestExecGroupsMemberErrandUnderItsInitiative(t *testing.T) {
 // A Chart's Approval is Defog's: Execute lists none of a Chart's Approvals (HITL, awaiting
 // un-draft, AFK) in any section, and its badge counts none.
 func TestExecListsNoChartApproval(t *testing.T) {
-	autoApproveOn(t)
 	beads := []bd.Bead{
 		dbead("ch", contract.KindChart, "open", "", 1, isContainer),
 		dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
 		dbead("wt", contract.KindApproval, "open", "ch", 2, func(b *bd.Bead) { b.Description = undraftBody }),
 		dbead("af", contract.KindApproval, "open", "ch", 3),
 	}
+	autoApproveOn(t, beads...)
 	for _, r := range execList(beads, nil) {
 		if r.b != nil && r.b.Kind == contract.KindApproval {
 			t.Errorf("Execute lists Chart Approval %s (%q)", r.b.ID, r.key)

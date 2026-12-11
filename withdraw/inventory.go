@@ -163,10 +163,11 @@ func (t TreeLeftover) String() string {
 type DiscardRequiredError struct {
 	Verb, Target string
 	Inventory    Inventory
+	DropPlan
 }
 
 func (e *DiscardRequiredError) Error() string {
-	return fmt.Sprintf("%s %s would discard work:\n%s\nre-run with --discard to close it anyway", e.Verb, e.Target, e.Inventory)
+	return fmt.Sprintf("%s %s would discard work:\n%s%s\nre-run with --discard to close it anyway", e.Verb, e.Target, e.Inventory, e.DropPlan.lines())
 }
 
 // seams, vars so the tests script the session table and the inventory.

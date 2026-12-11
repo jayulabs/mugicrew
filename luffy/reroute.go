@@ -94,6 +94,9 @@ func SeedReroute(sig bd.Bead, checkpoint string, items []RerouteItem, merges []R
 	if err != nil {
 		return fmt.Errorf("%s: %w", leg, err)
 	}
+	if err := bd.RefuseForeignBranch(host); err != nil {
+		return fmt.Errorf("%s: %w", leg, err)
+	}
 	if err := checkMerges(host.ID, merges); err != nil {
 		return fmt.Errorf("%s: %w", leg, err)
 	}

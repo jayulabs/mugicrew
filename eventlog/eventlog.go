@@ -456,6 +456,77 @@ func RecordBackupFailed(trigger string, err error) {
 	slog.Error("backup.failed", "trigger", trigger, "err", err.Error())
 }
 
+// RecordBackupRefused records backup.refused at Warn: a push the location record turned
+// away, with the trigger, the reason and the recorded and current database paths.
+func RecordBackupRefused(trigger, reason, recorded, current string) {
+	slog.Warn("backup.refused", "trigger", trigger, "reason", reason, "recorded", recorded, "current", current)
+}
+
+// RecordHistoryBounded records history.bounded: a Bounding run (ADR 0482) that brought the
+// Device-side copies within the History window, how long it took, and the trigger
+// (BackupCLI or BackupLoop, the verb's callers). These are backup's trigger constants on
+// purpose: Bounding runs from the same two callers and rides the same tick as a backup push.
+func RecordHistoryBounded(trigger string, d time.Duration) {
+	slog.Info("history.bounded", "trigger", trigger, "duration_ms", d.Milliseconds())
+}
+
+// RecordHistoryFailed records history.failed at Error: the step that failed and its error
+// (the caller scrubs credentials), beside backup.failed.
+func RecordHistoryFailed(trigger, step string, err error) {
+	slog.Error("history.failed", "trigger", trigger, "step", step, "err", err.Error())
+}
+
+// Sync triggers: the closed set of what ran a sync (ADR 0445).
+const (
+	SyncCLI       = "cli"
+	SyncLoopStart = "loop-start"
+	SyncLoopStop  = "loop-stop"
+	SyncTimer     = "timer"
+	SyncLaunch    = "launch"
+	SyncPublish   = "publish"
+	SyncVerb      = "verb"
+	SyncRelease   = "release"
+	SyncClaim     = "claim"
+	SyncHandover  = "handover"
+)
+
+// Sync failure classes: sync.failed's class.
+const (
+	SyncConflict  = "conflict"
+	SyncSkew      = "skew"
+	SyncRepair    = "repair"
+	SyncTransient = "transient"
+)
+
+// RecordSyncDone records sync.done: the commits a sync pulled and pushed, how long
+// it took, and the trigger.
+func RecordSyncDone(trigger string, pulled, pushed int, d time.Duration) {
+	slog.Info("sync.done", "trigger", trigger, "pulled", pulled, "pushed", pushed, "duration_ms", d.Milliseconds())
+}
+
+// RecordSyncRefused records sync.refused at Warn: a sync cycle that did not run because
+// the Bead Graph does not own its remotes here (ADR 0500). recorded is the path its
+// location record names, current where the graph is now; neither is a failure.
+func RecordSyncRefused(trigger, reason, recorded, current string) {
+	slog.Warn("sync.refused", "trigger", trigger, "reason", reason, "recorded", recorded, "current", current)
+}
+
+// RecordSyncFailed records sync.failed at Error with its class and the error (the
+// caller scrubs credentials). reachedMerge is whether the attempt got as far as a clean or
+// conflicted merge: only such an attempt sets or lifts the sync hold.
+func RecordSyncFailed(trigger, class string, err error, reachedMerge bool) {
+	slog.Error("sync.failed", "trigger", trigger, "class", class, "reached_merge", reachedMerge, "err", err.Error())
+}
+
+// RecordSyncConflict records sync.failed of class conflict: the kind (edit, collision
+// or schema), the bead ids the rolled-back merge listed (comma-joined) with how many of
+// them are ids minted on both Devices, and how many
+// commits each side is ahead of the other (ADR 0446 §7, ADR 0454 §4).
+func RecordSyncConflict(trigger, kind string, beads []string, collisions, ahead, behind int, err error) {
+	slog.Error("sync.failed", "trigger", trigger, "class", SyncConflict, "reached_merge", true, "kind", kind,
+		"beads", strings.Join(beads, ","), "collisions", collisions, "ahead", ahead, "behind", behind, "err", err.Error())
+}
+
 // RecordRevert records a Rollback's git.Revert of target's land (squash) on mainline:
 // revert.done with the revert sha, or revert.failed at Error (ADR 0029 §5, ADR 0047).
 // A re-run that finds the revert already on main records revert.done with its sha.

@@ -1,4 +1,4 @@
-<!-- hand-kept · summarises ADR 0035 (a fast-laned Spec takes the standard template), ADR 0088 (one Spec template), ADR 0113 (a Spec's Errands section) -->
+<!-- hand-kept · summarises ADR 0035 (a fast-laned Spec takes the standard template), ADR 0088 (one Spec template), ADR 0113 (a Spec's Errands section), ADR 0499 (an Errand ordered after: build) -->
 
 # The Spec template
 
@@ -70,8 +70,11 @@ after: land
 
 Each entry carries one or more ordering lines: `after: land` (the Errand waits
 for this Spec's Checkpoint to land), `before: land` (the land waits for the
-Errand) or `after: <Errand title>` (another Errand in this section). The ordering
-lines become blocks edges; the Errand's own body never carries them.
+Errand), `after: <Errand title>` (another Errand in this section) or
+`after: build <work>` (the Errand needs the work of one of this Spec's
+Build-sliceable Implementation Decisions, named by heading or clear gist; it may
+repeat, and slicing makes each Build delivering that work block the Errand). The
+ordering lines become blocks edges; the Errand's own body never carries them.
 
 An entry may instead adopt an existing open Errand by id, so a corrected Spec holds
 an Errand rather than filing a duplicate:
@@ -81,6 +84,6 @@ an Errand rather than filing a duplicate:
 errand: <id>
 before: land
 
-An adopted entry has an `errand: <id>` line, its ordering lines and no Steps body.
+An adopted entry has an `errand: <id>` line, its ordering lines (`after: build <work>` included) and no Steps body.
 Slicing files nothing for it and only adds its missing ordering edges; the Errand
 keeps its own body and origin.

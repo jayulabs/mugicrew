@@ -42,9 +42,9 @@ type Outcome struct {
 	Edged              []string // members paused behind-mainline now blocked by ID and unpaused (ADR 0420)
 }
 
-// Seams are Request's bd, git and forge reads, vars so tests script them.
+// Seams are Request's git and forge reads, vars so tests script them. Its bd reads and
+// writes are inline helper calls, on whatever bd.Core is installed.
 type Seams struct {
-	Show       func(id string) (bd.Bead, error)
 	Repo       func(b bd.Bead) (git.Repo, string) // the bead's repo, "" for the cwd's
 	Strategy   func() (string, error)
 	Fetch      func(r git.Repo) error // FetchMainline, gitlab only
@@ -54,16 +54,11 @@ type Seams struct {
 	Base       func(r git.Repo) (string, error)
 	Head       func(r git.Repo, ref string) (string, error)
 	IsAncestor func(r git.Repo, a, b string) bool
-	Spawn      func(parent string, s bd.Successor) (id string, created bool, err error)
 	FindOpenMR func(r git.Repo, branch string) (*forge.MR, error)
-	Members    func(id string) ([]bd.Bead, error) // a Checkpoint's children, any status
-	AddBlocker func(blocked, blocker string) error
-	Unpause    func(id, cause string) error
 }
 
 // Real is the production wiring.
 var Real = Seams{
-	Show:      bd.Show,
 	Repo:      contexts.RepoDirOf,
 	Strategy:  git.LandStrategyName,
 	Fetch:     func(r git.Repo) error { _, err := r.FetchMainline(); return err },
@@ -79,10 +74,6 @@ var Real = Seams{
 	Base:       func(r git.Repo) (string, error) { return r.ResolveProbeBase() },
 	Head:       func(r git.Repo, ref string) (string, error) { return r.Head(ref) },
 	IsAncestor: func(r git.Repo, a, b string) bool { return r.IsAncestor(a, b) },
-	Spawn:      bd.SpawnChildIfAbsent,
-	Members:    bd.ListChildren,
-	AddBlocker: bd.Blocks,
-	Unpause:    bd.Unpause,
 	FindOpenMR: func(r git.Repo, branch string) (*forge.MR, error) {
 		p, err := r.ForgeProject()
 		if err != nil {
@@ -99,7 +90,7 @@ func refuse(format string, a ...any) (Outcome, error) {
 // Request files a requested rebase on container id (Spec FR 1, 3–11, 19). A refusal is
 // an Outcome, not an error; an error is an infrastructure failure and files nothing.
 func Request(s Seams, id string) (Outcome, error) {
-	c, err := s.Show(id)
+	c, err := bd.Show(id)
 	if err != nil {
 		if bd.IsNotFound(err) {
 			return refuse("no such bead %s: %v", id, err)
@@ -111,6 +102,11 @@ func Request(s Seams, id string) (Outcome, error) {
 	}
 	if !c.Open() {
 		return refuse("%s is closed", id)
+	}
+	if owner, err := bd.ForeignBranch(c); err != nil {
+		return Outcome{}, err
+	} else if owner != "" { // before anything is filed: another Device's container takes no child from here
+		return refuse("%s", bd.BranchOnLine(owner))
 	}
 	repo, _ := s.Repo(c)
 	branch := git.BranchName(string(c.Kind), c.ID)
@@ -154,18 +150,21 @@ func Request(s Seams, id string) (Outcome, error) {
 		}
 		return out, nil
 	}
-	succ := bd.Successor{Kind: contract.KindConflict, Title: nami.RequestedCheckpointTitle(c.ID), Description: nami.RequestedCheckpointBody(c.ID, base, tip)}
+	// ADR 0469 (mugicrew-rebase-remnant-write-sites-are-ruled-per-site…) §5: jinbe's own Conflict spawn can
+	// race this one; the rare duplicate is accepted, so the create names that class.
+	race := bd.AcceptedRace("0469", "3: rebase conflict")
+	succ := bd.Successor{Kind: contract.KindConflict, Title: nami.RequestedCheckpointTitle(c.ID), Description: nami.RequestedCheckpointBody(c.ID, base, tip), Serializer: race}
 	if c.Kind == contract.KindChart {
 		succ = bd.Successor{Kind: contract.KindChartConflict, Title: nami.RequestedChartTitle(c.Title),
-			Description: nami.ChartConflictBody(c.ID, base, tip, nami.ConflictRequested, nil)}
+			Description: nami.ChartConflictBody(c.ID, base, tip, nami.ConflictRequested, nil), Serializer: race}
 	}
-	childID, created, err := s.Spawn(c.ID, succ)
+	childID, created, err := bd.SpawnChildIfAbsent(c.ID, succ)
 	if err != nil {
 		return Outcome{}, err
 	}
 	out := Outcome{Result: Filed, ID: childID, Title: succ.Title, Base: base}
 	if !created {
-		kid, err := s.Show(childID)
+		kid, err := bd.Show(childID)
 		if err != nil {
 			return Outcome{}, err
 		}
@@ -178,7 +177,7 @@ func Request(s Seams, id string) (Outcome, error) {
 		}
 	}
 	if c.Kind == contract.KindCheckpoint {
-		if out.Edged, err = edgeBehindMainline(s, c.ID, childID); err != nil {
+		if out.Edged, err = edgeBehindMainline(c.ID, childID); err != nil {
 			return Outcome{}, err
 		}
 	}
@@ -197,8 +196,8 @@ func Request(s Seams, id string) (Outcome, error) {
 // edgeBehindMainline makes each open member of checkpoint labelled paused:behind-mainline wait on
 // rebaseID, then lifts that pause (ADR 0420): edge before lift, so a crash between the
 // two leaves the Build held, never free. Other members are left unblocked.
-func edgeBehindMainline(s Seams, checkpoint, rebaseID string) ([]string, error) {
-	kids, err := s.Members(checkpoint)
+func edgeBehindMainline(checkpoint, rebaseID string) ([]string, error) {
+	kids, err := bd.ListChildren(checkpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -207,10 +206,10 @@ func edgeBehindMainline(s Seams, checkpoint, rebaseID string) ([]string, error) 
 		if !k.Open() || !slices.Contains(bd.PausedCauses(k), bd.PausedBehindMainline) {
 			continue
 		}
-		if err := s.AddBlocker(k.ID, rebaseID); err != nil {
+		if err := bd.Blocks(k.ID, rebaseID); err != nil {
 			return edged, err
 		}
-		if err := s.Unpause(k.ID, bd.PausedBehindMainline); err != nil {
+		if err := bd.Unpause(k.ID, bd.PausedBehindMainline); err != nil {
 			return edged, err
 		}
 		edged = append(edged, k.ID)

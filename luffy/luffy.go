@@ -20,9 +20,11 @@ import (
 	"log/slog"
 	"strings"
 
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/registry"
 )
@@ -44,7 +46,7 @@ var _ contract.Crewmate = Luffy{}
 // Sanji.Run (FR33). The receiver's Context carries through to the reconciled Chart.
 func (l Luffy) Run(ctx contract.Ctx, bead contract.Bead) error {
 	if bead.Kind == contract.KindApproval {
-		return runApproval(ctx, bead)
+		return holdApprovalUnread(bead.ID, runApproval(ctx, bead))
 	}
 	if bead.Kind != contract.KindSignal {
 		return fmt.Errorf("luffy.Run: kind %q is neither a Signal nor an Approval", bead.Kind)
@@ -264,17 +266,12 @@ const (
 	offHistoryLine       = "auto-approved (AFK, auto-approve off at run start)"
 )
 
-// AutoApprove is the layered [approvals] auto_approve read the AFK arm needs: whether
-// it is on and the layer in force ("local" | "config.toml" | "default").
-type AutoApprove struct {
-	On     bool
-	Source string
+// ResolveApproval is the run-start Decision for an Approval and its container (Spec
+// D5), wired by main to loop.ResolveApproval (luffy cannot import loop) and faked by
+// tests. Unwired it reads fallthrough off.
+var ResolveApproval = func(approval, container bd.Bead) approvalmode.Decision {
+	return approvalmode.Decision{Mode: registry.HITL, Reason: approvalmode.Fallthrough, Source: "default"}
 }
-
-// ReadAutoApprove is the layered auto-approve read (ADR 0353), wired by main to
-// loop.ReadAutoApprove (luffy cannot import loop) and faked by tests. Unwired it
-// reads off.
-var ReadAutoApprove = func() AutoApprove { return AutoApprove{Source: "default"} }
 
 // MRPort is the seam to the container's Merge Request: Open opens it for an Approval (ADR 0185),
 // Draft reads it for the re-approval rule (Spec FR 19–24).
@@ -292,14 +289,24 @@ var ApprovalMR = MRPort{
 	Draft: func(container bd.Bead) (open, draft bool, err error) { return false, false, nil },
 }
 
-// afkHistoryLine picks the closing History line from one read: on from the machine-
-// local layer names it; on from any other layer is the Workspace line; off (flipped
-// after dispatch, ADR 0346 §4) is the off-at-run-start line.
-func afkHistoryLine(a AutoApprove) string {
+// afkHistoryLine is the closing History line, a function of the run-start Decision
+// (Spec FR 21–23). Every line keeps the auto-approved (AFK prefix.
+func afkHistoryLine(d approvalmode.Decision) string {
+	switch d.Reason {
+	case approvalmode.Rule:
+		if d.Mode == registry.AFK {
+			return fmt.Sprintf("auto-approved (AFK, rule %d %s (%s))", d.Index, d.Layer, d.Label)
+		}
+		return fmt.Sprintf("auto-approved (AFK, rule %d %s (%s) says HITL at run start)", d.Index, d.Layer, d.Label)
+	case approvalmode.Unusable:
+		return "auto-approved (AFK, rules unusable at run start)"
+	case approvalmode.PathsUnreadable:
+		return "auto-approved (AFK, paths unreadable at run start)"
+	}
 	switch {
-	case !a.On:
+	case d.Mode != registry.AFK:
 		return offHistoryLine
-	case a.Source == "local":
+	case d.Source == "local":
 		return localHistoryLine
 	}
 	return workspaceHistoryLine
@@ -397,6 +404,27 @@ func approvalPromptAFKWait(approvalID string, chart, hasSpec bool, surgeries []b
 	return fmt.Sprintf(approvalAFKWaitHead+coreFor(chart)+approvalAFKWaitTail, approvalID, surgerySlot(hasSpec, surgeries), "", contract.DraftInstruction(approvalID), diffForPacket)
 }
 
+// holdApprovalUnread is the AFK Approval's wait for an unreadable Bead Graph root (Spec D5): the
+// retryable root-read error leaves the Approval open and returns nil, so the loop never counts it
+// toward auto-approve:failed. It is logged once per wait through bd.HoldGraphUnread, whose marker
+// line is written under the Approval's claim and dropped by the first run that gets past the read.
+// Any other err (nil included) is returned unchanged.
+func holdApprovalUnread(id string, err error) error {
+	a, serr := bd.Show(id)
+	if serr != nil {
+		return err // no body to dedup on: surface the run's error rather than hold unseen
+	}
+	write := func(b bd.Bead, edit func(string) string) {
+		if !a.Open() {
+			return // a closed Approval keeps its body
+		}
+		if werr := bd.EditBodyUnder(b.ID, edit, bd.UnderClaim(b.ID)); werr != nil {
+			slog.Warn("approval.dedup_write_failed", append(eventlog.BeadAttrs(b), "err", werr)...)
+		}
+	}
+	return bd.HoldGraphUnread(write, a, "approval.graph_unread", err, eventlog.BeadAttrs(a))
+}
+
 // runApproval is the AFK Approval arm (Spec D8, the Usopp hybrid): run the
 // headless session that writes the Decision Packet, check its outcome line and the
 // written packet, then hand the approved close to the publish with the session's
@@ -423,9 +451,9 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 	if err != nil {
 		return fmt.Errorf("luffy.Run: approval %s: %w", bead.ID, err)
 	}
-	auto := ReadAutoApprove()
-	line := afkHistoryLine(auto)                            // read once: the prompt and the check share it
-	waits := strategy == git.LandStrategyGitlab && !auto.On // push takes the non-gitlab leg; the human's un-draft approves: no History ending
+	decision := ResolveApproval(a, parent)
+	line := afkHistoryLine(decision)                                              // resolved once: the prompt, the check and the MR share it
+	waits := strategy == git.LandStrategyGitlab && decision.Mode == registry.HITL // push takes the non-gitlab leg; the human's un-draft approves: no History ending
 	prompt := approvalPromptAFK(bead.ID, chart, hasSpec, surgeries, line)
 	if waits {
 		line, prompt = "", approvalPromptAFKWait(bead.ID, chart, hasSpec, surgeries)
@@ -480,6 +508,7 @@ func runApproval(ctx contract.Ctx, bead contract.Bead) error {
 // after it, to hold a packet beyond them, and to end Approval History with the run's
 // auto-approved line.
 func checkPacket(body, pin, patchID, line string) error {
+	body = bd.RemoveBodyLine(body, bd.GraphUnreadPrefix) // Go's wait marker is not the packet's
 	pinLine := git.CommitPin(pin)
 	lines := strings.SplitN(strings.TrimSpace(body), "\n", 3)
 	if strings.TrimSpace(lines[0]) != pinLine {

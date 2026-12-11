@@ -18,6 +18,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +26,7 @@ import (
 	"io"
 	"jayulabs.org/mugicrew/agentprofile"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -40,19 +42,26 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
 
+	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/brook"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/claudecode"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/franky"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/hitlclaim"
 	"jayulabs.org/mugicrew/jinbe"
 	"jayulabs.org/mugicrew/jira"
+	"jayulabs.org/mugicrew/launchlock"
+	"jayulabs.org/mugicrew/liveclaims"
+	"jayulabs.org/mugicrew/location"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
 	"jayulabs.org/mugicrew/luffy"
@@ -78,15 +87,22 @@ var (
 	interactiveExec = func(cmd *exec.Cmd) error { return cmd.Run() }
 	dropDrafts      = session.DropDrafts
 	publishDrafts   = session.PublishDrafts
+	// syncPublished is the graph sync after a clean session's Drafts publish (trigger
+	// publish, Spec mc-wuaek.10 FR20, D7), as hitl-run does: the beads the session filed
+	// reach the sync remote before the other Device mints the same ids. Bounded; a
+	// failure never fails the session; a graph with no sync remote makes it a no-op.
+	syncPublished = func() {
+		graphsync.Auto(os.Getenv("BEADS_DIR"), eventlog.SyncPublish, 30*time.Second)
+	}
 )
 
 func main() {
-	defer func() { afterVerb() }()
-	luffy.ReadAutoApprove = func() luffy.AutoApprove {
-		a := loop.ReadAutoApprove()
-		return luffy.AutoApprove{On: a.On, Source: a.Source}
-	}
+	defer func() { afterVerb(); graphsync.Drain(exitDrain) }()
+	luffy.ResolveApproval = loop.ResolveApproval
 	loop.ClearHolds = jinbe.ClearHolds
+	graphsync.LiveClaims = liveclaims.Scan
+	bd.AfterRelease = func(t time.Time) { graphsync.AutoRelease(os.Getenv("BEADS_DIR"), t, 30*time.Second) }
+	bd.SyncRemote = bd.CachedSyncRemote(probeSyncRemote, time.Minute)
 	luffy.ApprovalMR = luffy.MRPort{Open: jinbe.OpenApprovalMR, Draft: jinbe.ApprovalMRDraft}
 	if len(os.Args) > 1 && os.Args[1] == "hitl-hook" { // hidden: a HITL pane's Claude Code hook (ADR 0099)
 		session.HitlHook(os.Stdin, autoExitAt, backgroundGraceAt) // first, before anything that can fail: it always exits 0
@@ -144,6 +160,7 @@ func main() {
 	}
 	warn := func(msg string) { fmt.Fprintln(os.Stderr, msg) }
 	slog.SetDefault(eventlog.Open(warn).Logger(args[0])) // proc is the verb: loop, reconcile, signal, ps
+	syncBeforeVerb(args)
 	switch {
 	case args[0] == "signal" && len(args) >= 2 && args[1] == "new":
 		err = runSignalNew(args[2:])
@@ -155,6 +172,10 @@ func main() {
 		err = runErrandNew(args[2:], os.Stdout)
 	case args[0] == "errand" && len(args) >= 2 && args[1] == "relabel":
 		err = runErrandRelabel(args[2:], os.Stdout)
+	case args[0] == "bdserver":
+		err = runBdServerRepoint(args[1:], os.Stdout)
+	case args[0] == "bdroot":
+		err = runGraphRootFill(args[1:], os.Stdout)
 	case args[0] == "task":
 		err = runRetiredTask(args[1:])
 	case args[0] == "intake" && len(args) >= 2 && args[1] == "jira":
@@ -171,6 +192,8 @@ func main() {
 		err = runSequence(args[1:], os.Stdout)
 	case args[0] == "probe":
 		err = runProbe(args[1:], os.Stdout)
+	case args[0] == "worklog":
+		err = runWorklog(args[1:], os.Stdout)
 	case args[0] == "surgery" && len(args) >= 2 && args[1] == "new":
 		err = runSurgeryNew(args[2:])
 	case args[0] == "surgery" && len(args) >= 2 && args[1] == "end":
@@ -209,6 +232,12 @@ func main() {
 		exit(runCheckup(args[1:], os.Stderr))
 	case args[0] == "backup":
 		exit(runBackup(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "history":
+		exit(runHistory(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "sync":
+		exit(runSync(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "remotes":
+		exit(runRemotes(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "upgrade":
 		exit(runUpgrade(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "ps":
@@ -254,6 +283,8 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew -C <dir> ...       run in the Workspace containing <dir>
   mugicrew signal new --title T --description D            file a Signal
   mugicrew signal offshoot --from <cause> --drafted-by <bead> --order follow-up|prerequisite|none [--outside <why>] [--dry-run] --title T --description D  file an offshoot Signal ordered against its cause's container
+  mugicrew bdroot fill  seed the Graph id row by the cold scan (doctor fix runs it)
+  mugicrew bdserver repoint --pid <holder> --port <port>  re-point bd's pid and port files at a bd-spawned holder (doctor fix runs it)
   mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] --title T --description D  file an Errand in the Initiative of the member it is ordered against
   mugicrew intake jira <KEY>                                file a Jira work item as a Signal
   mugicrew latch jira <KEY> --blocks <bead>...             hold beads until a Jira ticket is Done
@@ -264,7 +295,9 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew surgery new --title T [--problem P] [--checkpoint ID]  file a Surgery on a fresh Checkpoint, or join ID
   mugicrew surgery end <surgery-id>                         end a Surgery
   mugicrew probe mr (<ref> | --branch <b>) | pipeline <ref> (<id> | --main) | landed <id> | foreign [--context <c>]  print one word of MR or pipeline state, read-only
-  mugicrew backup push [--force]                            push the Bead Graph's unpushed commits to its backup remote (--force: a human's forced push)
+  mugicrew history bound                                    Bounding: bring the live store and the relays within the History window, after a backup push
+  mugicrew remotes own                                      own the Bead Graph's backup and sync remotes from this path and Device (asks y/N; never pushes)
+  mugicrew backup push [--force]                            push the Bead Graph's unpushed commits to its backup remote (--force: only seeds a backup remote that has no main)
   mugicrew checkup <bead> [--problem "<one line>"]          repair a broken bead in a Chopper session
   mugicrew checkup close <checkup> --reason "<reason>"      close a Checkup and lift its target's fence
   mugicrew remnant <remnant> drop|offshoot|respin           take a Remnant's exit: delete its refs, file one offshoot Signal, or respin it as a new Checkpoint
@@ -272,9 +305,11 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew pivot escalate <pivot-id> --evidence <file> [--carries <id,…>]  re-chart a pivot from its evidence
   mugicrew pivot dismiss <pivot-id> --gist <g> [--critique <file>] [--rewrite <ask>=<file>]... --drafted-by <lead>  refile or rewrite a pivot's FR as Critiques and close it dismissed
   mugicrew pivot amend <pivot-id> --gist <g> --amendment "<FR> — <decision> — rejected: <options>" [--critique <file>] --drafted-by <lead>  write a pivot's AMENDMENT on its Spec and Asks and close it amended
+  mugicrew worklog [--from D] [--to D] [--sessions] [--format text|csv|json]  print the Work log as a timesheet: per-day totals, or one line per session (needs [worklog] enabled to have rows)
   mugicrew pivot raise <errand> [--pivot <f>] [--critique <f>] [--merge-into <pivot> <f>]  probe an Errand's held Checkpoint, or raise a pivot or Critique on it
   mugicrew duplicate <dup> <original>   close a duplicate duplicate: <original>, keeping the supersedes lineage
   mugicrew withdraw <head> [--discard]  drop any unclosed chain head, Errand or Latch (initiative withdraw is its alias)
+  mugicrew withdraw <build> [<build>...] (--fr <n>... | --no-fr) --why <why> [--discard]  drop unwanted Builds of one Checkpoint, amending the Spec per dropped FR; the Builds after them are released
   mugicrew initiative cancel <initiative> --why <text> [--release <head>]... [--discard]  drop an Initiative and its member chains
   mugicrew initiative adopt <head> <initiative> | release <head>  move a chain into or out of an Initiative
   mugicrew reconcile <id> [--spec <body-file> | --initiative <body-file>] [--title <t>]  drive a bead to its next state
@@ -368,7 +403,7 @@ func requireGraph(args []string) error {
 		args[0] == "signal" && len(args) >= 2 && (args[1] == "new" || args[1] == "triage" || args[1] == "offshoot") ||
 		args[0] == "errand" && len(args) >= 2 && (args[1] == "new" || args[1] == "relabel") ||
 		args[0] == "triage" && len(args) >= 2 && (args[1] == "locate" || args[1] == "member") ||
-		args[0] == "probe" || args[0] == "backup" || args[0] == "upgrade" ||
+		args[0] == "probe" || args[0] == "worklog" || args[0] == "backup" || args[0] == "history" || args[0] == "sync" || args[0] == "remotes" || args[0] == "upgrade" ||
 		args[0] == "intake" && len(args) >= 2 && args[1] == "jira" ||
 		args[0] == "latch" && len(args) >= 2 && (args[1] == "jira" || args[1] == "mr") ||
 		args[0] == "surgery" && len(args) >= 2 && (args[1] == "new" || args[1] == "end") ||
@@ -376,11 +411,7 @@ func requireGraph(args []string) error {
 	if !user {
 		return nil
 	}
-	root, err := git.RepoRoot()
-	if err != nil {
-		return err
-	}
-	dir, err := bd.GraphDir(root)
+	dir, err := graphDirFromRoot()
 	if err != nil {
 		return err
 	}
@@ -394,6 +425,53 @@ func requireGraph(args []string) error {
 	return nil
 }
 
+// checkLocation is the location-record check, a var so tests stub it.
+var checkLocation = location.Check
+
+// probeSyncRemote reads whether the graph has a sync remote it owns. The graph is BEADS_DIR when
+// set, else the one resolved from the repo root (in-tree or routed), as inheritGraph does;
+// it only reads, never exports BEADS_DIR. Any error (no root, no graph, a read failure) is
+// recorded for doctor and reads "no remote": a Device never refuses on a guess.
+func probeSyncRemote() bool {
+	dir, err := probeGraphDir()
+	ok := false
+	if err == nil {
+		_, ok, err = backup.RemoteByName(dir, backup.SyncRemoteName)
+	}
+	if err == nil && ok {
+		// A graph that does not own its remotes reads as having no sync remote, so no
+		// gate offers a refereed act it cannot complete. A location that cannot be
+		// worked out fails closed the same way.
+		var v location.Verdict
+		if v, err = checkLocation(dir); err == nil {
+			ok = v.Owned()
+		}
+	}
+	syncRemoteErrMu.Lock()
+	syncRemoteErr = err
+	syncRemoteErrMu.Unlock()
+	return err == nil && ok
+}
+
+// graphDirFromRoot resolves the Bead Graph from the git repo root (in-tree or routed):
+// the one resolution requireGraph, inheritGraph and the sync-remote probe share.
+func graphDirFromRoot() (string, error) {
+	root, err := git.RepoRoot()
+	if err != nil {
+		return "", err
+	}
+	return bd.GraphDir(root)
+}
+
+// probeGraphDir is the graph the sync-remote probe reads: a non-empty BEADS_DIR, else
+// graphDirFromRoot.
+func probeGraphDir() (string, error) {
+	if dir := os.Getenv("BEADS_DIR"); dir != "" {
+		return dir, nil
+	}
+	return graphDirFromRoot()
+}
+
 // inheritGraph is the non-refusing counterpart of requireGraph for the internal
 // verbs ps and abort: a bare shell has no BEADS_DIR, so resolve the graph the
 // dispatcher used and export it, else liveness reads the wrong lock dir. A graph
@@ -402,10 +480,8 @@ func inheritGraph() {
 	if os.Getenv("BEADS_DIR") != "" {
 		return
 	}
-	if root, err := git.RepoRoot(); err == nil {
-		if dir, err := bd.GraphDir(root); err == nil {
-			os.Setenv("BEADS_DIR", dir)
-		}
+	if dir, err := graphDirFromRoot(); err == nil {
+		os.Setenv("BEADS_DIR", dir)
 	}
 }
 
@@ -431,9 +507,45 @@ func runAbort(argv []string, w io.Writer) error {
 // recoverBead is Chopper's repair (ADR 0127) and listStranded its listing, vars so
 // the CLI's tests stub them.
 var (
-	recoverBead  = chopper.Recover
-	listStranded = chopper.List
+	recoverBead     = chopper.Recover
+	listStranded    = chopper.List
+	assessRelease   = chopper.AssessRelease
+	releaseAssessed = chopper.ReleaseAssessed
+	recoverIn       = io.Reader(os.Stdin)
 )
+
+// releaseHeldClaim is recover on a bead another Device holds (Spec mc-wuaek.26 D5): a
+// refusal in one line, or the confirmation and a [y/N] before the refereed release. Anything
+// but y or yes writes nothing and exits 1.
+func releaseHeldClaim(a *chopper.ReleaseAssessment, w, errw io.Writer) int {
+	if !a.Offer {
+		fmt.Fprintln(errw, a.Refusal)
+		return 1
+	}
+	for _, l := range a.Confirmation() {
+		fmt.Fprintln(w, l)
+	}
+	fmt.Fprint(w, "[y/N] ")
+	line, _ := bufio.NewReader(recoverIn).ReadString('\n')
+	if ans := strings.ToLower(strings.TrimSpace(line)); ans != "y" && ans != "yes" {
+		fmt.Fprintln(w, "not released")
+		return 1
+	}
+	r, err := releaseAssessed(a)
+	for _, l := range r.Lines {
+		fmt.Fprintln(w, l)
+	}
+	var f *chopper.Failed
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &f):
+		fmt.Fprintln(errw, err)
+		return 2
+	}
+	fmt.Fprintln(errw, err)
+	return 1
+}
 
 // runRecover is `mugicrew recover [<bead-id> [--force] [--discard]]`. With no
 // argument it prints the stranded beads, a pure view. With a bead there is no
@@ -441,7 +553,7 @@ var (
 // acted, then any pause left, and exits 0 repaired or nothing to recover, 1
 // refused or a usage error, 2 a failed step (ADR 0127 §9).
 func runRecover(argv []string, w, errw io.Writer) int {
-	loop.StampModeSnapshots()
+	loop.StampModeSnapshotsFromOpen()
 	if len(argv) == 0 {
 		if err := listStranded(w); err != nil {
 			fmt.Fprintln(errw, err)
@@ -462,6 +574,12 @@ func runRecover(argv []string, w, errw io.Writer) int {
 	if err != nil || id == "" || fs.NArg() > 0 {
 		fmt.Fprintln(errw, "usage: mugicrew recover [<bead-id> [--force] [--discard]]")
 		return 1
+	}
+	if a, err := assessRelease(id); err != nil {
+		fmt.Fprintln(errw, err)
+		return 1
+	} else if a != nil {
+		return releaseHeldClaim(a, w, errw)
 	}
 	r, err := recoverBead(id, chopper.Opts{Discard: *discard, Force: *force})
 	for _, l := range r.Lines {
@@ -601,7 +719,7 @@ func runBare(watch bool) error {
 	if mouse {
 		opts = append(opts, tea.WithMouseAllMotion())
 	}
-	_, err = tea.NewProgram(tui.New(newCtx(), crew()).WithLog(evlog).WithUsage(claudecode.ReadUsage).WithRelease(tuiReleaseCheck).WithSwap(tuiSwapPath(), version).WithWatch(watch).WithMouse(mouse).WithTheme(loop.ReadTheme().Name), opts...).Run()
+	_, err = tea.NewProgram(tui.New(newCtx(), crew()).WithLog(evlog).WithUsage(claudecode.ReadUsage).WithSync(tuiSync).WithRelease(tuiReleaseCheck).WithSwap(tuiSwapPath(), version).WithWatch(watch).WithMouse(mouse).WithTheme(loop.ReadTheme().Name), opts...).Run()
 	return err
 }
 
@@ -677,23 +795,52 @@ func runInteractive(ac contract.AgentCommand, resolve func() (string, func(), er
 	if len(ac.Argv) == 0 {
 		return errors.New("launch command has empty argv")
 	}
-	if cerr := eventlog.RecordClaim(b, "claim.taken", bd.Claim(b.ID)); cerr != nil {
-		var held *bd.HeldError
-		switch {
-		case errors.As(cerr, &held):
-			return fmt.Errorf("%s is claimed by %s — not launched; drop its session, or run: bd unclaim %s --force once %s is gone", b.ID, held.Holder, b.ID, held.Holder)
-		case errors.Is(cerr, bd.ErrClaimedSince):
-			return fmt.Errorf("%s is already in_progress under this actor (a live TUI session, or a stranded claim) — not launched; drop its session, or run: bd unclaim %s", b.ID, b.ID)
+	// The claim, the leftover-Drafts delete and the cwd resolve run under the bead's
+	// launch lock (ADR 0440 §1, §5); it is released before the session execs, which
+	// blocks for the life of the session (§2).
+	var (
+		cwd      string
+		teardown func()
+		claimed  bool
+	)
+	var releaseSession func()
+	lerr := launchlock.With(b.ID, func() error {
+		// The session lock is taken inside the launch lock and outlives it: held until
+		// the agent exits and settleTriage has run, so another Device reads this
+		// triage live (Spec D7).
+		var herr error
+		if releaseSession, herr = launchlock.Hold(b.ID); herr != nil {
+			return fmt.Errorf("%s: %w", b.ID, herr)
 		}
-		return fmt.Errorf("claim: %w", cerr)
-	}
-	defer func() { err = errors.Join(err, settleTriage(b)) }()
-	if err := dropDrafts(b, bd.UnderClaim(b.ID)); err != nil {
+		if cerr := eventlog.RecordClaim(b, "claim.taken", hitlclaim.Take(b.ID)); cerr != nil {
+			var held *bd.HeldError
+			var refusal *hitlclaim.Refusal
+			switch {
+			case errors.As(cerr, &refusal):
+				return refusal
+			case errors.As(cerr, &held):
+				return fmt.Errorf("%s is claimed by %s — not launched; drop its session, or run: bd unclaim %s --force once %s is gone", b.ID, held.Holder, b.ID, held.Holder)
+			case errors.Is(cerr, bd.ErrClaimedSince):
+				return fmt.Errorf("%s is already in_progress under this actor (a live TUI session, or a stranded claim) — not launched; drop its session, or run: bd unclaim %s", b.ID, b.ID)
+			}
+			return fmt.Errorf("claim: %w", cerr)
+		}
+		claimed = true
+		if err := dropDrafts(b, bd.UnderClaim(b.ID)); err != nil {
+			return err
+		}
+		var err error
+		cwd, teardown, err = resolve()
 		return err
+	})
+	if releaseSession != nil {
+		defer releaseSession() // registered first, so it runs after settleTriage
 	}
-	cwd, teardown, err := resolve()
-	if err != nil {
-		return err
+	if claimed {
+		defer func() { err = errors.Join(err, settleTriage(b)) }()
+	}
+	if lerr != nil {
+		return lerr
 	}
 	defer teardown()
 	cmd := exec.Command(ac.Argv[0], ac.Argv[1:]...)
@@ -718,7 +865,9 @@ func runInteractive(ac contract.AgentCommand, resolve func() (string, func(), er
 	metered := readCost()
 	cost, follow := session.Handoff(attrs, metered, spawnFollower)
 	if err == nil {
-		err = publishDrafts(b.ID, attrs)
+		if err = publishDrafts(b.ID, attrs); err == nil {
+			syncPublished()
+		}
 	}
 	follow()
 	eventlog.RecordHitlExited(append(attrs, cost...), err)
@@ -1316,6 +1465,7 @@ func runLoop(m loopMarkers) error {
 	l := &loop.Loop{
 		Upgrade:     &installedUpgrader{},
 		UpgradeGate: unattendedUpgradeEnabled,
+		WorklogTick: func() { session.RecordWorklogSetting(); session.RecoverWorklogOnTick() },
 		SwapPath:    swapPath,
 		Ctx:         newCtx(),
 		Crew:        crew(),
@@ -1532,6 +1682,9 @@ func runReconcile(argv []string) error {
 	bead, err := bd.Show(argv[0])
 	if err != nil {
 		return err
+	}
+	if err := bd.RefuseForeignBranch(bead); err != nil { // another Device's container takes no child from here
+		return fmt.Errorf("reconcile: %w", err)
 	}
 	file := *specFile
 	if *iniFile != "" {
@@ -2113,29 +2266,49 @@ func runLatchMR(argv []string, w io.Writer) error {
 // launches nothing: the Surgery starts idle, and l in the TUI opens its first
 // session (ADR 0095 §6).
 func runSurgeryNew(argv []string) error {
-	const usage = "surgery new: --title is required (usage: mugicrew surgery new --title T [--problem P] [--checkpoint ID | --initiative ID])"
+	const usage = "surgery new: --title is required (usage: mugicrew surgery new --title T [--problem P] [--checkpoint ID | --initiative ID [--context NAME]])"
 	fs := flag.NewFlagSet("surgery new", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // main prints the error once; don't let flag print it too
 	title := fs.String("title", "", "surgery title (required)")
 	problem := fs.String("problem", "", "one-line problem (optional)")
 	checkpoint := fs.String("checkpoint", "", "join this existing Checkpoint instead of filing a fresh one")
 	initiative := fs.String("initiative", "", "file the fresh Checkpoint into this open Initiative")
-	if err := fs.Parse(argv); err != nil || fs.NArg() != 0 || *title == "" || (*checkpoint != "" && *initiative != "") {
+	context := fs.String("context", "", "file the fresh Checkpoint into this declared context")
+	if err := fs.Parse(argv); err != nil || fs.NArg() != 0 || *title == "" || (*checkpoint != "" && (*initiative != "" || *context != "")) {
 		return errors.New(usage)
+	}
+	repoDir := ""
+	if *context != "" { // before any fetch or create: a typo leaves nothing behind
+		declared := contexts.Contexts(".")
+		if _, ok := declared[*context]; !ok {
+			if len(declared) == 0 {
+				return fmt.Errorf("surgery new: unknown context %q (no contexts are declared)", *context)
+			}
+			names := slices.Sorted(maps.Keys(declared))
+			return fmt.Errorf("surgery new: unknown context %q (declared: %s)", *context, strings.Join(names, ", "))
+		}
+		repoDir = contexts.Repos()[*context]
 	}
 
 	if *checkpoint != "" {
 		id, err := bd.NewSurgeryOnUnder(*checkpoint, *title, *problem, bd.AcceptedRace("0459", "3: surgery joins checkpoint"))
 		if err != nil {
+			if id != "" {
+				return fmt.Errorf("surgery new: left Draft %q: %w", id, err)
+			}
 			return fmt.Errorf("surgery new: %w", err)
 		}
 		fmt.Println(id)
 		return nil
 	}
-	id, cp, err := bd.NewSurgeryUnder(*title, *problem, *initiative, readInitiatives().Required, bd.AcceptedRace("0459", "3: surgery fresh checkpoint"))
+	id, cp, err := bd.NewSurgeryIn(*title, *problem, *initiative, *context, repoDir, readInitiatives().Required, bd.AcceptedRace("0459", "3: surgery fresh checkpoint"))
 	if err != nil {
 		if id != "" || cp != "" {
-			return fmt.Errorf("surgery new: filed Checkpoint %q, Surgery %q before: %w", cp, id, err)
+			return fmt.Errorf("surgery new: left behind Checkpoint %q, Surgery %q: %w", cp, id, err)
+		}
+		var bl *bd.BranchLeft
+		if !errors.As(err, &bl) && !strings.HasPrefix(err.Error(), "surgery new:") {
+			return fmt.Errorf("surgery new: %w", err)
 		}
 		return err
 	}
@@ -2146,7 +2319,7 @@ func runSurgeryNew(argv []string) error {
 // runIntegrate is `mugicrew integrate` (Spec D3): no arguments, the bead
 // read off the cwd's effort/<id> branch; it returns session.Integrate's exit code
 // (0 integrated or nothing ahead, 2 rebase or held conflict, 3 container landed, 4 no cut point,
-// 5 refused off its pinned tip, 1 transient). by is backstop for the Go backstop's child, agent inside a
+// 5 refused off its pinned tip or on another Device's stamp, 1 transient). by is backstop for the Go backstop's child, agent inside a
 // dispatched effort or a HITL pane, else human.
 func runIntegrate(argv []string) int {
 	if len(argv) != 0 {
@@ -2176,6 +2349,12 @@ func runIntegrate(argv []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return session.ExitTransient
+	}
+	if os.Getenv(session.BackstopEnv) == "" { // the backstop runs inside an effort, which only the Device that cut it holds
+		if err := bd.RefuseForeignBranch(b); err != nil {
+			fmt.Fprintln(os.Stderr, "integrate:", err)
+			return session.ExitOffPin // refused: retrying never clears another Device's stamp
+		}
 	}
 	// ADR 0168 §2: only a bead carrying context: can sit in a child's tree, so an
 	// unlabelled integrate stats up the path and reads config only at repo roots
@@ -2274,23 +2453,75 @@ var (
 // an active AFK effort or has a live session; a session table that can't be read
 // refuses the act rather than guess.
 func runWithdraw(argv []string) error {
-	loop.StampModeSnapshots()
-	argv, discard := cutDiscard(argv)
-	if len(argv) != 1 || argv[0] == "" {
-		return errors.New("usage: mugicrew withdraw <head> [--discard]")
+	loop.StampModeSnapshotsFromOpen()
+	target, in, err := parseWithdraw(argv)
+	if err != nil {
+		return err
 	}
 	o, err := withdraw.LiveOpts(initiativeSessions)
 	if err != nil {
 		return err
 	}
-	o.Discard = discard
-	res, err := withdrawChain(argv[0], o)
+	o.Discard, o.Why, o.NoFR, o.FRs, o.Also = in.discard, in.why, in.noFR, in.frs, in.also
+	res, err := withdrawChain(target, o)
 	if err == nil {
-		fmt.Println("withdrawn", argv[0]+": closed", strings.Join(res.Closed, " "))
-		printSwept(os.Stdout, argv[0], res)
+		fmt.Println("withdrawn", target+": closed", strings.Join(res.Closed, " "))
+		printSwept(os.Stdout, target, res)
 		printKept(os.Stdout, res)
 	}
 	return err
+}
+
+const withdrawUsage = "usage: mugicrew withdraw <head> [--discard] | withdraw <build> [<build>...] (--fr <n>... | --no-fr) --why <why> [--discard]"
+
+// withdrawArgs are `mugicrew withdraw`'s flags; which of them the target takes is
+// the plan's call, since only the graph says whether it is a Build.
+type withdrawArgs struct {
+	discard, noFR bool
+	why           string
+	frs           []int
+	also          []string // more Builds that drop with the target
+}
+
+// parseWithdraw reads `withdraw <bead> [flags]`: --fr <n> repeats, --no-fr excludes
+// it, and a flag without its value is a usage error.
+func parseWithdraw(argv []string) (target string, in withdrawArgs, err error) {
+	var rest []string
+	for i := 0; i < len(argv); i++ {
+		switch a := argv[i]; a {
+		case "--discard":
+			in.discard = true
+		case "--no-fr":
+			in.noFR = true
+		case "--why", "--fr":
+			if i+1 >= len(argv) {
+				return "", in, fmt.Errorf("%s needs a value\n%s", a, withdrawUsage)
+			}
+			i++
+			if a == "--why" {
+				in.why = argv[i]
+				continue
+			}
+			n, cerr := strconv.Atoi(argv[i])
+			if cerr != nil || n < 1 {
+				return "", in, fmt.Errorf("--fr %q: want an FR number", argv[i])
+			}
+			in.frs = append(in.frs, n)
+		default:
+			if strings.HasPrefix(a, "--") {
+				return "", in, fmt.Errorf("unknown flag %s\n%s", a, withdrawUsage)
+			}
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) < 1 || slices.Contains(rest, "") {
+		return "", in, errors.New(withdrawUsage)
+	}
+	in.also = rest[1:]
+	if in.noFR && len(in.frs) > 0 {
+		return "", in, errors.New("--fr and --no-fr are mutually exclusive")
+	}
+	return rest[0], in, nil
 }
 
 // runDuplicate is `mugicrew duplicate <dup> <original>`: the duplicate closes
@@ -2409,6 +2640,18 @@ func printSwept(w io.Writer, head string, res withdraw.Result) {
 	if len(res.LatchReleases) > 0 {
 		fmt.Fprintf(w, "unblocks: %s\n", strings.Join(res.LatchReleases, " "))
 	}
+	for _, a := range res.Amendments {
+		fmt.Fprintf(w, "amended: %s\n", a)
+	}
+	if len(res.Critiques) > 0 {
+		fmt.Fprintf(w, "critiques closed: %s\n", strings.Join(res.Critiques, " "))
+	}
+	if len(res.BuildReleases) > 0 {
+		fmt.Fprintf(w, "released: %s\n", strings.Join(res.BuildReleases, " "))
+	}
+	if len(res.ErrandReleases) > 0 {
+		fmt.Fprintf(w, "released Errands (work dropped, left open: withdraw each too if unwanted): %s\n", strings.Join(res.ErrandReleases, " "))
+	}
 	for _, c := range res.Holds {
 		fmt.Fprintf(w, "land hold released: %s\n", c)
 	}
@@ -2426,7 +2669,7 @@ func printKept(w io.Writer, res withdraw.Result) {
 // (runWithdraw), and `adopt <head> <initiative>` / `release <head>` (Spec D5), the
 // TUI's a/A as verbs.
 func runInitiative(argv []string) error {
-	loop.StampModeSnapshots()
+	loop.StampModeSnapshotsFromOpen()
 	const usage = "usage: mugicrew initiative cancel <initiative> --why <text> [--release <head>]... [--discard] | withdraw <head> [--discard] | adopt <head> <initiative> | release <head>"
 	switch {
 	case len(argv) == 3 && argv[0] == "adopt":

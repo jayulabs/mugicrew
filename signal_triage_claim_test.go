@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,9 +26,11 @@ type triageRig struct {
 
 func newTriageRig(t *testing.T, sig bd.Bead) *triageRig {
 	t.Helper()
+	stubCommonDir(t)
 	r := &triageRig{f: bdtest.New(t, sig), run: func() error { return nil }, resolve: cwdAt("/repo")}
-	oe, od, op := interactiveExec, dropDrafts, publishDrafts
-	t.Cleanup(func() { interactiveExec, dropDrafts, publishDrafts = oe, od, op })
+	oe, od, op, osy := interactiveExec, dropDrafts, publishDrafts, syncPublished
+	t.Cleanup(func() { interactiveExec, dropDrafts, publishDrafts, syncPublished = oe, od, op, osy })
+	syncPublished = func() { r.calls = append(r.calls, "sync") }
 	// The real helpers shell out to bd, so these stand in for them over the graph:
 	// drop deletes the Signal's Drafts, publish opens them.
 	dropDrafts = func(b bd.Bead, _ bd.Serializer) error {
@@ -170,11 +173,24 @@ func TestSignalTriageSettlesClaim(t *testing.T) {
 		r.wantSignal(t, "open", "")
 	})
 
+	t.Run("a clean publish is followed by the sync, after the session", func(t *testing.T) {
+		r := newTriageRig(t, openSig())
+		if err := r.triage(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(r.calls, ","); got != "run,sync" {
+			t.Errorf("calls = %s, want run,sync", got)
+		}
+	})
+
 	t.Run("publish failure releases and returns the error", func(t *testing.T) {
 		r := newTriageRig(t, openSig())
 		publishDrafts = func(string, []any) error { return errors.New("publish boom") }
 		if err := r.triage(); err == nil || !strings.Contains(err.Error(), "publish boom") {
 			t.Errorf("err = %v", err)
+		}
+		if slices.Contains(r.calls, "sync") {
+			t.Errorf("calls = %v, a failed publish must not sync", r.calls)
 		}
 		r.wantSignal(t, "open", "")
 	})

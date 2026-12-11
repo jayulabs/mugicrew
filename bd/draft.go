@@ -131,6 +131,58 @@ func publishOpsAll(drafts []Bead, edges []Edge, closings []Closing) []Op {
 	return ops
 }
 
+// PublishIDs is Publish over an explicit Draft id list, never the creator's label
+// (Spec D1): the final edges, each id to open, then any claim ops, in one batch.
+// Other Drafts on the same Checkpoint are untouched. Removing the drafted-by labels
+// afterwards is best-effort. Returns the ids published.
+func PublishIDs(ids []string, edges []Edge, claims []string) ([]string, error) {
+	var ops []Op
+	for _, e := range edges {
+		ops = append(ops, EdgeOp(e.From, e.To, e.Type))
+	}
+	for _, id := range ids {
+		ops = append(ops, OpenOp(id, ""))
+	}
+	for _, id := range claims {
+		ops = append(ops, ClaimOp(id))
+	}
+	if len(ops) == 0 {
+		return nil, nil
+	}
+	if err := core.Batch(ops); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if b, err := core.Show(id); err == nil {
+			for _, l := range b.Labels {
+				if strings.HasPrefix(l, contract.DraftedBy("")) {
+					_ = core.RemoveLabel([]string{id}, l)
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+// DeleteDraftIDs deletes exactly the given ids (Spec D1), then the branch of any
+// Checkpoint among them where deleteDraftBranches would. Returns the branch outcomes.
+// s is the Serializer the caller runs under (ADR 0070).
+func DeleteDraftIDs(ids []string, s Serializer) ([]BranchOutcome, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var drafts []Bead
+	for _, id := range ids {
+		if b, err := core.Show(id); err == nil {
+			drafts = append(drafts, b)
+		}
+	}
+	if err := core.Delete(ids, s); err != nil {
+		return nil, err
+	}
+	return deleteDraftBranches(drafts), nil
+}
+
 // batchQuote quotes a bd batch value, flattened to one line: batch is line-oriented.
 func batchQuote(s string) string {
 	s = strings.Join(strings.Fields(s), " ")

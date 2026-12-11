@@ -49,7 +49,9 @@ func (floor) AddLabels(string, ...string) error                      { return re
 func (floor) RemoveLabel([]string, string) error                     { return refuse("RemoveLabel") }
 func (floor) Claim(string, bd.IfStatus) error                        { return refuse("Claim") }
 func (floor) Unclaim(string, bd.IfAssignee) error                    { return refuse("Unclaim") }
+func (floor) Reassign(string, bd.IfAssignee, bd.IfStatus) error      { return refuse("Reassign") }
 func (floor) Close([]string, string, bool) error                     { return refuse("Close") }
+func (floor) Undefer([]string) error                                 { return refuse("Undefer") }
 func (floor) Reopen(string, bd.Serializer) error                     { return refuse("Reopen") }
 func (floor) Delete([]string, bd.Serializer) error                   { return refuse("Delete") }
 func (floor) AddComment(string, string) error                        { return refuse("AddComment") }

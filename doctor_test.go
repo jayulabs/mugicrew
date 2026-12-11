@@ -15,6 +15,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/bdserver"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/internal/isolate"
@@ -38,6 +39,9 @@ func doctorWS(t *testing.T, missing ...string) string {
 		lookPath, doctorBD, doctorToolVersion, doctorExe, doctorOS = oldLook, oldBD, oldVer, oldExe, oldOS
 	})
 	doctorExe = func() (string, error) { return "/bin/mugicrew", nil }
+	oldSyncErr := doctorSyncRemoteErr
+	t.Cleanup(func() { doctorSyncRemoteErr = oldSyncErr })
+	doctorSyncRemoteErr = func() error { return nil }
 	oldActor := doctorActor
 	t.Cleanup(func() { doctorActor = oldActor })
 	doctorActor = func() (string, bool) { return "alice@laptop", false }
@@ -61,6 +65,9 @@ func doctorWS(t *testing.T, missing ...string) string {
 		return "mc", nil
 	}
 	t.Setenv("BEADS_DIR", "")
+	oldProbe := doctorHolderProbe
+	t.Cleanup(func() { doctorHolderProbe = oldProbe })
+	doctorHolderProbe = func(string) bdserver.Verdict { return bdserver.Verdict{Grade: bdserver.Stopped} }
 	return dir
 }
 
@@ -772,23 +779,28 @@ func TestDoctorJiraNoAcliSingleLine(t *testing.T) {
 }
 
 func TestDoctorToolVersions(t *testing.T) {
-	for _, c := range []struct{ tool, out, want string }{
-		{"bd", "bd version 1.3.0 (dev)", "ok  bd: 1.3.0"},
-		{"bd", "bd version 1.2.1 (dev)", "FAIL  bd: 1.2.1 is below 1.3.0"},
-		{"tmux", "tmux 3.7c", "ok  tmux: 3.7c"},
-		{"tmux", "tmux 3.4", "warn  tmux:"},
-		{"tmux", "tmux 3.3a", "FAIL  tmux: 3.3a is below 3.4"},
-		{"tmux", "tmux 3.5a", "ok  tmux: 3.5a"},
-		{"claude", "2.1.301 (Claude Code)", "ok  claude: 2.1.301"},
-		{"claude", "2.1.77 (Claude Code)", "FAIL  claude: 2.1.77 is below 2.1.78"},
-		{"dolt", "dolt version 2.2.0", "FAIL  dolt: 2.2.0 is below 2.3.0"},
-		{"dolt", "dolt version 2.3.4", "ok  dolt: 2.3.4"},
-		{"dolt", "dolt version 2.5.0", "ok  dolt: 2.5.0"},
-		{"dolt", "dolt version 2.6.0", "warn  dolt: 2.6.0"},
-		{"bd", "garbage", "warn  bd: on PATH, version unreadable"},
+	const bdPinHint = "npm install -g @beads/bd@1.3.4"
+	for _, c := range []struct{ tool, out, want, also string }{
+		{"bd", "bd version 1.3.0 (dev)", "ok  bd: 1.3.0", ""},
+		{"bd", "bd version 1.3.4 (dev)", "ok  bd: 1.3.4", ""},
+		{"bd", "bd version 1.4.0 (dev)", "warn  bd: 1.4.0 is newer than the tested 1.3.4 pin", bdPinHint},
+		{"bd", "bd version 1.2.2 (dev)", "FAIL  bd: 1.2.2 is below 1.3.0", bdPinHint},
+		{"bd", "bd version 1.2.1 (dev)", "FAIL  bd: 1.2.1 is below 1.3.0", ""},
+		{"tmux", "tmux 3.7c", "ok  tmux: 3.7c", ""},
+		{"tmux", "tmux 3.4", "warn  tmux:", ""},
+		{"tmux", "tmux 3.3a", "FAIL  tmux: 3.3a is below 3.4", ""},
+		{"tmux", "tmux 3.5a", "ok  tmux: 3.5a", ""},
+		{"claude", "2.1.301 (Claude Code)", "ok  claude: 2.1.301", ""},
+		{"claude", "2.1.77 (Claude Code)", "FAIL  claude: 2.1.77 is below 2.1.78", ""},
+		{"dolt", "dolt version 2.2.0", "FAIL  dolt: 2.2.0 is below 2.3.0", ""},
+		{"dolt", "dolt version 2.3.4", "ok  dolt: 2.3.4", ""},
+		{"dolt", "dolt version 2.5.0", "ok  dolt: 2.5.0", ""},
+		{"dolt", "dolt version 2.6.0", "warn  dolt: 2.6.0 is newer than the tested 2.5.0 pin", "dolt is no newer than the tested 2.5.0 pin"},
+		{"bd", "garbage", "warn  bd: on PATH, version unreadable", ""},
 	} {
 		t.Run(c.tool+" "+c.out, func(t *testing.T) {
 			doctorWS(t)
+			doctorOS = "linux"
 			old := doctorToolVersion
 			t.Cleanup(func() { doctorToolVersion = old })
 			doctorToolVersion = func(bin string, _ ...string) (string, error) {
@@ -800,6 +812,9 @@ func TestDoctorToolVersions(t *testing.T) {
 			out, code := doctorRun(t)
 			if !strings.Contains(out, c.want) {
 				t.Errorf("want %q in %q", c.want, out)
+			}
+			if c.also != "" && !strings.Contains(out, c.also) {
+				t.Errorf("want %q in %q", c.also, out)
 			}
 			if failing := strings.HasPrefix(c.want, "FAIL"); failing != (code == 1) {
 				t.Errorf("code %d", code)

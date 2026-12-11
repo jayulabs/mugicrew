@@ -160,7 +160,7 @@ func TestRunNowVerdictAdmitsAFKApprovalAndRefusesMarkedOne(t *testing.T) {
 	if judge(plain) {
 		t.Error("setting off: run-now admitted an Approval as AFK")
 	}
-	autoApproveOn(t)
+	autoApproveOn(t, plain, marked)
 	if !judge(plain) {
 		t.Error("setting on: run-now refused an AFK Approval")
 	}

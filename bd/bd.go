@@ -1,17 +1,23 @@
-// Package bd is the single shell-out choke point for bd CLI access (spec §3.1).
-// Today it files a Signal; reads, edges, and spawnSuccessorIfAbsent
-// (§4.3) grow here. Footguns live in this package, never at call
-// sites.
+// Package bd is the choke point for bd CLI access (spec §3.1). Today it files a
+// Signal; reads, edges, and spawnSuccessorIfAbsent (§4.3) grow here. Footguns
+// live in this package, never at call sites. It has a second way out beside the
+// bd CLI, DoltSQL (doltclient.go), the dolt CLI as a SQL client, for the two
+// callers bd's ~10 s read cap cannot serve: the backup and the cold Graph-root
+// scan (ADR 0477).
 package bd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,11 +61,44 @@ func retrying(once func() (string, error)) (string, error) {
 // runOnce is one bd exec; a var so a test fakes the process under the retry.
 var runOnce = func(dir string, args ...string) (string, error) { return execBd(dir, args...) }
 
+// ErrTimeout is what a bd call returns, wrapped, when it outlived the deadline
+// SetDeadline set; the call's bd process was killed.
+var ErrTimeout = errors.New("bd did not answer in time")
+
+// deadline bounds every bd exec; zero, the default, is none. Only a short-lived
+// verb such as mugicrew doctor sets it.
+var deadline time.Duration
+
+// SetDeadline bounds each later bd exec of this process to d (0 clears it).
+func SetDeadline(d time.Duration) { deadline = d }
+
+// bdCommand is bd with args plus the process-wide deadline, if any. The returned
+// func cancels the deadline and reports whether it, not bd, ended the call.
+func bdCommand(args ...string) (*exec.Cmd, func() (timedOut bool)) {
+	if deadline <= 0 {
+		return exec.Command("bd", args...), func() bool { return false }
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	cmd := exec.CommandContext(ctx, "bd", args...)
+	cmd.WaitDelay = time.Second // a bd child holding the pipe must not outlast the kill
+	return cmd, func() bool {
+		defer cancel()
+		return ctx.Err() == context.DeadlineExceeded
+	}
+}
+
+func timeoutErr(args []string) error {
+	return fmt.Errorf("bd %s: %w", strings.Join(args, " "), ErrTimeout)
+}
+
 func execBd(dir string, args ...string) (string, error) {
-	cmd := exec.Command("bd", args...)
+	cmd, expired := bdCommand(args...)
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // a loop's Ctrl-C drains; it must not kill an effort's bd write (ADR 0050)
 	out, err := cmd.Output()
+	if expired() && err != nil {
+		return "", timeoutErr(args)
+	}
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return "", fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(ee.Stderr)))
@@ -84,40 +123,243 @@ func init() {
 // (docs/research/stable-per-graph-identity-for-the-graph-trailer.md).
 const graphRootSQL = "SELECT commit_hash FROM dolt_commit_ancestors WHERE parent_hash IS NULL"
 
-// readGraphRoot is the Bead Graph's Dolt root commit hash, exactly one.
+// ErrGraphRootUnread is the retryable error GraphID returns when the Bead Graph's
+// root could not be read (its check or its scan failed); it is git's sentinel, so
+// a caller that imports only git can errors.Is it.
+var ErrGraphRootUnread = git.ErrGraphRootUnread
+
+// graphRowDDL is mugicrew_graph's one frozen shape (ADR 0480 (mugicrew-the-graph-id-is-read-from-a-
+// committed-row…), Spec D2): never edited once shipped, created lazily beside bd's tables.
+const graphRowDDL = `CREATE TABLE IF NOT EXISTS mugicrew_graph (
+  k varchar(32) NOT NULL,
+  v varchar(64) NOT NULL,
+  PRIMARY KEY (k)
+)`
+
+// graphRowKey is the one fixed key the Graph id is stored under.
+const graphRowKey = "graph_id"
+
+const graphRowSQL = "SELECT v FROM mugicrew_graph WHERE k = '" + graphRowKey + "'"
+
+// graphRowSeedSQL creates the table, inserts the row (a no-op when another Device
+// already did: identical rows under one key merge clean) and commits it alone.
+func graphRowSeedSQL(root string) string {
+	return graphRowDDL + "; INSERT IGNORE INTO mugicrew_graph (k, v) VALUES ('" + graphRowKey + "', '" + root + "'); " +
+		"CALL DOLT_ADD('mugicrew_graph'); CALL DOLT_COMMIT('-m', 'mugicrew: graph id')"
+}
+
+// graphRootCheckSQL confirms a root: one row with a NULL parent_hash.
+func graphRootCheckSQL(root string) string {
+	return "SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = '" + root + "'"
+}
+
+// wellFormedRoot is exactly 32 characters of Dolt's base32 alphabet (0-9a-v).
+func wellFormedRoot(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'v') {
+			return false
+		}
+	}
+	return true
+}
+
+func unread(route string, err error) error {
+	return fmt.Errorf("bd: read Bead Graph root (%s): %w: %w", route, ErrGraphRootUnread, err)
+}
+
+// ErrGraphIDMismatch is the hard, non-retryable error for a committed Graph id row that is
+// not the store's root commit. It is not ErrGraphRootUnread: a wrong id would write wrong
+// Graph: trailers, so nothing retries it.
+var ErrGraphIDMismatch = errors.New("the committed Graph id is not this Bead Graph's root commit")
+
+// RowState is what reading the Graph id row found.
+type RowState int
+
+const (
+	RowConfirmed     RowState = iota // row present, confirmed against the root
+	RowShallow                       // row present on a shallow store, trusted unchecked
+	RowAbsent                        // no row, the root present: seedable
+	RowAbsentBounded                 // no row on a shallow store: sync from a seeded copy or re-cut
+	RowMismatch                      // row present, not the root commit
+)
+
+// StoreShallow reports whether beadsDir's store is a --depth copy (it holds ghostObjects.txt).
+// A store it can't locate counts as shallow: the conservative side, which never hard-fails.
+// A var so tests fake it.
+var StoreShallow = func(dir string) bool {
+	db, err := DoltDatabase(dir)
+	if err != nil {
+		return true
+	}
+	_, err = os.Stat(filepath.Join(dir, "dolt", db, ".dolt", "noms", "ghostObjects.txt"))
+	return err == nil
+}
+
+func missingGraphTable(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "mugicrew_graph") && (strings.Contains(m, "not found") || strings.Contains(m, "doesn't exist"))
+}
+
+// readGraphRow is the committed row's value, "" when the table or the row is absent.
+func readGraphRow() (string, error) {
+	out, err := run("sql", "--csv", graphRowSQL)
+	if err != nil {
+		if missingGraphTable(err) {
+			return "", nil
+		}
+		return "", unread("row", err)
+	}
+	rows := strings.Fields(out)
+	if len(rows) < 2 {
+		return "", nil
+	}
+	if len(rows) != 2 || !wellFormedRoot(rows[1]) {
+		return "", fmt.Errorf("bd: the Graph id row is malformed: %q", out)
+	}
+	return rows[1], nil
+}
+
+// confirmRoot is the by-hash lookup: true when root is a commit with a NULL parent.
+func confirmRoot(root string) (bool, error) {
+	out, err := run("sql", "--csv", graphRootCheckSQL(root))
+	if err != nil {
+		return false, unread("check", err)
+	}
+	// bd renders a NULL cell as <nil>; anything but that one row is a miss.
+	rows := strings.Fields(out)
+	return len(rows) == 2 && rows[0] == "parent_hash" && rows[1] == "<nil>", nil
+}
+
+func mismatchErr(row, dir string) error {
+	actual := "unread"
+	if r, err := scanGraphRoot(dir); err == nil {
+		actual = r
+	}
+	return fmt.Errorf("bd: %w: row %s, root %s", ErrGraphIDMismatch, row, actual)
+}
+
+// CheckGraphRow reads the row and grades it for doctor: the row (or the root named
+// by a mismatch) and its state. A failed read is the retryable ErrGraphRootUnread.
+func CheckGraphRow(dir string) (string, RowState, error) {
+	row, err := readGraphRow()
+	if err != nil {
+		return "", RowAbsent, err
+	}
+	shallow := StoreShallow(dir)
+	switch {
+	case row == "" && shallow:
+		return "", RowAbsentBounded, nil
+	case row == "":
+		return "", RowAbsent, nil
+	case shallow:
+		return row, RowShallow, nil
+	}
+	ok, err := confirmRoot(row)
+	if err != nil {
+		return "", RowAbsent, err
+	}
+	if !ok {
+		return row, RowMismatch, nil
+	}
+	return row, RowConfirmed, nil
+}
+
+// GraphRoot is the cold scan with its dolt-client fallback, read only: the Bead Graph's
+// root commit, for doctor to name beside a Graph id row that does not match it.
+func GraphRoot(dir string) (string, error) { return scanGraphRoot(dir) }
+
+// SeedGraphRoot is the cold scan with its dolt-client fallback, and commits the root it
+// finds as the Graph id row. It sets no deadline of its own: a caller that armed
+// SetDeadline or DoltDeadline (doctor) cuts it, so doctor's fix runs it in a process that
+// did not. With no beads dir it only scans.
+func SeedGraphRoot(dir string) (string, error) {
+	root, err := scanGraphRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	if dir != "" {
+		if _, err := doltSQL(dir, graphRowSeedSQL(root)); err != nil && !strings.Contains(strings.ToLower(err.Error()), "nothing to commit") {
+			return "", unread("seed", err)
+		}
+	}
+	return root, nil
+}
+
+// confirmedRow is the row this process already confirmed against the root.
+var (
+	confirmedMu  sync.Mutex
+	confirmedRow string
+)
+
+// readGraphRoot is the Bead Graph's Dolt root commit hash: the committed mugicrew_graph
+// row. Absent with the root present, it seeds; absent on a shallow store, it is the
+// retryable ErrGraphRootUnread. Once per process, on a non-shallow store, the row is
+// confirmed by hash; a miss is the hard ErrGraphIDMismatch. With BEADS_DIR empty the store
+// cannot be located, so whether it is shallow is unknowable and a confirm could misread a
+// shallow store as a mismatch: the present row is returned unconfirmed (FR 21's check is
+// skipped). Mugicrew's user verbs export BEADS_DIR, so this path is for a bare bd cwd only.
 func readGraphRoot() (string, error) {
+	dir := os.Getenv("BEADS_DIR")
+	row, err := readGraphRow()
+	if err != nil {
+		return "", err
+	}
+	if row == "" {
+		if dir != "" && StoreShallow(dir) {
+			return "", unread("row", errors.New("no Graph id row on a shallow store"))
+		}
+		return SeedGraphRoot(dir)
+	}
+	confirmedMu.Lock()
+	defer confirmedMu.Unlock()
+	if confirmedRow == row || dir == "" || StoreShallow(dir) {
+		return row, nil
+	}
+	ok, err := confirmRoot(row)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", mismatchErr(row, dir)
+	}
+	confirmedRow = row
+	return row, nil
+}
+
+// doltSQL is the dolt-client seam, a var so tests fake it.
+var doltSQL = DoltSQL
+
+// isPoolReadTimeout reports bd's 10 s pool read timeout: the wrapped error text
+// carries both "i/o timeout" and "invalid connection" (its "query error:" and
+// "reading rows:" forms alike). It reads stderr, so it holds only while bd keeps
+// the MySQL driver's default logger; graphroot_test.go pins the text.
+func isPoolReadTimeout(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "i/o timeout") && strings.Contains(s, "invalid connection")
+}
+
+// scanGraphRoot is the cold scan of every Dolt commit for the NULL-parent one:
+// through bd sql first, and only when bd's pool read timeout cuts that off, again
+// through the dolt client against bd's sql-server (no deadline here; the server's
+// read timeout bounds it). dir is the beads dir, empty when none resolves.
+func scanGraphRoot(dir string) (string, error) {
 	out, err := run("sql", "--csv", graphRootSQL)
 	if err != nil {
-		return "", fmt.Errorf("bd: read Bead Graph root: %w", err)
+		if dir == "" || !isPoolReadTimeout(err) {
+			return "", unread("scan", err)
+		}
+		if out, err = doltSQL(dir, graphRootSQL); err != nil {
+			return "", unread("scan (dolt client)", err)
+		}
 	}
 	rows := strings.Fields(out) // header, then one hash per root commit
 	if len(rows) != 2 {
 		return "", fmt.Errorf("bd: returned %d Dolt root commits, want exactly 1: %q", max(len(rows)-1, 0), out)
 	}
 	return rows[1], nil
-}
-
-// newSignalArgs is the pure argv for filing a Signal, split out so the §3.1
-// footgun (--no-inherit-labels on every runtime create) is checkable without a DB.
-func newSignalArgs(title, description string) []string {
-	return unparentedArgs(Successor{Kind: contract.KindSignal}, title, description)
-}
-
-// unparentedArgs is the argv for an unparented bead of kind s.Kind, --no-inherit-labels
-// set as on every create, for the creates not yet on the core (latch, remnant, a Signal with a ref).
-// The title is kind-prefix stripped (ADR 0097); with no parent, the event names the kind.
-func unparentedArgs(s Successor, title, description string) []string {
-	typ := "task"
-	if s.Container {
-		typ = "epic"
-	}
-	args := append([]string{"create", "--type", typ}, labelArgs(s)...)
-	return append(append(args, externalRefArgs(s)...),
-		"--no-inherit-labels",
-		"--title", stripTitle(title, "kind", string(s.Kind)),
-		"--description", description,
-		"--silent", // print only the new ID
-	)
 }
 
 // unparentedSpec is the create for an unparented bead of kind: a Signal (chain head), a
@@ -302,15 +544,27 @@ func openCheckupIn(beads []Bead, target string) (Bead, bool) {
 // cutBranch is the cut-at-SHA helper Jinbe's handOff uses; a var so a test fakes it.
 var cutBranch = git.CutBranch
 
+// CutCheckpoint is NewSurgery's fresh cut of checkpoint/<cp> at head. The contexts layer,
+// which sits above bd, replaces it with the Device-stamping seam (Spec D8); this default is
+// the bare cut.
+var CutCheckpoint = func(cp, branch, head string, cut func(name, base string) (bool, error)) error {
+	_, err := cut(branch, head)
+	return err
+}
+
 // fetchBeforeCut brings main current before a branch cut, under push and gitlab; a var so a test fakes it.
 var fetchBeforeCut = func() error { return git.Repo("").FetchMainlineBeforeCut() }
 
-// NewSurgery files a human Surgery (Spec D2, ADR 0091): an unparented
+// NewSurgery files a human Surgery (Spec D3, ADR 0487): an unparented
 // kind:checkpoint container with no caused-by edge (so SpecOf is not-found), its
-// checkpoint/<id> branch cut at main HEAD's SHA with no anchor, then the
-// kind:surgery leaf as its child, claimed so it starts idle and never enters bd
-// ready. A human create, not a Draft. On a mid-sequence failure the ids already
-// created come back too, so the caller can name the orphan.
+// checkpoint/<id> branch cut at main HEAD's SHA with no anchor, and the
+// kind:surgery leaf as its child. Both beads are born Drafts, each labelled
+// drafted-by:<checkpoint>, so no loop tick sees a half-filed Surgery; one id-list
+// publish batch then opens the Checkpoint and claims the Surgery, so it starts idle
+// and never enters bd ready. Any failure from the Checkpoint create onward deletes
+// the ids created so far and the cut branch: empty ids come back when nothing is
+// left behind, otherwise the ids (and the branch checkpoint/<id>, named in the
+// error) that remain.
 // A non-empty initiative must be an open Initiative and files the Checkpoint as
 // its member (--parent, still no caused-by edge); required (Require Initiatives)
 // refuses an empty one. Both are checked before any create.
@@ -319,7 +573,28 @@ func NewSurgery(title, problem, initiative string, required bool) (surgeryID, ch
 }
 
 // NewSurgeryUnder is NewSurgery with the Checkpoint create serialized by s when an Initiative was checked (s is ignored otherwise).
+// The cleanup delete runs under s even with no Initiative (ADR 0070 serializes every Delete).
 func NewSurgeryUnder(title, problem, initiative string, required bool, s Serializer) (surgeryID, checkpointID string, err error) {
+	return NewSurgeryIn(title, problem, initiative, "", "", required, s)
+}
+
+// childRepoFor is the child repo at Workspace-root-relative dir; a var so a test fakes it.
+var childRepoFor = func(dir string) (git.Repo, error) {
+	root, err := git.RepoRoot()
+	if err != nil {
+		return "", err
+	}
+	return git.Repo(filepath.Join(root, dir)), nil
+}
+
+// fetchChildBeforeCut is fetchBeforeCut in a child repo; a var so a test fakes it.
+var fetchChildBeforeCut = func(r git.Repo) error { return r.FetchMainlineBeforeCut() }
+
+// NewSurgeryIn is NewSurgeryUnder for a Surgery that names a context (Spec D5, D6): a
+// non-empty context puts context: on the Checkpoint's create, and a non-empty repoDir (a
+// repo = context's dir; "" for a path = subtree context) also repo:<dir> and moves the
+// fetch, the head read and the cut into that child repo. The caller has validated both.
+func NewSurgeryIn(title, problem, initiative, context, repoDir string, required bool, s Serializer) (surgeryID, checkpointID string, err error) {
 	if initiative == "" && required {
 		return "", "", errors.New("surgery new: Require Initiatives is on — name an open Initiative (--initiative <id>)")
 	}
@@ -328,29 +603,99 @@ func NewSurgeryUnder(title, problem, initiative string, required bool, s Seriali
 			return "", "", err
 		}
 	}
+	// The cleanup delete always runs under s: ADR 0070 requires every Delete to be serialized,
+	// guard read or not. Only the Checkpoint create below follows a guard read.
+	cleanup := s
 	if initiative == "" {
 		s = nil // no guard read was made, so there is nothing to serialize against
 	}
-	if err := fetchBeforeCut(); err != nil { // before any create: a refused fetch leaves no orphan Checkpoint
+	var child git.Repo
+	if repoDir != "" {
+		if child, err = childRepoFor(repoDir); err != nil {
+			return "", "", err
+		}
+		err = fetchChildBeforeCut(child)
+	} else {
+		err = fetchBeforeCut()
+	}
+	if err != nil { // before any create: a refused fetch leaves no orphan Checkpoint
 		return "", "", err
 	}
-	cp, err := core.Create(CreateSpec{Type: "epic", Labels: []string{"kind:" + string(contract.KindCheckpoint)}, NoInherit: true,
+	var made []string
+	undo := func(err error) (string, string, error) { return surgeryUndo(made, cleanup, err) }
+	labels := []string{"kind:" + string(contract.KindCheckpoint)}
+	if context != "" {
+		labels = append(labels, contextPrefix+context)
+		if repoDir != "" {
+			labels = append(labels, repoPrefix+repoDir)
+		}
+	}
+	cp, err := core.Create(CreateSpec{Type: "epic", Labels: labels, NoInherit: true, Deferred: true,
 		Parent: initiative, Title: stripTitle(title, "kind", string(contract.KindCheckpoint)), Serializer: s})
 	if err != nil {
-		return "", "", err
+		return undo(err)
 	}
-	head, err := git.Head(git.Mainline())
+	made = append(made, cp)
+	if err := core.AddLabels(cp, contract.DraftedBy(cp)); err != nil {
+		return undo(err)
+	}
+	sg, err := SpawnChild(cp, Successor{Kind: contract.KindSurgery, Title: title, Description: problem, DraftedBy: cp})
 	if err != nil {
-		return "", cp, err
+		return undo(err)
 	}
-	if _, err := cutBranch(git.BranchName(string(contract.KindCheckpoint), cp), head); err != nil {
-		return "", cp, err
+	made = append(made, sg)
+	cut, headOf, trunk := cutBranch, git.Head, git.Mainline()
+	if child != "" {
+		cut, headOf, trunk = child.CutBranch, child.Head, child.Mainline()
 	}
-	sg, err := SpawnChild(cp, Successor{Kind: contract.KindSurgery, Title: title, Description: problem})
+	sha, err := headOf(trunk)
 	if err != nil {
-		return "", cp, err
+		return undo(err)
 	}
-	return sg, cp, Claim(sg)
+	if err := CutCheckpoint(cp, git.BranchName(string(contract.KindCheckpoint), cp), sha, cut); err != nil {
+		return undo(err)
+	}
+	if _, err := PublishIDs([]string{cp, sg}, nil, []string{sg}); err != nil {
+		return undo(err)
+	}
+	return sg, cp, nil
+}
+
+// BranchLeft is surgeryUndo's error when the beads are gone but the cut branch remains:
+// no ids come back, yet the Surgery is not "nothing left" — the branch is a leftover.
+type BranchLeft struct {
+	Branch string
+	Cause  error
+}
+
+func (e *BranchLeft) Error() string {
+	return fmt.Sprintf("surgery new: %v (cleanup left branch %s)", e.Cause, e.Branch)
+}
+
+func (e *BranchLeft) Unwrap() error { return e.Cause }
+
+// surgeryUndo is NewSurgery's cleanup: delete the ids made so far (the Checkpoint first)
+// and the cut branch. Clean: ("", "", cause + " (nothing filed)"). Otherwise the ids still in the graph come
+// back, and the error names what remains and why.
+func surgeryUndo(made []string, s Serializer, cause error) (string, string, error) {
+	nothing := fmt.Errorf("%w (nothing filed)", cause)
+	if len(made) == 0 {
+		return "", "", nothing
+	}
+	cp, sg := made[0], ""
+	if len(made) > 1 {
+		sg = made[1]
+	}
+	outs, err := DeleteDraftIDs(made, s)
+	if err != nil {
+		return sg, cp, fmt.Errorf("%w (cleanup failed: %v; branch %s may remain)", cause, err, git.BranchName(string(contract.KindCheckpoint), cp))
+	}
+	for _, o := range outs {
+		if o.Err != nil { // the beads are gone; the cut branch remains
+			return "", "", &BranchLeft{Branch: o.Branch, Cause: fmt.Errorf("%w; %v", cause, o.Err)}
+		}
+	}
+	return "", "", nothing
 }
 
 // CarrierOf returns the live bead (open or Draft; `bd list` omits closed and
@@ -924,6 +1269,19 @@ func Comments(id string) ([]Comment, error) { return core.Comments(id) }
 // AddComment appends text as a comment on id.
 func AddComment(id, text string) error { return core.AddComment(id, text) }
 
+// CommentOnce writes text as a comment on id unless one already starts with prefix, so a re-run
+// converges. A failed comment read is returned with nothing written.
+func CommentOnce(id, prefix, text string) error {
+	cs, err := Comments(id)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(cs, func(c Comment) bool { return strings.HasPrefix(c.Text, prefix) }) {
+		return nil
+	}
+	return AddComment(id, text)
+}
+
 // AppendNotes adds line to id's notes through the process default Core.
 func AppendNotes(id, line string) error { return core.AppendNotes(id, line) }
 
@@ -1004,25 +1362,6 @@ func SetFields(id string, fs []FieldValue, s Serializer) error {
 // SetDescription writes id's whole description through the core, under s.
 func SetDescription(id, body string, s Serializer) error {
 	return core.SetField(id, Description, body, s)
-}
-
-// Update runs `bd update <id> <args...>`, the escape hatch for session and remnant (spec
-// §9.3: set any field via bd). The caller supplies the flags (--status,
-// --priority, --assignee, --title, …); bd update covers close/reopen/unclaim
-// through --status and --assignee, so no separate verbs are needed here. A
-// --title X or --title=X value is kind-prefix stripped (ADR 0097); every other
-// arg passes through untouched.
-func Update(id string, args []string) error {
-	args = slices.Clone(args)
-	for i, a := range args {
-		if a == "--title" && i+1 < len(args) {
-			args[i+1] = stripTitle(args[i+1], "id", id)
-		} else if v, ok := strings.CutPrefix(a, "--title="); ok {
-			args[i] = "--title=" + stripTitle(v, "id", id)
-		}
-	}
-	_, err := run(append([]string{"update", id}, args...)...)
-	return err
 }
 
 // JoinRefusal is a refusal to file a Surgery onto an existing Checkpoint (Spec D2,
@@ -1119,6 +1458,11 @@ func NewSurgeryOnUnder(cpID, title, problem string, s Serializer) (string, error
 	if cp.Kind != contract.KindCheckpoint {
 		return "", JoinRefusal(cpID + " is not a Checkpoint")
 	}
+	if owner, err := ForeignBranch(cp); err != nil {
+		return "", err
+	} else if owner != "" {
+		return "", JoinRefusal(BranchOnLine(owner))
+	}
 	kids, err := childBeads(cpID)
 	if err != nil {
 		return "", err
@@ -1130,11 +1474,22 @@ func NewSurgeryOnUnder(cpID, title, problem string, s Serializer) (string, error
 	if r := JoinVerdict(cp, kids, pivots, "l to resume"); r != "" {
 		return "", r
 	}
-	sg, err := SpawnChild(cpID, Successor{Kind: contract.KindSurgery, Title: title, Description: problem, Serializer: s})
+	// File as a Draft, then one id-list batch opens and claims it (ADR 0487): no tick sees
+	// an open, unclaimed Surgery, and another effort's Drafts on cpID are never touched. The
+	// Surgery carries no context:/repo: of its own: it inherits its Checkpoint's by membership.
+	sg, err := SpawnChild(cpID, Successor{Kind: contract.KindSurgery, Title: title, Description: problem, DraftedBy: cpID, Serializer: s})
 	if err != nil {
 		return "", err
 	}
-	return sg, Claim(sg)
+	if _, err := PublishIDs([]string{sg}, nil, []string{sg}); err != nil {
+		// A failed publish deletes only this Draft. The id is returned only when the cleanup
+		// failed too, so the caller names the leftover.
+		if _, derr := DeleteDraftIDs([]string{sg}, s); derr != nil {
+			return sg, fmt.Errorf("%w (and deleting Draft %s: %v)", err, sg, derr)
+		}
+		return "", err
+	}
+	return sg, nil
 }
 
 // SpawnBlockingErrand is SpawnBlockingErrandUnder behind a seam for tests: the loop's
@@ -1386,6 +1741,35 @@ func HasBodyLine(body, line string) bool {
 	return strings.Contains("\n"+body+"\n", "\n"+line+"\n")
 }
 
+// GraphUnreadPrefix and GraphUnreadLine are the body marker of a bead waiting on an
+// unreadable Bead Graph root; Jinbe and Luffy write it through HoldGraphUnread.
+const (
+	GraphUnreadPrefix = "Graph unread: "
+	GraphUnreadLine   = "Graph unread: logged"
+)
+
+// HoldGraphUnread is the wait for an unreadable Bead Graph root (ErrGraphRootUnread): the
+// bead stays open and it returns nil, so the loop parent never counts it toward paused:failing.
+// It logs one event per wait carrying the error (its text names the failed route) and attrs,
+// deduped by b's Graph unread: line, written through write; the first call that gets past the
+// read drops the line. Any other err is returned unchanged; a root count other than one is
+// not the sentinel and still fails.
+func HoldGraphUnread(write func(Bead, func(string) string), b Bead, event string, err error, attrs []any) error {
+	logged := HasBodyLine(b.Description, GraphUnreadLine)
+	if !errors.Is(err, ErrGraphRootUnread) {
+		if logged {
+			write(b, func(body string) string { return RemoveBodyLine(body, GraphUnreadPrefix) })
+		}
+		return err
+	}
+	if logged {
+		return nil
+	}
+	slog.Warn(event, append(slices.Clip(attrs), "err", err)...)
+	write(b, func(body string) string { return SetBodyLine(body, GraphUnreadPrefix, GraphUnreadLine) })
+	return nil
+}
+
 // EditBodyUnder reads id through Show and writes edit of its current body through
 // SetDescription under s: reaching only the core.
 func EditBodyUnder(id string, edit func(body string) string, s Serializer) error {
@@ -1399,6 +1783,32 @@ func EditBodyUnder(id string, edit func(body string) string, s Serializer) error
 // RunIn is one bd call from dir, the choke point for verbs outside this package
 // (mugicrew init) that need bd's raw argv.
 func RunIn(dir string, args ...string) (string, error) { return runIn(dir, args...) }
+
+// RunAt runs bd once against the graph at beadsDir (BEADS_DIR set on that child
+// only), for a verb that names its graph rather than taking the ambient one. It
+// honours the bdtest seal and PinGraph like every other bd exec; a failure's
+// message is bd's own output.
+func RunAt(beadsDir string, args ...string) (string, error) {
+	if sealed {
+		return "", errSealed(args...)
+	}
+	if pinned != "" && beadsDir != pinned {
+		return "", fmt.Errorf("bd %s: refused: BEADS_DIR is %q, pinned to %q", strings.Join(args, " "), beadsDir, pinned)
+	}
+	cmd, expired := bdCommand(args...)
+	cmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+	out, err := cmd.CombinedOutput()
+	if expired() && err != nil {
+		return "", timeoutErr(args)
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return "", errors.New(msg)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
 
 // ErrandChildren counts a Spec's kind:errand dependents over discovered-from in every
 // status (deferred, open, closed) — the Errand-existence check reconcileSpec gates

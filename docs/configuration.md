@@ -56,6 +56,31 @@ Both are off when the table or key is absent. A malformed table, or
 reads as both off; the Settings tab shows the resolved state read-only. Set the
 ref of an Initiative born without one with `bd update <id> --external-ref R`.
 
+## History window
+
+A Device keeps a **History window** of its Bead Graph's history in its local copies,
+30 days unless set. `mugicrew history bound` (Bounding) pushes to the backup remote,
+then brings the backup relay, and the sync relay when a sync remote is set, within the window and swaps in a live store re-cut from it;
+the backup remote and the sync database keep every commit, so a Device offline past its window still syncs. The swap stops the bd server for a short while (the
+first one on an existing install, which reclaims the full store, is the longest), keeps the
+old store aside until the new one has started, migrated, matched `bd count` and regained
+its remotes, and puts it back on any failure. A rollback that itself fails leaves the old
+store under `.beads/history-aside/` and records its path.
+The window is a number of days, read on every call:
+
+```toml
+[history]
+window_days = 14
+```
+
+The machine-local `<git-common-dir>/mugicrew/config.toml` wins over the checked-in
+`.mugicrew/config.toml`, which wins over the default. A mistyped or non-positive value
+is skipped as unusable and the next layer is read. The verb needs a backup remote, a
+server bd store and a committed Graph id row (`mugicrew doctor --fix` seeds it), and
+refuses with the reason otherwise. Each run leaves a record (when, outcome, failing step,
+the error's first line) that the next success overwrites, and emits `history.bounded` or
+`history.failed`.
+
 ## Land strategy
 
 `land_strategy` in `.mugicrew/config.toml` (`mugicrew init workspace

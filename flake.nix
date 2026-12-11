@@ -31,9 +31,13 @@
             fileset = pkgs.lib.fileset.difference ./. (pkgs.lib.fileset.unions [
               ./GLOSSARY.md
               ./README.md
-              # bead_lifecycle_test.go reads docs/bead-lifecycle.md, so that one
-              # file stays in the source (editing it rebuilds, as it must).
-              (pkgs.lib.fileset.difference ./docs ./docs/bead-lifecycle.md)
+              # bead_lifecycle_test.go reads docs/bead-lifecycle.md and
+              # install_pins_test.go reads docs/install.md, so those files
+              # stay in the source (editing one rebuilds, as it must).
+              (pkgs.lib.fileset.difference ./docs (pkgs.lib.fileset.unions [
+                ./docs/bead-lifecycle.md
+                ./docs/install.md
+              ]))
               ./package.json
               ./flake.nix
               ./flake.lock
@@ -49,8 +53,8 @@
           # sha256 of the go.sum vendorHash was computed against; they move
           # together, and vendorstamp_test.go fails when go.sum drifts from it.
           proxyVendor = true;
-          vendorHash = "sha256-jYihV4QNbn7gYmssrBlYWpIvHFOdu8IppIXM7a0x5jE=";
-          # go.sum sha256: a751cb4404729c610ed4a20c5d8380d0d7ce108c8fe72fd6fcc0f59c7daa7a9b
+          vendorHash = "sha256-6PZHhNNckmEalm3g6Siwb/2UHlAvPftmCWsZX0nJsQI=";
+          # go.sum sha256: a158ff554dbbdc32f845de83cb1b5f98d4903946e0207b2df3fe66deb76ecc40
           env.CGO_ENABLED = "0";
           # The git package's tests shell out to a real `git`; without it in the
           # check sandbox `go test ./...` fails and the build never produces a
@@ -58,7 +62,10 @@
           nativeCheckInputs = [ pkgs.git pkgs.procps ];
           # contract.NewInvocation materializes the Crew docs under
           # os.UserCacheDir(); the sandbox HOME (/homeless-shelter) is unwritable.
-          # MUGICREW_TUI_CPU_GUARD arms the tui test binary's CPU budget guard (ADR 0448).
+          # The tui test binary's instruction guard is armed here; its rules are
+          # ADR 0448 (mugicrew-the-tui-test-binary-fails-over-a-cpu-budget...) and
+          # ADR 0472 (mugicrew-the-tui-cpu-guard-reads-user-space-instructions...).
+          # MUGICREW_TUI_CPU_LOG makes every gate run log its reading.
           preCheck = ''
             export HOME="$TMPDIR"
             export MUGICREW_TUI_CPU_GUARD=1
@@ -67,10 +74,40 @@
           '';
           postCheck = ''
             cat "$MUGICREW_TUI_CPU_LOG" || true
+            # Darwin cross-compile vet: a Linux-only test file with no build
+            # constraint fails here, not first in the publish workflow's
+            # macos-latest job. Needs no macOS host and no network.
+            GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./...
           '';
         };
+
+        # The site's unit suite (`npm run unit`), hermetic: Nix node, no npm ci,
+        # no network. Its source is a fileset rooted at the app so the suite's
+        # relative reads (the bead-glossary test reads GLOSSARY.md three levels
+        # up) resolve; the binary's src above stays without the site.
+        site-unit = pkgs.runCommand "mugicrew-site-unit"
+          {
+            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                (pkgs.lib.fileset.difference ./site (pkgs.lib.fileset.unions [
+                  (pkgs.lib.fileset.maybeMissing ./site/node_modules)
+                  (pkgs.lib.fileset.maybeMissing ./site/build)
+                  (pkgs.lib.fileset.maybeMissing ./site/.docusaurus)
+                ]))
+                ./GLOSSARY.md
+              ];
+            };
+          }
+          ''
+            cd $src/site
+            node --test "src/plugins/*.test.mjs" "scripts/*.test.mjs"
+            touch $out
+          '';
       in
       {
+        checks.site-unit = site-unit;
         packages.mugicrew = mugicrew;
         packages.default = mugicrew;
       }

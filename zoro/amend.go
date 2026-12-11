@@ -46,7 +46,7 @@ func Amend(pivotID, gist, amendment, critique, draftedBy string) error {
 	}
 	text := amendmentComment(pivotID, amendment)
 	for _, id := range append([]string{spec}, beadIDs(r.Asks)...) {
-		if err := commentOnce(id, amendmentPrefix+pivotID+")", text); err != nil {
+		if err := bd.CommentOnce(id, amendmentPrefix+pivotID+")", text); err != nil {
 			return err
 		}
 	}
@@ -68,16 +68,4 @@ func Amend(pivotID, gist, amendment, critique, draftedBy string) error {
 		return err
 	}
 	return bd.Close(pivotID, bd.AmendedCloseReason(gist))
-}
-
-// commentOnce writes text as a comment on id unless one already starts with prefix.
-func commentOnce(id, prefix, text string) error {
-	cs, err := bd.Comments(id)
-	if err != nil {
-		return err
-	}
-	if slices.ContainsFunc(cs, func(c bd.Comment) bool { return strings.HasPrefix(c.Text, prefix) }) {
-		return nil
-	}
-	return bd.AddComment(id, text)
 }

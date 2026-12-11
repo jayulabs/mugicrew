@@ -170,6 +170,18 @@ func (m Model) dropRemnantKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 			body = append(body, "  "+ref)
 		}
 	}
+	var released []string // unclosed Errands in the graph, as Drop releases them
+	for _, id := range bd.ParseRemnantBody(b.Description).AfterBuildErrandIDs() {
+		if i := g.beadIndex(id); i >= 0 && g.beads[i].Unclosed() {
+			released = append(released, g.beads[i].Title)
+		}
+	}
+	if len(released) > 0 {
+		body = append(body, "", "These Errands are left open, now unordered (withdraw one if its work is gone for good):")
+		for _, title := range released {
+			body = append(body, "  "+title)
+		}
+	}
 	if chart {
 		body = append(body, "", "The landed Chart then specs without the stranded work; nothing is offshot or respun.")
 	} else {
@@ -178,8 +190,16 @@ func (m Model) dropRemnantKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 	return m.push(confirmDialog("Drop "+b.Title+"?", body, b.ID, func(m Model, d dialog) (Model, tea.Cmd) {
 		id := d.id
 		return into(m.startAct(id, "dropping", func() writeDoneMsg {
-			_, err := runRemnantDrop(id)
-			return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) { return m.doneOrErr("drop", "dropped "+b.Title, err) }}
+			res, err := runRemnantDrop(id)
+			ok := "dropped " + b.Title
+			if len(res.Released) > 0 {
+				titles := make([]string, len(res.Released))
+				for i, rid := range res.Released {
+					titles[i] = g.beadByID(rid).Title
+				}
+				ok += " · released Errands (left open, now unordered): " + strings.Join(titles, ", ")
+			}
+			return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) { return m.doneOrErr("drop", ok, err) }}
 		}))
 	})), nil
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -167,11 +168,35 @@ func (r RemnantBody) Children() []ChildEntry { return r.children }
 // Errands is each Errand: value whole (id first), in body order.
 func (r RemnantBody) Errands() []string { return r.errands }
 
-// ErrandIDs is each Errand: value's carried Errand id, in body order.
-func (r RemnantBody) ErrandIDs() []string {
+// AfterBuildMarker is the parenthetical that opens an after-build Errand: line's note;
+// every other Errand: line is a before-land hold.
+const AfterBuildMarker = "(an after-build hold"
+
+// FormatBeforeLandErrand is the Errand: line for an Errand stranded with a Checkpoint
+// that did not land on time.
+func FormatBeforeLandErrand(id, title string) string {
+	return "Errand: " + id + " " + title + " (a before-land hold: an exit carries or closes it)"
+}
+
+// FormatAfterBuildErrand is the Errand: line for an Errand held on a Remnant because a
+// Build it waited for was swept unbuilt.
+func FormatAfterBuildErrand(id, title string) string {
+	return "Errand: " + id + " " + title + " " + AfterBuildMarker + ": an exit carries or releases it)"
+}
+
+// ErrandIDs is each before-land Errand: value's carried Errand id, in body order. The
+// after-build lines are AfterBuildErrandIDs.
+func (r RemnantBody) ErrandIDs() []string { return r.errandIDs(false) }
+
+// AfterBuildErrandIDs is each after-build Errand: value's carried Errand id, in body order.
+func (r RemnantBody) AfterBuildErrandIDs() []string { return r.errandIDs(true) }
+
+func (r RemnantBody) errandIDs(afterBuild bool) []string {
 	var out []string
 	for _, e := range r.errands {
-		out = append(out, FirstWord(e))
+		if strings.Contains(e, AfterBuildMarker) == afterBuild {
+			out = append(out, FirstWord(e))
+		}
 	}
 	return out
 }
@@ -235,4 +260,26 @@ func FormatChildLine(value string) string { return childPrefix + value }
 func FirstWord(s string) string {
 	w, _, _ := strings.Cut(strings.TrimSpace(s), " ")
 	return w
+}
+
+// HoldKeyRe is a recognised Hold Errand key line: Closed MR: !N, Merged MR: !N,
+// Pipeline: <id>, Foreign: <sha> or Push refused: <remote> (ADR 0393, ADR 0456 §3).
+var HoldKeyRe = regexp.MustCompile(`^(Closed MR: !|Merged MR: !|Pipeline: |Foreign: |Push refused: )(\S+)$`)
+
+// IsHoldBody reports whether an Errand body carries a Hold key line, so the Errand keeps
+// clearing through Jinbe's ClearHolds rather than being stranded work.
+func IsHoldBody(body string) bool {
+	for _, ln := range strings.Split(body, "\n") {
+		m := HoldKeyRe.FindStringSubmatch(ln)
+		if m == nil {
+			continue
+		}
+		if m[1] == "Closed MR: !" || m[1] == "Merged MR: !" { // digits only, nonzero, for an MR iid
+			if n, _ := strconv.Atoi(m[2]); n == 0 {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }

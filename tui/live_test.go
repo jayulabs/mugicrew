@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/hitlclaim"
 	"maps"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/bddirect"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
@@ -26,6 +28,8 @@ import (
 	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
+	"jayulabs.org/mugicrew/rebase"
+	"jayulabs.org/mugicrew/remnant"
 	"jayulabs.org/mugicrew/session"
 	"jayulabs.org/mugicrew/withdraw"
 )
@@ -38,20 +42,31 @@ func golden(name string) string { return filepath.Join(srcDir, "testdata", name)
 
 // TestMain keeps every test off the real bd, tmux, git and loop lock.
 func TestMain(m *testing.M) {
+	// The pinned ids are proved first, with their probe fds closed before the ruler
+	// opens; a failed check stands the guard down, never fails the gate.
+	var instr *instrCounters
+	instrErr := pmuSelfCheck(pmuCore, pmuAtom)
+	if instrErr == nil {
+		instr, instrErr = openInstrCounters() // before any setup, so every thread is counted
+	}
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(400) // fewer collections; a developer's GOGC still wins
 	}
 	timerCmd = func(_ time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
 		return func() tea.Msg { return fn(time.Now()) }
 	} // no timer is armed: a tick's command yields its message at once
-	upgradePoll = 0 // the upgrade wait never sleeps
+	upgradePoll = 0             // the upgrade wait never sleeps
+	hitlclaim.PinNoSyncRemote() // a launch's claim is bd's local CAS unless a test pins the referee
 	eventlogtest.Discard()
 	srcDir, _ = os.Getwd()
 	cleanRepo := gittest.EnterScratchRepo("tui-test-*") // a test that reaches a helper taking the land lock locks a scratch repo; removed before os.Exit
 	// Any real mode-snapshot stamp reads fixed config inputs: never the machine's auto_approve or land_strategy.
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{Source: "default"} }
+	loop.ReadApprovalRules = func() loop.ApprovalRules { return loop.ApprovalRules{} }
 	git.LandStrategyName = func() (string, error) { return git.LandStrategyLocal, nil }
-	stampModes = func() {} // never the real Workspace config: snapshots change only when a test sets them
+	startGate = func() *bddirect.Gate { return nil } // the suite fences bd: ungated unless a test installs a gate
+	readLandHold = func() string { return "" }       // never the machine's land-pending file
+	stampModes = func([]bd.Bead) {}                  // never the real Workspace config: snapshots change only when a test sets them
 	rollupEvents = func() ([]eventlog.Event, error) { return nil, nil }
 	readSessions = func() (map[string]session.Info, error) { return nil, nil }
 	readLoop = func() (looplock.Status, error) { return looplock.Status{State: looplock.Off}, nil }
@@ -66,10 +81,14 @@ func TestMain(m *testing.M) {
 	loopVerb = func(...string) (string, error) { return "", errors.New("loopVerb not stubbed") }
 	startHost = func(*exec.Cmd) error { return errors.New("startHost not stubbed") } // no test forks tui.test
 	startSession = func(bd.Bead, contract.AgentCommand) error { return errors.New("startSession not stubbed") }
+	runRemnantDrop = func(string) (remnant.Result, error) {
+		return remnant.Result{}, errors.New("runRemnantDrop not stubbed")
+	}
 	planWithdraw = func(string) (withdraw.Plan, error) { return withdraw.Plan{}, errors.New("planWithdraw not stubbed") }
 	runWithdraw = func(string, bool) (withdraw.Result, error) {
 		return withdraw.Result{}, errors.New("runWithdraw not stubbed")
 	}
+	requestRebase = func(string) (rebase.Outcome, error) { return rebase.Outcome{}, errors.New("requestRebase not stubbed") }
 	planCancel = func(string, []string) (withdraw.Plan, error) {
 		return withdraw.Plan{}, errors.New("planCancel not stubbed")
 	}
@@ -82,6 +101,15 @@ func TestMain(m *testing.M) {
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{} } // presses stamp the snapshot; keep it off the layered config
 	restoreCore := bd.Use(bdtest.Floor())                                        // a test that seeds nothing reads nothing and fails on a write
 	code := m.Run()
+	var reading *instrReading
+	if instrErr == nil {
+		if r, err := instr.Read(); err != nil {
+			instrErr = err
+		} else {
+			reading = &r
+		}
+		instr.Close()
+	}
 	cleanRepo()
 	restoreCore()
 	restorePath()
@@ -90,8 +118,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, msg)
 		code = 1
 	}
-	cpu, cpuErr := cpuSeconds()
-	line, cause := cpuGuardVerdict(cpu, cpuErr)
+	cpu, cpuErr := cpuSeconds() // for the log only
+	if cpuErr != nil {
+		fmt.Fprintln(os.Stderr, "cpu seconds: getrusage failed:", cpuErr)
+	}
+	line, cause := cpuGuardVerdict(reading, instrErr, cpu, os.Getenv("MUGICREW_TUI_CPU_GUARD") == "1", raceBuild, os.Getenv("GOGC") != "")
 	fmt.Fprintln(os.Stderr, line) // every run logs its reading, gate runs included
 	if err := appendCPULine(os.Getenv(cpuLogEnv), line); err != nil {
 		fmt.Fprintln(os.Stderr, "cpu log:", err)

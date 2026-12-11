@@ -378,6 +378,29 @@ func TestDegradedActorFallbackOrder(t *testing.T) {
 	}
 }
 
+// ReadActorFresh asks bd on every call and leaves the cache: Actor keeps the
+// first value while a fresh read sees the actor change.
+func TestReadActorFreshBypassesTheCache(t *testing.T) {
+	orun, ores := run, resolved
+	t.Cleanup(func() { run, resolved = orun, ores })
+	t.Setenv("BEADS_ACTOR", "")
+	calls := 0
+	actors := []string{"me", "me@laptop", "me@laptop"}
+	run = func(...string) (string, error) {
+		a := actors[calls]
+		calls++
+		return `{"created_by":"` + a + `"}`, nil
+	}
+	resolved = cachedActor()
+	first, _ := Actor()
+	f1, d1 := ReadActorFresh()
+	f2, d2 := ReadActorFresh()
+	again, _ := Actor()
+	if first != "me" || again != "me" || f1 != "me@laptop" || f2 != "me@laptop" || d1 || d2 || calls != 3 {
+		t.Errorf("Actor %q then %q; fresh %q,%v %q,%v; calls %d", first, again, f1, d1, f2, d2, calls)
+	}
+}
+
 // A degraded read is cached too: with bd unreadable, two calls run bd once and
 // return the same bare name.
 func TestCachedActorCachesDegradedRead(t *testing.T) {
@@ -1106,15 +1129,13 @@ func TestParseBeadsExternalRef(t *testing.T) {
 
 func TestExternalRefEmittedOnlyWhenSet(t *testing.T) {
 	for name, args := range map[string][]string{
-		"unparented": unparentedArgs(Successor{Kind: "signal", ExternalRef: "jira-ABC-1"}, "t", "b"),
-		"successor":  successorCreateArgs("ws-1", Successor{Kind: "signal", ExternalRef: "jira-ABC-1", Title: "t"}),
+		"successor": successorCreateArgs("ws-1", Successor{Kind: "signal", ExternalRef: "jira-ABC-1", Title: "t"}),
 	} {
 		if i := slices.Index(args, "--external-ref"); i < 0 || args[i+1] != "jira-ABC-1" {
 			t.Errorf("%s: want --external-ref jira-ABC-1: %v", name, args)
 		}
 	}
-	if slices.Contains(unparentedArgs(Successor{Kind: "signal"}, "t", "b"), "--external-ref") ||
-		slices.Contains(successorCreateArgs("ws-1", Successor{Kind: "signal", Title: "t"}), "--external-ref") {
+	if slices.Contains(successorCreateArgs("ws-1", Successor{Kind: "signal", Title: "t"}), "--external-ref") {
 		t.Error("an unset ref must emit no --external-ref")
 	}
 }
@@ -1331,6 +1352,71 @@ func TestIsResearchedReason(t *testing.T) {
 	for in, want := range cases {
 		if got := IsResearchedReason(in); got != want {
 			t.Errorf("IsResearchedReason(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestDeviceNameOf(t *testing.T) {
+	for _, c := range []struct {
+		actor    string
+		degraded bool
+		want     string
+	}{
+		{"a@b", false, "b"}, {"a@b@c", false, "b@c"}, {"bare", false, NoDevice}, {"a@", false, NoDevice}, {"a@b", true, NoDevice},
+	} {
+		if got := DeviceNameOf(c.actor, c.degraded); got != c.want {
+			t.Errorf("DeviceNameOf(%q, %v) = %q, want %q", c.actor, c.degraded, got, c.want)
+		}
+	}
+}
+
+func TestSpawnLabelsNeverCarryADevice(t *testing.T) {
+	for _, l := range spawnLabels(Successor{Kind: contract.KindCheckpoint, Repo: "vendor/x", Context: "x"}) {
+		if strings.HasPrefix(l, "device:") {
+			t.Errorf("successor carries %q", l)
+		}
+	}
+}
+
+// A timeout that degrades the actor read is reported by ActorErr, so doctor can FAIL
+// instead of skip; the degraded name stays cached as before.
+func TestActorErrReportsTheTimeoutThatDegradedTheRead(t *testing.T) {
+	orun, ores := run, resolved
+	t.Cleanup(func() { run, resolved = orun, ores })
+	pinGitUserName(t, "", nil)
+	t.Setenv("BEADS_ACTOR", "")
+	t.Setenv("USER", "bare")
+	run = func(...string) (string, error) { return "", errors.Join(errors.New("bd create"), ErrTimeout) }
+	resolved = cachedActor()
+	if name, degraded := Actor(); name != "bare" || !degraded {
+		t.Errorf("Actor = %q,%v", name, degraded)
+	}
+	if err := ActorErr(); !errors.Is(err, ErrTimeout) {
+		t.Errorf("ActorErr = %v", err)
+	}
+}
+
+func TestGuardedWritesClassifyRefusals(t *testing.T) {
+	orun := run
+	t.Cleanup(func() { run = orun })
+	for _, c := range []struct {
+		stderr  string
+		refused bool
+	}{
+		{"assignee mismatch: x is held by \"A\", expected \"B\"", true},
+		{"status mismatch: x has status \"open\", expected \"in_progress\"", true},
+		{"failed to unclaim issue x: no matching row", true},
+		{"cannot unclaim closed issue x", true},
+		{"database is locked", false},
+	} {
+		run = func(...string) (string, error) { return "", errors.New(c.stderr) }
+		for name, err := range map[string]error{"unclaim": cli{}.Unclaim("x", "B"), "reassign": cli{}.Reassign("x", "B", "in_progress")} {
+			if got := errors.Is(err, ErrGuardRefused); got != c.refused {
+				t.Errorf("%s %q: ErrGuardRefused = %v", name, c.stderr, got)
+			}
+			if !strings.Contains(err.Error(), c.stderr) {
+				t.Errorf("%s: message %q lost bd's text", name, err)
+			}
 		}
 	}
 }

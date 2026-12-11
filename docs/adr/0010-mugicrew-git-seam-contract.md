@@ -85,6 +85,8 @@ Two supporting exports round out the surface, deliberately and no further:
 > `ParseConflict` (with `PathsPin`). Like `TrailerFor`, the pure helpers are
 > exported so writer and reader share one format.
 
+Amended 2026-12-05 (Docs cite the bd create helpers that replaced unparentedArgs, newSignalArgs and bd.Update): `newSignalArgs` was deleted; `successorCreateArgs` / `childCreateArgs` are the surviving examples of bd's pure-argv pattern.
+
 **Ownership: the Chart merge stays in Nami's `reconcileChart`.** It was
 considered — and rejected — to expand Jinbe's scope to land Chart branches too
 (see Alternatives). The *shared* rebase+squash+idempotency mechanic lives in

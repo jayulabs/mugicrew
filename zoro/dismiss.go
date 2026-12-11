@@ -99,7 +99,7 @@ func dismissedDropped(pivotID, gist string) string {
 // Errands stay open.
 func errandComment(pivotID string, errands []bd.Bead, textFor func(bd.Bead) string) error {
 	for _, e := range errands {
-		if err := commentOnce(e.ID, "pivot "+pivotID+" ", textFor(e)); err != nil {
+		if err := bd.CommentOnce(e.ID, "pivot "+pivotID+" ", textFor(e)); err != nil {
 			return err
 		}
 	}

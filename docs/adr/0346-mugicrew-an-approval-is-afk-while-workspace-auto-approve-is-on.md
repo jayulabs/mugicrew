@@ -1,6 +1,6 @@
 # ADR 0346: mugicrew an Approval is AFK while Workspace auto-approve is on
 
-Status: Accepted (§2/§3 amended by ADR 0382 (under-gitlab-the-un-draft…))
+Status: Accepted (§2/§3 amended by ADR 0382 (under-gitlab-the-un-draft…); §3 amended by ADR 0475 (an-approval-s-mode-is-decided-by-ordered-rules…))
 Date: 2026-10-22
 
 Amends: ADR 0020 (mugicrew-luffy-approval-crewmate) §1 and its Consequences line

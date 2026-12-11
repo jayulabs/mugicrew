@@ -39,11 +39,12 @@ func runPs(argv []string, w io.Writer) error {
 		return errors.New("usage: mugicrew ps [--json]")
 	}
 	inheritGraph()
-	loop.StampModeSnapshots()
 	all, err := bd.InProgress()
 	if err != nil {
 		return err
 	}
+	// An Approval's container is open, not in_progress, so stamp from the live set.
+	loop.StampModeSnapshotsFromOpen()
 	var efforts []bd.Bead
 	for _, b := range all {
 		if loop.IsActiveAFKEffort(b) {

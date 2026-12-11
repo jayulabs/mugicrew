@@ -41,3 +41,5 @@ shared by every HITL kind, so this applies to all of them, not only Initiatives.
   claim is someone else's work; mugicrew doesn't override it.
 - **Attach to a reachable remote session.** Rejected: there is no cross-host
   session channel; building one is separate work.
+
+(Amended by ADR 0492 (mugicrew-another-device-s-claim-on-a-bead-with-no-branch…): §4's guard now admits refereed, reading-gated releases and handovers of another Device's no-session claim on a bead with no branch; nothing passes `--force`.)

@@ -23,8 +23,8 @@ func TestAcceptedRaceRecordsItsADRAndSection(t *testing.T) {
 // acceptingADRs are the ADRs whose sites may pass AcceptedRace: 0438 (mugicrew-tui-keypress-
 // writes-are-ruled-per-site…), 0459 and 0462 (mugicrew-session-write-sites-are-ruled-per-site…), 0464 (mugicrew-loop-
 // chopper-brook-write-sites-are-ruled-per-site…).
-// and 0466 (mugicrew-withdraw-jira-contexts-write-sites-are-ruled-per-site…).
-var acceptingADRs = []string{"0438", "0459", "0462", "0464", "0466"}
+// 0466 (mugicrew-withdraw-jira-contexts-write-sites-are-ruled-per-site…), and 0469 (mugicrew-rebase-remnant-write-sites-are-ruled-per-site…).
+var acceptingADRs = []string{"0438", "0459", "0462", "0464", "0466", "0469"}
 
 // acceptedRaceSites are the sites of those ADRs that may pass AcceptedRace, each as
 // "<file>:<adr> <section literal>" for one call. The callers are
@@ -50,6 +50,7 @@ var acceptedRaceSites = []string{
 	"session/stranded.go:0462 3: stranded signal placement",
 	"chopper/recover.go:0464 3: recover drafts delete",
 	"jira/intake.go:0466 3: jira intake carrier",
+	"rebase/rebase.go:0469 3: rebase conflict",
 }
 
 // acceptedRaceCallers scans the non-test Go under root and returns each call of AcceptedRace

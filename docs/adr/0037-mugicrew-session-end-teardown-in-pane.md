@@ -79,3 +79,10 @@ as `-e MUGICREW_ENV_FILE=<path>`, and remove the file if the tmux call fails.
 the file's contents, keeping tmux's `TERM`. A missing or unreadable file fails
 the session (`hitl.launched` then `hitl.failed`; the agent never runs) rather than falling back to
 the stale env.
+
+## Amendment (2026-12-05): remain-on-exit failed is a pane option
+
+`remain-on-exit failed` is now a pane option on the HITL agent pane, set where
+that pane is created (Start) or respawned (Resume), in the same tmux command
+list, with the server default off, so side panes (the doc pane, prototype
+panes, panes split by hand) never linger dead. The decision above is unchanged.

@@ -15,9 +15,11 @@ import (
 	"github.com/muesli/termenv"
 
 	"jayulabs.org/mugicrew/agentprofile"
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/registry"
+	"jayulabs.org/mugicrew/worklog"
 )
 
 // settingsModel is a 100x24 model on the Settings tab, loaded with a pool of 3, an
@@ -37,6 +39,21 @@ func settingsModel(t *testing.T) (Model, *[]string) {
 		saveMouse, loop.ReadMouse = origs[4].(func(*bool) error), origs[5].(func() loop.Mouse)
 	})
 	loop.ReadMouse = func() loop.Mouse { return loop.Mouse{Source: "default"} }
+	origSaveWL, origReadWL, origRecWL := saveWorklog, readWorklog, recordWorklog
+	t.Cleanup(func() { saveWorklog, readWorklog, recordWorklog = origSaveWL, origReadWL, origRecWL })
+	recordWorklog = func() error { return nil }
+	readWorklog = func() worklog.Setting { return worklog.Setting{Source: "default"} }
+	saveWorklog = func(v *bool) error {
+		switch {
+		case v == nil:
+			saved = append(saved, "worklog unset")
+		case *v:
+			saved = append(saved, "worklog on")
+		default:
+			saved = append(saved, "worklog off")
+		}
+		return nil
+	}
 	saveMouse = func(v *bool) error {
 		switch {
 		case v == nil:
@@ -107,7 +124,7 @@ func hintKeys(m Model) []string {
 
 func TestSettingsRows(t *testing.T) {
 	m, _ := settingsModel(t)
-	m, _ = send(t, m, tea.WindowSizeMsg{Width: 100, Height: 30}) // the Theme row pushes the kinds down
+	m, _ = send(t, m, tea.WindowSizeMsg{Width: 100, Height: 34}) // the Theme and Work log rows push the kinds down
 	v := strings.Join(lines(m.View()), "\n")
 	for _, want := range []string{"AFK pool", "3  (default)", "Auto-exit", "1m", "Kind profiles", "default", "build", "opus  (local)"} {
 		if !strings.Contains(v, want) {
@@ -172,7 +189,7 @@ func TestSettingsAutoExitSave(t *testing.T) {
 // An (unset) save deletes the local key.
 func TestSettingsKindUnsetDeletesKey(t *testing.T) {
 	m, saved := settingsModel(t)
-	for range 8 { // pool, Auto-exit, Initiatives, Auto-approve, Mouse mode, Theme, default, approval, build
+	for range 9 { // pool, Auto-exit, Initiatives, Auto-approve, Mouse mode, Theme, Work log, default, approval, build
 		m, _ = send(t, m, runeKey("j"))
 	}
 	m, _ = send(t, m, runeKey("+")) // opus → sonnet
@@ -203,7 +220,7 @@ func TestSettingsKindRowsScroll(t *testing.T) {
 	m, _ := settingsModel(t)
 	m, _ = send(t, m, tea.WindowSizeMsg{Width: 40, Height: 12})
 	last := len(kindKeys()) - 1
-	for range 5 + last {
+	for range 6 + last {
 		m, _ = send(t, m, runeKey("j"))
 	}
 	v := strings.Join(lines(m.View()), "\n")
@@ -437,7 +454,7 @@ func TestSettingsStepKeysAcceptShiftedAndUnshifted(t *testing.T) {
 			t.Errorf("%q: pool staged %s, want %s", c.k, got, c.pool)
 		}
 		m, _ = settingsModel(t) // the build row holds the declared name opus, between haiku and sonnet
-		m = down(m, 8)
+		m = down(m, 9)
 		m, _ = send(t, m, runeKey(c.k))
 		want := map[string]string{"+": "sonnet", "=": "sonnet", "-": "haiku", "_": "haiku"}[c.k]
 		if got := m.kindStaged["build"].to; got != want {
@@ -445,7 +462,7 @@ func TestSettingsStepKeysAcceptShiftedAndUnshifted(t *testing.T) {
 		}
 		m, _ = settingsModel(t) // an undeclared name: up to the first slot, down to the last (unset)
 		m.kinds.local["build"] = "gone"
-		m = down(m, 8)
+		m = down(m, 9)
 		m, _ = send(t, m, runeKey(c.k))
 		want = map[string]string{"+": "haiku", "=": "haiku", "-": "", "_": ""}[c.k]
 		if got := m.kindStaged["build"].to; got != want {
@@ -601,6 +618,51 @@ func TestSettingsMouseRowLabels(t *testing.T) {
 	m, _ := mouseModel(t, loop.Mouse{Source: "default"})
 	if !strings.Contains(m.View(), "Shift-drag (Option/Alt on some terminals)") {
 		t.Errorf("gloss must name the Shift-drag bypass:\n%s", m.View())
+	}
+}
+
+// worklogModel is the Settings model with the cursor on the Work log row and in as its read.
+func worklogModel(t *testing.T, in worklog.Setting) (Model, *[]string) {
+	t.Helper()
+	m, saved := settingsModel(t)
+	m, _ = send(t, m, loadedMsg{slowTier: true, worklog: in})
+	for range worklogRow {
+		m, _ = send(t, m, runeKey("j"))
+	}
+	return m, saved
+}
+
+func worklogRowText(m Model) string {
+	for _, l := range lines(m.View()) {
+		if strings.Contains(l, "Work log  ") {
+			return l
+		}
+	}
+	return ""
+}
+
+// The Work log row toggles the machine-local override: on writes it, unset clears it.
+func TestSettingsWorklogToggleWritesAndClearsOverride(t *testing.T) {
+	m, saved := worklogModel(t, worklog.Setting{Source: "default"})
+	if got := worklogRowText(m); !strings.Contains(got, "off  (default)") {
+		t.Errorf("row %q", got)
+	}
+	m, _ = send(t, m, runeKey("+"))
+	if !strings.Contains(worklogRowText(m), "off → on (unsaved)") {
+		t.Errorf("row %q", worklogRowText(m))
+	}
+	m, cmd := send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = run(t, m, cmd)
+	m, _ = send(t, m, loadedMsg{slowTier: true, worklog: worklog.Setting{On: true, Source: "local"}})
+	if !slices.Equal(*saved, []string{"worklog on"}) || !strings.Contains(worklogRowText(m), "on  (local)") {
+		t.Errorf("saved %v row %q", *saved, worklogRowText(m))
+	}
+	m, _ = send(t, m, runeKey("+")) // on → off
+	m, _ = send(t, m, runeKey("+")) // off → (unset)
+	m, cmd = send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	run(t, m, cmd)
+	if !slices.Equal(*saved, []string{"worklog on", "worklog unset"}) {
+		t.Errorf("saved %v", *saved)
 	}
 }
 
@@ -976,5 +1038,69 @@ func TestSettingsThemeRefreshRepaintsWhenUnstaged(t *testing.T) {
 	m, _ = send(t, m, loadedMsg{slowTier: true, theme: loop.Theme{Name: "light", Source: "config.toml"}})
 	if m.painted != "light" || !strings.Contains(m.View(), "38;5;"+string(lightPalette.Accent)) {
 		t.Errorf("refresh must repaint, painted %q", m.painted)
+	}
+}
+
+func approvalRulesView(t *testing.T, r loop.ApprovalRules) string {
+	t.Helper()
+	m, _ := settingsModel(t)
+	m, _ = send(t, m, tea.WindowSizeMsg{Width: 220, Height: 80})
+	m, _ = send(t, m, loadedMsg{slowTier: true, approvalRules: r})
+	return strings.Join(lines(m.View()), "\n")
+}
+
+func TestSettingsApprovalRulesListedLocalFirst(t *testing.T) {
+	v := approvalRulesView(t, loop.ApprovalRules{
+		Local:  []approvalmode.ApprovalRule{{Paths: []string{"**/*.rs"}, Mode: registry.HITL}, {Priority: []string{"P0"}, Mode: registry.AFK}},
+		Shared: []approvalmode.ApprovalRule{{Context: []string{"mugicrew"}, Mode: registry.HITL}},
+	})
+	want := []string{
+		"Approval rules",
+		"first match decides; an Approval no rule matches follows Auto-approve; edit in .mugicrew/config.toml or the local file",
+		"  local 1        hitl  **/*.rs",
+		"  local 2        afk   priority P0",
+		"  config.toml 1  hitl  context mugicrew",
+	}
+	at := -1
+	for _, w := range want {
+		i := strings.Index(v, w)
+		if i < 0 || i < at {
+			t.Fatalf("missing or out of order %q:\n%s", w, v)
+		}
+		at = i
+	}
+	if i, j := strings.Index(v, "Approval rules"), strings.Index(v, "Kind profiles"); i > j || i < strings.Index(v, "Theme") {
+		t.Errorf("section not between the main rows and Kind profiles:\n%s", v)
+	}
+}
+
+func TestSettingsApprovalRulesNone(t *testing.T) {
+	v := approvalRulesView(t, loop.ApprovalRules{})
+	if !strings.Contains(v, "  (none: every Approval follows Auto-approve)") {
+		t.Errorf("no none line:\n%s", v)
+	}
+}
+
+func TestSettingsApprovalRulesUnusable(t *testing.T) {
+	m, _ := settingsModel(t)
+	m, _ = send(t, m, tea.WindowSizeMsg{Width: 220, Height: 80})
+	m, _ = send(t, m, loadedMsg{slowTier: true,
+		approvals:     loop.AutoApprove{On: true, Source: "local"},
+		approvalRules: loop.ApprovalRules{Local: []approvalmode.ApprovalRule{{Paths: []string{"*"}, Mode: registry.HITL}}, Unusable: "/x/config.toml: rule 1 has bad mode"}})
+	v := strings.Join(lines(m.View()), "\n")
+	for _, w := range []string{"unusable → all HITL: /x/config.toml: rule 1 has bad mode", "on  (local)  · unused: rules unusable → all HITL"} {
+		if !strings.Contains(v, w) {
+			t.Errorf("missing %q:\n%s", w, v)
+		}
+	}
+	if strings.Contains(v, "local 1") || strings.Contains(v, "(none:") {
+		t.Errorf("unusable rules must show only the warn line:\n%s", v)
+	}
+}
+
+func TestSettingsAutoApproveGlossDecidesUnmatched(t *testing.T) {
+	v := approvalRulesView(t, loop.ApprovalRules{})
+	if !strings.Contains(v, "decides Approvals no rule matches; on lets the crew approve Approvals itself; enter saves a machine-local override of the checked-in setting") {
+		t.Errorf("gloss not reworded:\n%s", v)
 	}
 }

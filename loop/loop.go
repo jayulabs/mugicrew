@@ -13,6 +13,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -26,19 +27,25 @@ import (
 
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bddirect"
 	"jayulabs.org/mugicrew/brook"
 	"jayulabs.org/mugicrew/cfglayer"
+	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/history"
 	"jayulabs.org/mugicrew/liveness"
 	"jayulabs.org/mugicrew/looplock"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/release"
 	"jayulabs.org/mugicrew/route"
 	"jayulabs.org/mugicrew/selfexe"
+	"jayulabs.org/mugicrew/session"
 )
 
 // DefaultPool is the AFK pool size when the Workspace sets none (Spec FR3;
@@ -77,6 +84,7 @@ type Loop struct {
 	Watch                     bool          // --watch: follow source lands; unwatched never checks for a build (ADR 0090 §4)
 	Upgrade                   Upgrader      // unattended Upgrade's seam; nil for none (Spec mc-d0jkl §4)
 	UpgradeGate               func() bool   // asked each tick: Upgrade runs only when it says opted in
+	WorklogTick               func()        // run each tick: records a changed [worklog] enabled as a setting row (Spec D2) and sweeps orphaned Work log entries (D7); nil for none
 	SwapPath                  string        // an installed loop's startup path: a swap of the file there drains for a restart onto it (ADR 0406 §3); empty for none
 
 	wg            sync.WaitGroup
@@ -171,12 +179,121 @@ func runBackups(quit <-chan struct{}, done chan<- struct{}) {
 	defer t.Stop()
 	for {
 		push(os.Getenv("BEADS_DIR"), eventlog.BackupLoop)
+		boundIfDue()
 		select {
 		case <-quit:
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// Seams for the idle Bounding step, vars so tests stub them.
+var (
+	historyDue   = history.Due
+	historyBound = history.BoundIdle
+)
+
+// boundRepoRoot and boundCommonDir locate the repo boundIfDue bounds; vars so tests run
+// where the cwd is no git repo (the nix sandbox's source copy).
+var (
+	boundRepoRoot  = git.RepoRoot
+	boundCommonDir = git.CommonDir
+)
+
+// boundIfDue is Bounding on the backup tick (ADR 0482 section 4, Spec D5): after the push, when
+// no session is live and some copy is past twice the History window, the same code path as
+// `mugicrew history bound`. It never pauses or drains dispatch to make room. An unreadable
+// session table, an unreadable root, a held lock, a refusal (no backup remote, not a server
+// store) are quiet skips, and a failure is recorded by Bound itself: none is the loop's.
+func boundIfDue() {
+	sessions, err := sessionTable()
+	if err != nil || session.Live(sessions) != 0 {
+		return
+	}
+	beadsDir := os.Getenv("BEADS_DIR")
+	root, err := boundRepoRoot()
+	if err != nil {
+		return
+	}
+	common, err := boundCommonDir()
+	if err != nil {
+		return
+	}
+	mugicrewDir := filepath.Join(common, "mugicrew")
+	if due, err := historyDue(beadsDir, root, mugicrewDir); err != nil || !due {
+		return
+	}
+	// Dispatch keeps running through Bound's re-cuts, so a session may go live after the check
+	// above: Bound asks idle again right before the swap stops the server.
+	historyBound(beadsDir, root, mugicrewDir, eventlog.BackupLoop, sessionsIdle)
+}
+
+// sessionsIdle re-reads the session table: false when a session is live or the table is unreadable.
+func sessionsIdle() bool {
+	sessions, err := sessionTable()
+	return err == nil && session.Live(sessions) == 0
+}
+
+// SyncInterval is how often the loop syncs the Bead Graph with its sync remote
+// (Spec mc-wuaek.10 D7), in every state but off. Not config; a var so tests shrink it.
+var SyncInterval = 5 * time.Minute
+
+// syncGraph is the sync the job runs, the same code path as `mugicrew sync`; a var so
+// tests stub it.
+var syncGraph = graphsync.Sync
+
+// syncFresh is whether a Synced cycle started within the stamp window, so a timer tick
+// skips its own (Spec mc-wuaek.21 D5); a var so tests stub it.
+var syncFresh = func() bool { return graphsync.StampFresh(graphsync.StampWindow) }
+
+// landHold is the land hold's reason, "" when main holds every land the graph records; a test replaces it.
+var landHold = graphsync.LandHold
+
+// retryLandFetch re-tries the mainline fetch of each repo the land hold waits on, so a
+// fetch that succeeds lifts a hold only a no-answer fetch raised (ADR 0456 section 4.4); a test replaces it.
+var retryLandFetch = graphsync.RetryLandFetch
+
+// runSyncs syncs once at start (trigger loop-start), then every SyncInterval (timer)
+// until quit closes, then once more (loop-stop). quit closes after the drain, so the
+// last sync carries what the drain's efforts did. Independent of the tick. Sync records
+// its own sync.done and sync.failed and a graph with no sync remote is silent, so a
+// failure is never the loop's: the job ignores what it returns. done closes on return,
+// so Run joins an in-flight sync before it returns.
+func runSyncs(quit <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	every := SyncInterval
+	t := time.NewTicker(every)
+	defer t.Stop()
+	trigger := eventlog.SyncLoopStart
+	for {
+		if trigger != eventlog.SyncTimer || !syncFresh() {
+			syncGraph(os.Getenv("BEADS_DIR"), trigger)
+		}
+		trigger = eventlog.SyncTimer
+		select {
+		case <-quit:
+			syncGraph(os.Getenv("BEADS_DIR"), eventlog.SyncLoopStop)
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// warmGraph is the Graph id read the loop-start warm runs; a var so tests stub it.
+var warmGraph = git.GraphID
+
+// runWarm reads the Bead Graph id once (check or cold scan, with the fallback), so
+// the process cache serves the loop's later reads. It logs graph.warmed or
+// graph.warm_failed and never blocks the first poll; Run doesn't join it.
+// Nothing warms after a sync pull or a restore.
+func runWarm() {
+	start := time.Now()
+	if _, err := warmGraph(); err != nil {
+		slog.Error("graph.warm_failed", "err", err.Error())
+		return
+	}
+	slog.Info("graph.warmed", "duration_ms", time.Since(start).Milliseconds())
 }
 
 // ErrForced is Run's return after a second stop signal abandoned in-flight efforts.
@@ -210,6 +327,7 @@ func (l *Loop) Run(sig <-chan os.Signal, onState func(State)) (r *Restart, err e
 		return nil, err
 	}
 	l.onState = onState
+	gate = startGate(os.Getenv("BEADS_DIR"))
 	l.JiraPoll = cfglayer.JiraPollInterval(".")
 	l.GitlabPoll = cfglayer.GitlabPollInterval(".")
 	l.LandingPoll = cfglayer.LandingPollInterval(".")
@@ -222,11 +340,13 @@ func (l *Loop) Run(sig <-chan os.Signal, onState func(State)) (r *Restart, err e
 	defer t.Stop()
 	l.gen.Store(newGen())
 	l.built, l.halted, l.notify, l.asks = make(chan struct{}), make(chan struct{}), make(chan struct{}, 1), make(chan struct{}, 1)
-	quit, stopped, backedUp := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	quit, stopped, backedUp, synced := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	// joined, so nothing reads StopWindow after Run returns and no push outlives it into the exec
-	defer func() { close(quit); <-stopped; <-backedUp }()
+	defer func() { close(quit); <-stopped; <-backedUp; <-synced }()
 	go func() { defer close(stopped); l.signals(sig, quit) }()
 	go runBackups(quit, backedUp)
+	go runSyncs(quit, synced)
+	go runWarm() // not joined: a slow read must not hold Run's exit
 	for {
 		g := l.gen.Load()
 		ctx, cancel := context.WithCancel(context.Background()) // a stop cancels it, so each polling phase gets its own
@@ -681,6 +801,77 @@ func tail(s string, n int) string {
 	return s[1:]
 }
 
+// reads is the seam the tick's graph reads go through, bd-backed (Spec mc-f1ym4 D4).
+var reads = bd.BdReader()
+
+// gate is the process's gated read cycle (Spec mc-f1ym4 D3), set by Run at start; nil is
+// today's ungated bd reads on every tick (a non-server graph, FR22).
+var gate *bddirect.Gate
+
+// startGate is Run's path choice; a var so the suite, which fences bd, runs ungated.
+var startGate = func(beadsDir string) *bddirect.Gate {
+	return bddirect.Start(beadsDir, reads, bd.VersionOutput)
+}
+
+// tickSets are the four graph sets a tick works from.
+type tickSets struct{ ready, inProgress, paused, open []bd.Bead }
+
+// readSets is the tick's graph reads: gated direct when the process has a gate, else the bd
+// reads. A tick whose probe saw no change reuses the last sets, as copies (FR31). Every 30 s,
+// whatever the probe did, it also checks for an expired dated defer.
+func (l *Loop) readSets() (tickSets, error) {
+	if gate == nil {
+		var s tickSets
+		var err error
+		if s.ready, err = reads.Ready(); err != nil {
+			return s, err
+		}
+		if s.inProgress, err = reads.InProgress(); err != nil {
+			return s, err
+		}
+		if s.paused, err = reads.PausedList(); err != nil {
+			return s, err
+		}
+		s.open, err = reads.OpenList()
+		return s, err
+	}
+	ctx := context.Background()
+	res, err := gate.Read(ctx, bddirect.Ready, bddirect.InProgress, bddirect.PausedList, bddirect.OpenList)
+	if err != nil {
+		return tickSets{}, err
+	}
+	if res.DeferDue {
+		wakeDefers(ctx)
+	}
+	return tickSets{res.Rows[bddirect.Ready], res.Rows[bddirect.InProgress], res.Rows[bddirect.PausedList], res.Rows[bddirect.OpenList]}, nil
+}
+
+// deferCheckWarned keeps a persistent check failure to one warning per outage.
+var deferCheckWarned bool
+
+// wakeDefers runs bd undefer of the ids a direct check finds expired, and nothing on the usual
+// tick: bd ready wakes no dated defer on bd 1.3.4 (ADR 0494
+// (mugicrew-gated-polling-reads-go-direct), Amendment), so the write is ours, through bd.Core
+// (ADR 0070 (mugicrew-one-bd-write-rule)). A failure is not the tick's: the next floor's check
+// finds the same ids and tries again.
+func wakeDefers(ctx context.Context) {
+	ids, err := gate.Src.ExpiredDefer(ctx)
+	if err != nil {
+		if !deferCheckWarned {
+			slog.Warn("loop.defer_check_failed", "err", err.Error())
+		}
+		deferCheckWarned = true
+		return
+	}
+	deferCheckWarned = false
+	if len(ids) == 0 {
+		return
+	}
+	if err := bd.Undefer(ids); err != nil {
+		slog.Warn("loop.defer_wake_failed", "err", err.Error())
+	}
+}
+
 // poll is one best-effort tick: a failure goes to the event log as
 // loop.tick_failed, never stderr (ADR 0029 §5).
 func (l *Loop) poll() {
@@ -692,25 +883,18 @@ func (l *Loop) poll() {
 // tick is one poll (spec §6.4): re-derive inflight + candidates from bd, then
 // for each candidate the AFK pool admits, claim synchronously and dispatch Run.
 func (l *Loop) tick() error {
-	StampModeSnapshots() // live: an Approval's mode follows this tick's setting (ADR 0346)
+	if l.WorklogTick != nil {
+		l.WorklogTick() // a hand edit of [worklog] enabled is recorded within one tick (Spec D2)
+	}
 	effortSet.Store(memoEfforts(effortRefsAcross))
 	reapIntegrated(tickEfforts())
-	ready, err := bd.Ready()
+	sweepContainerBranches()
+	sets, err := l.readSets()
 	if err != nil {
 		return err
 	}
-	inProgress, err := bd.InProgress()
-	if err != nil {
-		return err
-	}
-	paused, err := bd.PausedList()
-	if err != nil {
-		return err
-	}
-	open, err := bd.OpenList()
-	if err != nil {
-		return err
-	}
+	ready, inProgress, paused, open := sets.ready, sets.inProgress, sets.paused, sets.open
+	StampModeSnapshots(slices.Concat(open, inProgress)) // live: an Approval's mode follows this tick's setting (ADR 0346); inProgress covers the AFK count
 	retired, err := retireStragglers(open)
 	if err != nil {
 		return err
@@ -721,6 +905,7 @@ func (l *Loop) tick() error {
 	resumeProfiles(l.Ctx, ready)
 	pauseContexts(ready, open, paused, inProgress)
 	l.clearHolds(open)
+	releaseStranded(inProgress)
 	cands, err := l.candidates(Readmit(ready, open), slices.Concat(paused, inProgress))
 	if err != nil {
 		return err
@@ -739,6 +924,15 @@ func (l *Loop) tick() error {
 			e, err := registry.Lookup(b.Kind)
 			return err != nil || !e.Mechanical
 		})
+	}
+	if eventlog.CurrentSyncStatus().Held() { // a sync hold stops every dispatch, Mechanical kinds too; housekeeping above has run (Spec D3)
+		cands = nil
+	}
+	if landHold() != "" { // main lacks a land the graph records: no Build is cut from it, Mechanical kinds included (Spec D10)
+		retryLandFetch() // no dispatch runs a fetch under the hold, so the tick re-tries it: a success lifts the hold
+		if landHold() != "" {
+			cands = nil
+		}
 	}
 	// "." is the Workspace root: Run chdirs there (chdirRepoRoot) before any tick.
 	for _, b := range selectDispatch(cands, Pool("."), CountInflight(inProgress, Orphans(inProgress)), held) {
@@ -897,7 +1091,7 @@ func (l *Loop) candidates(ready, known []bd.Bead) ([]bd.Bead, error) {
 	view := newLiveView(tickEfforts, known, ready)
 	// known holds every paused bead, so without a manual or context pause there, no
 	// bead inherits one and the ancestor walk is skipped.
-	in := Inputs{Paced: l.paceNotDue, NoInheritable: !slices.ContainsFunc(slices.Concat(known, ready), func(b bd.Bead) bool {
+	in := Inputs{Device: bd.DeviceName(), Paced: l.paceNotDue, NoInheritable: !slices.ContainsFunc(slices.Concat(known, ready), func(b bd.Bead) bool {
 		return bd.PausedBy(b, bd.PausedManual) || bd.PausedBy(b, bd.PausedContext)
 	})}
 	var out []bd.Bead
@@ -951,6 +1145,47 @@ func (l *Loop) clearHolds(open []bd.Bead) {
 		}
 		l.holdChecked[id] = now()
 	})
+}
+
+// Seams a test replaces: the holders' Liveness records, and the refereed release with its
+// follow-up (chopper.ReleaseClaim in production).
+var (
+	peerRecords  = peerliveness.Read
+	releaseLatch = chopper.ReleaseClaim
+	syncHeld     = func() bool { return eventlog.CurrentSyncStatus().Held() }
+)
+
+// releaseStranded is the tick's housekeeping for another Device's stranded Latch (Spec
+// mc-wuaek.26 D4): every in_progress Latch held by another Bead actor whose holder's fresh
+// record reads no session for peerliveness.ReleaseAfter is released through the refereed
+// Release, then its follow-up. It runs only on a graph with a sync remote and not under a
+// sync hold. A Held, Failed or Lost release writes nothing more: the next tick retries. The
+// holder's own orphan Latch stays as ADR 0391 says: only another Device's loop releases.
+func releaseStranded(inProgress []bd.Bead) {
+	var latches []bd.Bead
+	for _, b := range inProgress {
+		if b.Kind == contract.KindLatch && bd.ClaimedElsewhere(b.Assignee) {
+			latches = append(latches, b)
+		}
+	}
+	if len(latches) == 0 || !bd.SyncRemote() || syncHeld() {
+		return
+	}
+	recs, err := peerRecords()
+	if err != nil {
+		return
+	}
+	at := now()
+	for _, b := range latches {
+		_, dev, _ := strings.Cut(b.Assignee, "@")
+		if due, _ := peerliveness.Due(b, recs[dev], at); !due {
+			continue
+		}
+		out, info, _ := releaseLatch(os.Getenv("BEADS_DIR"), b, b.Assignee, graphsync.ByLoop, false)
+		if out == graphsync.ReleaseWon {
+			slog.Info("loop.released", "line", fmt.Sprintf("released Latch %s from %s (no session %s)", b.ID, dev, peerliveness.Age(info.DeadFor)), "bead", b.ID)
+		}
+	}
 }
 
 // pruneChecked drops last-checked stamps of ids no longer in the tick's ready set.
@@ -1324,7 +1559,7 @@ func IsAFKLeaf(b bd.Bead) bool {
 		return false // waiting on the human's un-draft: only the MR Watch closes it (Spec FR 9)
 	}
 	e, err := registry.Lookup(b.Kind)
-	return err == nil && registry.ModeOf(b.Kind, b.Labels) == registry.AFK && !e.Container
+	return err == nil && registry.ModeOf(b.ID, b.Kind, b.Labels) == registry.AFK && !e.Container
 }
 
 // IsActiveAFKEffort reports whether a bead is an active AFK effort — the rows the
@@ -1334,7 +1569,7 @@ func IsAFKLeaf(b bd.Bead) bool {
 // a different process boundary, never given a fabricated alive/dead. LiveAFK reads
 // it to classify a refused cut's holder and a paused bead's (ADR 0054/0068).
 func IsActiveAFKEffort(b bd.Bead) bool {
-	return registry.IsMode(b.Kind, b.Labels, registry.AFK) && b.Status == "in_progress"
+	return registry.IsMode(b.ID, b.Kind, b.Labels, registry.AFK) && b.Status == "in_progress"
 }
 
 // IsDrainedChartCandidate reports whether a ready bead is a Chart the loop should
@@ -1433,7 +1668,7 @@ func CountOrphaned(inProgress []bd.Bead, orphaned map[string]bool) int {
 func countAFK(inProgress []bd.Bead, orphaned map[string]bool, wantOrphaned bool) int {
 	n := 0
 	for _, b := range inProgress {
-		if registry.IsMode(b.Kind, b.Labels, registry.AFK) && orphaned[b.ID] == wantOrphaned {
+		if registry.IsMode(b.ID, b.Kind, b.Labels, registry.AFK) && orphaned[b.ID] == wantOrphaned {
 			n++
 		}
 	}
@@ -1547,6 +1782,102 @@ func reapIntegrated(set *git.EffortSet) {
 		}
 		eventlog.RecordBranches([]bd.BranchOutcome{{Branch: branch, Err: reapDelete(repo, branch)}}, eventlog.BeadAttrs(b)...)
 	}
+}
+
+// Seams under the container-branch sweep, so the loop's tests run with no live bd/git.
+var (
+	sweepRepos      = workspaceAndChildRepos
+	sweepBranches   = func(r git.Repo) ([]string, error) { return r.ContainerBranches() }
+	sweepCheckedOut = func(r git.Repo) (map[string]bool, error) { return r.CheckedOut() }
+	sweepOnMainline = func(r git.Repo, branch string) bool { return r.IsAncestor("refs/heads/"+branch, r.Mainline()) }
+	sweepDelete     = func(r git.Repo, branch string) error { return r.DeleteBranch(branch) }
+)
+
+// workspaceAndChildRepos is the Workspace repo and each declared child repo that is
+// checked out: the repo set the tick's effort-ref read walks.
+func workspaceAndChildRepos() []git.Repo {
+	repos := []git.Repo{""}
+	kids := cfglayer.Repos(".")
+	if len(kids) == 0 {
+		return repos
+	}
+	root, err := git.RepoRoot()
+	if err != nil {
+		return repos
+	}
+	for _, dir := range slices.Sorted(maps.Values(kids)) {
+		if p := filepath.Join(root, dir); git.IsRepoRoot(p) { // a declared child not checked out has no branches
+			repos = append(repos, git.Repo(p))
+		}
+	}
+	return repos
+}
+
+// sweepContainerBranches deletes this Device's chart/<id> and checkpoint/<id>
+// branches, in the Workspace repo and each child repo, whose bead is absent from
+// the Bead Graph (a Draft deleted on another Device), that no worktree has checked
+// out and whose tip is on the repo's own mainline: a cut with no work on it. Gates
+// run in that order and only a branch past all of them is recorded. A failed read
+// keeps what it covers; a failure is logged and never fails the tick.
+func sweepContainerBranches() {
+	byRepo := map[git.Repo][]string{}
+	var repos []git.Repo
+	var ids []string
+	for _, r := range sweepRepos() {
+		names, err := sweepBranches(r)
+		if err != nil {
+			slog.Warn("branch.reap_failed", "err", err.Error(), "repo", string(r))
+			continue
+		}
+		repos = append(repos, r)
+		byRepo[r] = slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+			return !strings.HasPrefix(n, "chart/") && !strings.HasPrefix(n, "checkpoint/")
+		})
+		for _, n := range byRepo[r] {
+			ids = append(ids, containerBranchID(n))
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	slices.Sort(ids)
+	beads, err := bd.ListByID(slices.Compact(ids))
+	if err != nil {
+		slog.Warn("branch.reap_failed", "err", err.Error())
+		return
+	}
+	present := map[string]bool{}
+	for _, b := range beads {
+		present[b.ID] = true
+	}
+	for _, r := range repos {
+		var gone []string
+		for _, n := range byRepo[r] {
+			if !present[containerBranchID(n)] {
+				gone = append(gone, n)
+			}
+		}
+		if len(gone) == 0 {
+			continue
+		}
+		out, err := sweepCheckedOut(r)
+		if err != nil {
+			slog.Warn("branch.reap_failed", "err", err.Error(), "repo", string(r))
+			continue
+		}
+		for _, n := range gone {
+			if out[n] || !sweepOnMainline(r, n) {
+				continue
+			}
+			eventlog.RecordBranches([]bd.BranchOutcome{{Branch: n, Err: sweepDelete(r, n)}})
+		}
+	}
+}
+
+// containerBranchID is the bead id in a chart/<id> or checkpoint/<id> branch name.
+func containerBranchID(branch string) string {
+	_, id, _ := strings.Cut(branch, "/")
+	return id
 }
 
 // swapRecheck is how often a swap restart drain, with nothing in flight, looks

@@ -92,3 +92,13 @@ new form:
 Self-hosting: when this change lands in the Workspace that develops mugicrew, the
 loop refuses on restart until a human runs `mugicrew doctor fix` over that
 Workspace's 29 `kind:task` beads. That refusal is the designed cutover.
+
+## Upgrading onto the History window
+
+Each Device's copies of its Bead Graph now keep a 30-day History window (ADR 0482), and the
+loop brings them back within it on its hourly backup tick, only when no session is live and
+some copy's oldest commit is older than twice the window. It never pauses dispatch to do so.
+There is no migration step, but the first due Bounding after the upgrade is the reclaim: on
+the install that measured it, about 2.0 GB of the live store and 3.0 GB of the backup relay.
+It costs one longer server stop than later ones, with the bd server down while the live
+store is swapped. Run `mugicrew history bound` yourself to take it at a time you choose.

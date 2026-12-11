@@ -157,6 +157,16 @@ func OpenBlockers(id string) ([]Bead, error) {
 	return slices.DeleteFunc(targets, func(b Bead) bool { return !b.Open() }), nil
 }
 
+// OpenBlockedBy is the open beads of kind that id blocks (their blocks targets include
+// id).
+func OpenBlockedBy(id string, kind contract.Kind) ([]Bead, error) {
+	deps, err := depTargets(id, "up", "blocks")
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(deps, func(b Bead) bool { return !b.Open() || b.Kind != kind }), nil
+}
+
 // SplitBlockers is id's blocks targets from one edge read, split into the open ones
 // (OpenBlockers) and the closed ones: the landed code a Build waits on, which the open
 // list drops (ADR 0420).

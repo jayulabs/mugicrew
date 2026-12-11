@@ -6,9 +6,12 @@ on:
     # checks stay pending and the push to main is refused (the Workspace's root ADRs on
     # lineage site-only publish and on relaying a refused main push decide this)
     branches: [main, candidate]
-  # A candidate push runs the full pre-publish suite as the darwin gate before main; the
-  # publish job runs only from main. A manual dispatch on main still publishes, but its
-  # checks don't satisfy the ruleset.
+  # A candidate push and a workflow_dispatch run every job (test and the smoke jobs, then
+  # build). A push to main runs build and publish only: the ruleset already required the full
+  # suite on the SHA's candidate run before admitting the push, so the test and smoke jobs
+  # carry a job-level skip there (ADR 0474; don't restore them on main, they compete for
+  # darwin runners and prove nothing new). publish runs only from main. A dispatch's checks
+  # don't satisfy the ruleset, so its publish waits for every job.
   workflow_dispatch:
 
 permissions:
@@ -16,14 +19,16 @@ permissions:
   contents: read
 
 jobs:
+  # test and the smoke jobs below skip on a push to main (ADR 0474); build runs on every event.
   test:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     strategy:
       matrix:
         os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       # the floor is tmux 3.4 (ADR 0303): Linux tests apt's tmux 3.4 (no display-menu -M), macOS
@@ -48,8 +53,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - name: Build and pack
@@ -95,7 +100,7 @@ jobs:
             (cd "npm/$p" && npm pack --pack-destination ../../dist)
           done
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: tarballs
           path: dist/*.tgz
@@ -104,6 +109,7 @@ jobs:
   smoke-platform:
     name: smoke-platform (${{ matrix.platform }})
     needs: build
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -118,8 +124,8 @@ jobs:
             platform: darwin-x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           name: tarballs
           path: ${{ runner.temp }}/dist
@@ -139,6 +145,7 @@ jobs:
   smoke-pm:
     name: smoke-pm (${{ matrix.name }})
     needs: build
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -177,11 +184,11 @@ jobs:
             exec: npm exec --no -- mugicrew
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: tarballs
           path: ${{ runner.temp }}/dist
@@ -202,6 +209,7 @@ jobs:
   smoke-repo:
     name: smoke-repo (${{ matrix.platform }})
     needs: build
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -221,11 +229,11 @@ jobs:
       BD_VERSION: 1.3.0
       DOLT_VERSION: 2.2.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: tarballs
           path: ${{ runner.temp }}/dist
@@ -328,7 +336,7 @@ jobs:
       # The Node 20 steps must stay last: every step after them inherits Node 20.
       - name: linux-x64 use Node 20
         if: matrix.platform == 'linux-x64'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '20'
       - name: linux-x64 foreground loop drains on one SIGINT under Node 20
@@ -339,20 +347,31 @@ jobs:
           bash "$RUNNER_TEMP/drain.sh" drain-node20 parent
 
   publish:
-    needs: [test, smoke-platform, smoke-pm, smoke-repo]
-    if: github.ref == 'refs/heads/main'
+    needs: [build, test, smoke-platform, smoke-pm, smoke-repo]
+    # !cancelled() is load-bearing: on a main push the four suite jobs are skipped, and without
+    # a status function a skipped need skips publish too (green run, nothing published). A main
+    # push needs build alone; a dispatch needs every suite job to have succeeded.
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success' &&
+      (github.event_name == 'push' ||
+      (needs.test.result == 'success' &&
+      needs.smoke-platform.result == 'success' &&
+      needs.smoke-pm.result == 'success' &&
+      needs.smoke-repo.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # enough history to diff the push's before against its SHA
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: tarballs
           path: dist

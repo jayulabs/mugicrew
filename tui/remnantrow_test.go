@@ -237,3 +237,32 @@ func TestRemnantDetailErrandFieldShowsTheWholeValue(t *testing.T) {
 		t.Errorf("detail lacks %q:\n%s", want, d)
 	}
 }
+
+// afterBuildFixture is the Remnant fixture carrying one after-build Errand, e2 "Walk it".
+func afterBuildFixture() []bd.Bead {
+	return append(remnantFixture(func(b *bd.Bead) {
+		b.Description += "\n" + bd.FormatAfterBuildErrand("e2", "Walk it")
+	}), dbead("e2", contract.KindErrand, "open", "", 3, func(b *bd.Bead) { b.Title = "Walk it" }))
+}
+
+func TestDropDialogNamesTheAfterBuildErrandsItWillRelease(t *testing.T) {
+	stubRemnantDrop(t, nil)
+	m, _ := execModel(t, afterBuildFixture())
+	v := view(press(t, execAt(t, m, "act:rm"), runeKey("X")))
+	for _, want := range []string{"Walk it", "left open", "unordered"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("dialog lacks %q:\n%s", want, v)
+		}
+	}
+}
+
+func TestDropDoneFlashNamesTheReleasedErrands(t *testing.T) {
+	stubRemnantDrop(t, nil)
+	runRemnantDrop = func(string) (remnant.Result, error) { return remnant.Result{Released: []string{"e2"}}, nil }
+	m, _ := execModel(t, afterBuildFixture())
+	m = press(t, execAt(t, m, "act:rm"), runeKey("X"))
+	m = press(t, m, runeKey("y"))
+	if !strings.Contains(m.status, "released Errands (left open, now unordered): Walk it") {
+		t.Errorf("status = %q", m.status)
+	}
+}

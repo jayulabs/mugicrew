@@ -165,12 +165,16 @@ func bodyParts(items []claudecode.Item, section string, o Opts) (settled, open [
 	}
 	for _, it := range items {
 		switch it.Kind {
-		case "prompt", "human", "interrupt":
+		case "prompt", "human", "interrupt", "decision":
 			flush()
 			enter("human")
 			label, rest := o.dim(fmt.Sprintf("▍launch prompt · %d lines", len(strings.Split(it.Text, "\n")))), []string(nil)
 			if it.Kind != "prompt" {
-				ls := o.wrapLines(it.Text, o.Width-12)
+				text := it.Text
+				if it.Kind == "decision" {
+					text = "dialog " + text
+				}
+				ls := o.wrapLines(text, o.Width-12)
 				label, rest = o.fg("212", o.bold("▍"+ls[0])), ls[1:]
 			}
 			ts := it.TS.Format("15:04:05")

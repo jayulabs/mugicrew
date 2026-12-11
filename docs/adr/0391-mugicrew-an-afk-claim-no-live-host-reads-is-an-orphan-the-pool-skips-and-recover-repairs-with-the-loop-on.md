@@ -55,3 +55,5 @@ question the loop lock stood in for. This ADR amends ADR 0127
   human's `--discard`.
 
 Decided on Survey mc-hwril.1 (Chart mc-hwril).
+
+(Amended by ADR 0492 (mugicrew-another-device-s-claim-on-a-bead-with-no-branch…): another Device's loop releases a Latch whose holder's record has read *no session* for 15 minutes; the holder's own orphan stays as above.)

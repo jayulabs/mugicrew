@@ -10,6 +10,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
@@ -312,4 +313,16 @@ func TestRenumberCheckpointReclashWidensBeadScope(t *testing.T) {
 	if confs := ofKind(t, g2, contract.KindConflict); len(confs) != 1 || strings.Contains(confs[0].Description, "own beads") {
 		t.Errorf("ordinary Checkpoint conflicts %+v, want no own beads", confs)
 	}
+}
+
+// Spec D8, the Renumber site: the renumber Checkpoint is stamped before its cut.
+func TestRenumberCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		r := &renumberRec{parent: "ws-init"}
+		r.clashes = clash()
+		stubRenumber(t, r)
+		pin()
+		cutBranch = cut
+		return landedCheckpoint(t, r)
+	})
 }

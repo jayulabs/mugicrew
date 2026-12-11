@@ -114,7 +114,7 @@ Both doors create the Chart as a Draft (by the Signal or the pivot) with its Sur
 
 ### Gaps found
 
-Entries 3, 4, 6 in [Gaps](#gaps).
+Entries 3, 4, 6 in [Gaps](#gaps). Entry 6 is resolved by the Spec "The glossary's Chart, Checkpoint and Build entries match the code's close order, creators and closes".
 
 ## survey
 
@@ -364,7 +364,7 @@ Entry 11 in [Gaps](#gaps).
 
 ## checkpoint
 
-A candidate for the Workspace's next mainline state; concretely the build branch `checkpoint/<id>` · owner Zoro (steward, creates it); Jinbe (handler, lands it); the glossary also names Franky for a surgery Checkpoint · container (parents its Build, Review, Critique, Approval and Landing beads). Sources: `GLOSSARY.md` Checkpoint; `registry` kind table (`contract.KindCheckpoint`: owner jinbe, AFK, container, mechanical).
+A candidate for the Workspace's next mainline state; concretely the build branch `checkpoint/<id>` · owner Zoro (steward, creates it); Jinbe (handler, lands it) · container (parents its Build, Review, Critique, Approval and Landing beads). Sources: `GLOSSARY.md` Checkpoint; `registry` kind table (`contract.KindCheckpoint`: owner jinbe, AFK, container, mechanical).
 
 ### Creation doors
 
@@ -373,10 +373,10 @@ A candidate for the Workspace's next mainline state; concretely the build branch
 | reconcile | D1 the loop-dispatched `mugicrew reconcile <spec>` | the loop (Zoro) | `caused-by` the Spec; `parent` the Spec's Initiative while unclosed; `context:` and `repo:` copied; born open (not a Draft); branch `checkpoint/<id>` cut at the Spec's base; Builds laid after by the slicing session; Carry of the Spec's blocks dependents before the Spec closes | `zoro.checkpointSuccessor`, `zoro.reconcileSpec`, `bd.SpawnSuccessorIfAbsent` |
 | reconcile | D2 Jinbe's Rollback hand-off: the successor Checkpoint | the loop (Jinbe) | `caused-by` the Rollback; `parent` the rolled-back Checkpoint's Initiative only while unclosed; `context:` from the deciding bead, else the Rollback; `repo:`; branch cut at the revert commit (or main HEAD when fixing forward); one Build child | `jinbe.handOff` |
 | reconcile | D3 the renumber Checkpoint minted on a landed container's pass | the loop (Jinbe for a Checkpoint, Nami for a Chart) | `caused-by` the landed container; `parent` its Initiative; `context:` and `repo:`; branch cut at the fetched Forge main; one Build child | `nami.MintRenumber`, `jinbe.mintRenumber` |
-| CLI verb | D4 `mugicrew surgery new --title T [--problem P] [--initiative ID]` (fresh-Checkpoint form) | the human | `parent` the named open Initiative (required when Require Initiatives is on); no `caused-by`; no `context:` or `repo:`; branch cut at main HEAD; the Surgery leaf child, claimed | `main.runSurgeryNew`, `bd.NewSurgery` |
-| TUI key | D5 `n` then `u` (New Surgery, fresh-Checkpoint target) | the human | as D4 | `tui.newOpts`, `tui.newSurgery` → `bd.NewSurgery` |
+| CLI verb | D4 `mugicrew surgery new --title T [--problem P] [--initiative ID] [--context NAME]` (fresh-Checkpoint form) | the human | `parent` the named open Initiative (required when Require Initiatives is on); no `caused-by`; `context:` and, for a `repo =` context, `repo:` only when `--context` names one; Draft until one publish batch; branch cut at main HEAD (in the context's repo for a `repo =` context); the Surgery leaf child, claimed | `main.runSurgeryNew`, `bd.NewSurgeryIn` |
+| TUI key | D5 `n` then `u` (New Surgery, fresh-Checkpoint target) | the human | as D4; the context comes from the form's context row, shown only when the Workspace declares contexts | `tui.newOpts`, `tui.fileSurgery` → `bd.NewSurgeryIn` |
 
-`mugicrew surgery new --checkpoint` and the join target of D5 add a Surgery to an existing Checkpoint (`bd.NewSurgeryOn`) and create no Checkpoint.
+`mugicrew surgery new --checkpoint` and the join target of D5 add a Surgery to an existing Checkpoint (`bd.NewSurgeryOn`) and create no Checkpoint. A fresh Surgery's Checkpoint is a transient Draft, published with the Surgery (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…)).
 
 ### Closure outcomes
 
@@ -395,14 +395,14 @@ A candidate for the Workspace's next mainline state; concretely the build branch
 | --- | --- | --- | --- | --- | --- |
 | `caused-by` its predecessor | `SpecOf` finds the Spec the Checkpoint serves, through a Rollback's `related` target for a successor | ✓ Spec | ✓ Rollback | ✓ landed container | ✗ by design: a surgery Checkpoint has no Spec, so a pivot raised on it errors in `bd.RaisePivot` |
 | `parent` the predecessor's Initiative | a member chain stays under its Initiative | ✓ | ✓ while unclosed | ✓ | ✓ when named |
-| `context:` label | routes the Checkpoint to its declared context | ✓ | ✓ | ✓ | ✗ |
-| `repo:` stamp | names the child repo a nested Checkpoint was cut in | ✓ | ✓ | ✓ | ✗ |
+| `context:` label | routes the Checkpoint to its declared context | ✓ | ✓ | ✓ | when a context is named |
+| `repo:` stamp | names the child repo a nested Checkpoint was cut in | ✓ | ✓ | ✓ | when a context is named (a `repo =` context) |
 | Carry of the predecessor's blocks dependents | dependents wait for the Checkpoint to land (ADR 0085 (mugicrew-blocking-edges-carry…)) | ✓ (from the Spec) | n/a | n/a | n/a |
-| Draft status | n/a: a Checkpoint is born open and its Builds are the Drafts | n/a | n/a | n/a | n/a |
+| Draft status | a Checkpoint is born open and its Builds are the Drafts; a surgery Checkpoint is a transient Draft, published with its Surgery in one batch (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…) §1) | n/a | n/a | n/a | transient Draft |
 
 ### Gaps found
 
-Entries 3, 6, 12 in [Gaps](#gaps).
+Entries 3, 6, 12 in [Gaps](#gaps). Entry 6 is resolved by the Spec "The glossary's Chart, Checkpoint and Build entries match the code's close order, creators and closes".
 
 ### Renumber Checkpoint
 
@@ -455,6 +455,7 @@ A unit of implementation work sliced from the Spec: a slice inside a Checkpoint 
 | pivoted | `pivoted: <pivot ids>` | Franky's build session, via `bd.RaisePivot` in the publish batch | publishes the Pivot Drafts; the Checkpoint gains `blocks` edges to each pivot, each pivot `related` to the Spec, so the Checkpoint freezes | `bd.RaisePivot`, `bd.GateEdges`; `franky/prompts/build.md` |
 | obsoleted (pivot confirmed or escalated) | `obsolete: Spec <old> superseded by <new> (pivot <p> confirmed)` or `obsolete: Spec <old> escalated to Chart <new> (pivot <p> escalated)` | `mugicrew pivot confirm` / `escalate`, forced | Drafts a swept member's effort created close `obsolete: <id> of <parent> was retired` | `zoro.closeOut`, `dispatch.effort.retire` |
 | container landed | `obsolete:<sp>container landed<sp>; carried by <signal>` (`<sp>` is a space: the reason is `bd.ContainerLandedReason` + `; carried by ` + the Signal) | the dispatch backstop, when integrate is refused because the Checkpoint already landed | the stranded-commits Signal is filed (the signal section's D11); the `effort/<id>` branch is kept | `session.strandedSignal`, `bd.ContainerLandedReason` |
+| withdrawn | `withdrawn` | the human: `mugicrew withdraw <build>` (CLI or TUI), alone or with more Builds of the same Checkpoint in one call | the Builds ordered after it are released (left open); each dropped FR (`--fr <n>`) becomes an Amendment on the Spec; open Critiques naming a dropped FR close `withdrawn`; the effort tree and branch go | `withdraw.planBuild` |
 | cancelled | `cancelled: <initiative>` | the human: `initiative cancel` sweeps the whole member tree | held edges released | `withdraw.Cancel` |
 | (not built) | none: the Build stays open and the backstop adds the label `paused:not-built` after a `Not built: <why>` comment, or `paused:behind-mainline` after a newer `Behind mainline: <what's missing>` comment once mainline is confirmed ahead of the Checkpoint (with an open requested, rebase-conflict or number-clash Conflict on the Checkpoint it instead edges the Build behind that Conflict and reopens it unpaused) | the effort backstop | none | `session.pauseNotBuilt`, `bd.PausedNotBuilt`; `franky/prompts/build.md` |
 
@@ -468,7 +469,7 @@ A unit of implementation work sliced from the Spec: a slice inside a Checkpoint 
 
 ### Gaps found
 
-Entries 3, 6, 13 in [Gaps](#gaps).
+Entries 3, 6, 13 in [Gaps](#gaps). Entry 6 is resolved by the Spec "The glossary's Chart, Checkpoint and Build entries match the code's close order, creators and closes"; entry 13 by the Spec "mugicrew withdraw closes a single Build and records its dropped FRs as Amendments on the Spec".
 
 ## review
 
@@ -537,6 +538,7 @@ A finding raised against the work, fixed test-first · owner Franky · leaf, a C
 | dismissed (Ask Critique) | `dismissed: <pivot id>` | Zoro's pivot triage session, through `mugicrew pivot dismiss` for each Ask not named in `--rewrite` | The Ask is dropped, the Signal is never reopened | `zoro.Dismiss`, `bd.DismissedCloseReason` |
 | obsolete (Spec swept) | `obsolete: Spec <old> superseded by <new> (pivot <p> confirmed)` or `obsolete: Spec <old> escalated to Chart <new> (pivot <p> escalated)` | Zoro's session, through `mugicrew pivot confirm` / `escalate` | A `--carries` Critique first gets the new Spec or Chart discovered-from it (Carry of the obsoleted Checkpoint's ordering edges runs beside it); Jinbe's MR reply reads deferred if carried, closed if not | `zoro.closeOut`, `zoro.carryCritiques`, `zoro.carryCheckpoint`, `jinbe.sweptReply` |
 | obsolete (Draft retired) | `obsolete: <bead> of <checkpoint> was retired` | Dispatch tail | The Draft never publishes | `dispatch.effort.retire` |
+| withdrawn (swept by a Build withdraw) | `withdrawn` | the human: `mugicrew withdraw <build> --fr <n>`, for each open Critique whose `FR:` line names a dropped FR | closes in the same call as the Build; listed in the plan before confirmation | `withdraw.planBuild` |
 
 ### Born-with ordering
 
@@ -859,13 +861,13 @@ A HITL session in which a human dictates small code changes on a Checkpoint and 
 
 ### Creation doors
 
-Surgery has two shapes, each its own door per surface. A **fresh** door files a surgery Checkpoint (an unparented `kind:checkpoint` epic, or an Initiative member, with no `caused-by` and no Spec, `checkpoint/<id>` cut at main HEAD) and the Surgery as its child. A **join** door files the Surgery as a child of an existing open Checkpoint with no Checkpoint create and no branch cut. Every door claims the Surgery at filing, so it starts idle (`in_progress`) and never enters `bd ready`. None is a Draft.
+Surgery has two shapes, each its own door per surface. A **fresh** door files a surgery Checkpoint (an unparented `kind:checkpoint` epic, or an Initiative member, with no `caused-by` and no Spec, `checkpoint/<id>` cut at main HEAD) and the Surgery as its child. A **join** door files the Surgery as a child of an existing open Checkpoint with no Checkpoint create and no branch cut. Both shapes file as Drafts and publish in one `bd batch` that opens every Draft the door created and claims the Surgery, so it starts idle (`in_progress`), never enters `bd ready`, and no tick sees a half-filed Surgery; a failed step deletes the door's own Drafts and branch (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…) §§1–3). A fresh door may name a context (`--context`, or the TUI form's context row): the Checkpoint then carries `context:` and, for a `repo =` context, `repo:`, and the branch is cut in that repo; with none it is context-less.
 
 | Door type | Door | Used by | Edges created | Source |
 | --- | --- | --- | --- | --- |
-| TUI key | D1 `n` then `u`, New Surgery form, a "new Checkpoint" row or a "new in Initiative" row (fresh); files, then launches the first session | human | Checkpoint: `parent` Initiative when one is picked, else none; no `caused-by`, no `blocks`. Surgery: `parent` the new Checkpoint | `tui.openSurgery`, `tui.fileSurgery`, `tui.surgeryRows`, `bd.NewSurgery`; ADR 0162 (mugicrew-surgery-on-an-existing…); GLOSSARY.md "Surgery" Operations |
+| TUI key | D1 `n` then `u`, New Surgery form, a "new Checkpoint" row or a "new in Initiative" row (fresh); files, then launches the first session | human | Checkpoint: `parent` Initiative when one is picked, else none; no `caused-by`, no `blocks`. Surgery: `parent` the new Checkpoint | `tui.openSurgery`, `tui.fileSurgery`, `tui.surgeryRows`, `bd.NewSurgeryIn`; ADR 0162 (mugicrew-surgery-on-an-existing…); GLOSSARY.md "Surgery" Operations |
 | TUI key | D2 `n` then `u`, New Surgery form, an existing Checkpoint row (join); files, then launches the first session | human | Surgery: `parent` the Checkpoint; nothing else. Refused with a `bd.JoinRefusal` (reason shown as a status line) when the Checkpoint is closed, has an open Landing, an open Surgery, an open Conflict, a base/tip Critique, or an open Pivot | `tui.fileSurgery`, `bd.NewSurgeryOn`, `bd.JoinVerdict`; ADR 0163 (mugicrew-a-checkpoint-takes-many…) |
-| CLI verb | D3 `mugicrew surgery new --title T [--problem P] [--initiative ID]` (fresh); prints the id, launches nothing | human | as the fresh TUI door | `main.runSurgeryNew`, `bd.NewSurgery`; ADR 0095 (mugicrew-surgery-tui-and-cli…) |
+| CLI verb | D3 `mugicrew surgery new --title T [--problem P] [--initiative ID] [--context NAME]` (fresh); prints the id, launches nothing | human | as the fresh TUI door | `main.runSurgeryNew`, `bd.NewSurgeryIn`; ADR 0095 (mugicrew-surgery-tui-and-cli…) |
 | CLI verb | D4 `mugicrew surgery new --title T --checkpoint ID` (join); prints the id, launches nothing | human | as the join TUI door | `main.runSurgeryNew`, `bd.NewSurgeryOn` |
 
 No crewmate session files a Surgery. Franky's surgery prompt tells him "only a human files a Surgery" and to file an offshoot Signal for an oversized change instead (`franky/prompts/surgery.md`); crew doc signal-filing.md names a Surgery as something a crewmate never files. The loop, reconcile and doctor fix never file one. **Drafts on a clean exit:** a Surgery session may file offshoot Signal Drafts (`discovered-from` the Surgery); `session.PublishDrafts` publishes them on a clean exit and, since a Surgery is neither Signal, Errand nor Survey, closes nothing (`session.sessionPlan`). A drop deletes them (`session.DropDrafts`).
@@ -889,9 +891,9 @@ A session **stop** (clean exit that is not an end) and a session **drop** are no
 | Checkpoint `parent` Initiative (when filed under one) | The surgery Checkpoint is that Initiative's member; Require Initiatives refuses an empty one | ✓ | n/a | ✓ | n/a |
 | No `caused-by` on the Checkpoint | A surgery Checkpoint has no Spec and no predecessor (Spec: none) | ✓ | n/a | ✓ | n/a |
 | Claimed at filing (state, not an edge) | Starts idle, never enters `bd ready` or the loop | ✓ | ✓ | ✓ | ✓ |
-| `blocks` against the Checkpoint's Critiques | An open Surgery holds its Checkpoint's Critiques from Franky. Not an edge today: `loop.SurgeryHold` scans for it each tick | ✗ | ✗ | ✗ | ✗ |
+| `blocks` against the Checkpoint's Critiques | An open Surgery holds its Checkpoint's Critiques from Franky. By design not an edge (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…) §5): `loop.SurgeryHold` scans for it each tick | ✗ | ✗ | ✗ | ✗ |
 
-Sources: `bd.NewSurgery`, `bd.NewSurgeryOn`, `bd.Claim`; `loop.SurgeryHold`, ADR 0160 (mugicrew-an-open-surgery-holds…); GLOSSARY.md "Surgery".
+Sources: `bd.NewSurgeryIn`, `bd.NewSurgeryOn`; `loop.SurgeryHold`, ADR 0160 (mugicrew-an-open-surgery-holds…); GLOSSARY.md "Surgery".
 
 ### Gaps found
 
@@ -924,7 +926,7 @@ An early `/exit` is not a closure: the Discussion stays open and claimed for a r
 | --- | --- | --- |
 | none | Free-standing and off the spine; its Signals point back at it with `discovered-from`, so the edge is theirs | n/a |
 
-Sources: `bd.NewDiscussion`, `bd.unparentedArgs`; GLOSSARY.md "Discussion".
+Sources: `bd.NewDiscussion`, `bd.unparentedSpec`; GLOSSARY.md "Discussion".
 
 ### Gaps found
 
@@ -1016,7 +1018,7 @@ An opt-in container above the spine that groups several Signal → Chart → Spe
 
 | Door type | Door | Used by | Edges created | Source |
 | --- | --- | --- | --- | --- |
-| TUI key | D1 `n` then `i`, "New Initiative" (form with title, body, priority, and a ref field when Enforce external ID is on) | the human | none: an open, unparented epic carrying the typed seed text as its body and the ref as `external_ref`. No `parent`, `caused-by`, `drafted-by` or `blocks`. | `tui.newInitiativeForm`, `bd.NewInitiative`, `bd.unparentedArgs` |
+| TUI key | D1 `n` then `i`, "New Initiative" (form with title, body, priority, and a ref field when Enforce external ID is on) | the human | none: an open, unparented epic carrying the typed seed text as its body and the ref as `external_ref`. No `parent`, `caused-by`, `drafted-by` or `blocks`. | `tui.newInitiativeForm`, `bd.NewInitiative`, `bd.unparentedSpec` |
 | reconcile | D2 `mugicrew reconcile <signal> --initiative <body-file> [--title] [--ref]` | the human's Luffy triage session (`luffy/prompts/triage.md` INITIATIVE step 3) | `caused-by` the Signal; `drafted-by:` the Signal (a Draft); the Signal's outgoing `blocks`/`conditional-blocks` dependents and its open Latch blockers carried onto it (`blocks`); `external_ref` when `--ref` or a Jira Signal gives one. Never `parent` (Initiatives never nest). | `luffy.SeedInitiative`, `bd.SpawnSuccessorIfAbsent`, `bd.successorCreateArgs`, `luffy.carryOrdering`, `bd.Carry`, `bd.carryLatches` |
 | crewmate session | D3 Robin's discussion session: raw `bd create --type epic -s deferred --no-inherit-labels -l kind:initiative,drafted-by:<Discussion> --deps discovered-from:<Discussion>`, on the human's explicit yes, one per yes | Robin | `drafted-by:` and `discovered-from` the Discussion (a Draft, bodyless: a headingless seed, no `## Done when`); no `parent`, `caused-by` or `blocks`; bd's default priority | `robin/prompts/discussion.md` Initiatives; ADR 0381 (robin-may-draft-a-bodyless-initiative…) |
 
@@ -1208,14 +1210,14 @@ Every finding of the audit, numbered, each traced to the Signal filed for it. Ea
 | 3 | signal, chart, spec, checkpoint, build | closure: accepted, completed, landed, built | Resolved by the Spec "Spine closes write outcome-and-successor reasons, one reject prefix and a reason-first duplicate door", under ADR 0399 (mugicrew-every-spine-close-names-its-outcome…). Was: the success closes of the spine kinds all carried bd's default `Closed`; reject was free text, duplicate was bd's own text, and the TUI read an empty reason as superseded. The Chart's own reject and duplicate closes are unchanged (follow-up Signal). _Related_ to entries 7, 15, 26, 28, 29, 37. | Spine closes lack distinguishable reasons |
 | 4 | signal, chart, spec | closure: superseded, duplicate (Jira re-intake, Confirm, Escalate) | bd's supersede drops the superseded bead's outgoing `blocks` edges. Covered by an existing Initiative member; no new Signal. | Superseding a Signal drops its outgoing blocks edges and releases what it gated (existing Initiative member) |
 | 5 | signal | creation and closure: non-code outcomes | Whether Signal varieties need a kind of their own. Covered by an existing Initiative member; no new Signal. | New Signal Kind: Experiment? (existing Initiative member) |
-| 6 | chart, checkpoint, build | glossary Operations lines | The glossary's Operations lines for Chart, Checkpoint and Build disagree with the code (Chart close order, surgery Checkpoint creator, Build's omitted closes). | Glossary Operations lines disagree with the code for Chart, Checkpoint and Build |
+| 6 | chart, checkpoint, build | glossary Operations lines | Resolved by the Spec "The glossary's Chart, Checkpoint and Build entries match the code's close order, creators and closes". Was: The glossary's Operations lines for Chart, Checkpoint and Build disagreed with the code (Chart close order, surgery Checkpoint creator, Build's omitted closes). | Glossary Operations lines disagree with the code for Chart, Checkpoint and Build |
 | 7 | survey | closure: completed | Resolved by the Spec "Every completed Survey close names its outcome and Chart: seeded, defogged or pushed back". Was: the fog-seeded, defogged and pushed-back closes all carried bd's default `Closed`, and nothing documented that no door retires a lone Survey (by design). _Related_ to entry 3. | A Survey closes with bd's default reason whatever its session did |
 | 8 | grilling, research, prototype | closure: obsolete, superseded, withdrawn | Resolved by ADR 0417 (mugicrew-every-defog-close-names-its-outcome…). Was: no tool and no documented reason closed a moot defog bead; each defog outcome now has one door and one exact reason (`obsolete:`, `superseded:`, `withdrawn`, `answered:`). | A defog bead has no tool and no documented reason for closing obsolete, superseded or withdrawn |
 | 9 | grilling, research, prototype | creation: all doors | Resolved by the Spec "Every defog bead is born discovered-from the bead that raised it" (ADR 0401 §1): every door but Nami's promote-or-stamp (its drafter is the Chart, already the parent) gains the edge in the same create, ordering between defog beads is written as `blocked-by:` in that create, and Chart Approval rework is a listed door. Was: defog beads were born with different edges depending on the door; ordering between them was left to a later `bd dep add`. Open defog beads lacking the edge are not migrated. | Defog beads are born with different edges depending on the door that creates them |
 | 10 | research | closure: no primary sources | Resolved by the Spec "A research run with no primary sources lands a negative finding, and a stray final line counts toward the failure pause". Was: a research run that finds no sources left the bead open for the loop to re-dispatch; no outcome existed for it. | A research bead that finds no primary sources has no closure path |
 | 11 | spec (Amendment) | creation: Amendment | Resolved by the Spec "mugicrew pivot dismiss and pivot amend verbs, with every pivot close reason a bd constant". Was: the Amendment is a prompt-only `bd comments add` convention with no code door. | Amendment is a prompt-only comment convention with no code door |
-| 12 | checkpoint | creation: surgery Checkpoint (D4, D5) | Born without the `context:` and `repo:` stamps the other doors copy. | Surgery Checkpoint is born without the context and repo stamps other Checkpoint doors copy |
-| 13 | build | closure: abandoned | No door closes a single abandoned Build; `withdraw` refuses it. | A single Build has no closure door for abandoned work |
+| 12 | checkpoint | creation: surgery Checkpoint (D4, D5) | Born without the `context:` and `repo:` stamps the other doors copy. Resolved by the Spec "A Surgery is filed as Drafts published in one batch…" (mc-3cnhf.90): `--context` and the TUI form's context row stamp them when a context is named. | Surgery Checkpoint is born without the context and repo stamps other Checkpoint doors copy |
+| 13 | build | closure: abandoned | Resolved by the Spec "mugicrew withdraw closes a single Build and records its dropped FRs as Amendments on the Spec" (ADR 0483): `mugicrew withdraw <build>` closes it `withdrawn`. Was: No door closes a single abandoned Build; `withdraw` refuses it. | A single Build has no closure door for abandoned work |
 | 14 | review | creation and closure: pin, obsolete | **Resolved:** Usopp writes the pin onto the Review at review start, and no outcome obsoletes a Review whose branch moved past its pin, by decision (a stale pass spawns an Approval the at-head gate rejects). Was: a Review's pin and obsolete outcome are not on its bead; only the Approval is pinned and obsoleted. | A Review's pin and obsolete outcome are not on its bead |
 | 15 | review, conflict, critique | closure: completed, resolved | Resolved by the Spec "Usopp and Franky close Reviews, Conflicts and reasonless Critiques with named outcomes that Jinbe's reply reads". Was: the completed closes of a Review, a Conflict and a Critique with no Rationale wrote no reason. _Related_ to entry 3. | Review, Conflict and Critique completed closes write no reason |
 | 16 | critique | creation: D1, D2, D7 vs D4–D6, D8, D9 | Resolved by the Spec "Every Critique is born discovered-from the bead that raised it" (ADR 0401 §1): D1, D2 and D7 gain the edge, while D3 (discovered-from the pivot) and D8 (caused-by the Signal) keep their one provenance edge. Was: the doors disagreed on the offshoot edge to what raised the Critique. _Related_ to entries 21 and 23. | Critique doors disagree on the offshoot edge to what raised them |
@@ -1229,7 +1231,7 @@ Every finding of the audit, numbered, each traced to the Signal filed for it. Ea
 | 24 | chart-conflict | closure: resolved, moot, superseded | Resolved by the Spec "A Chart-conflict resolved close writes resolved: <summary>, and the docs name all five close reasons". Was: The reasons are free text or documented only in prose. | A Chart-conflict's resolved, moot and superseded closes are free-form or undocumented |
 | 25 | rollback | creation: filing | Resolved by the Spec "Rollback and Checkup are filed with their related edge in one write". Was: filing is two writes; a tick between them closes the Rollback `invalid` before its `related` edge exists. _Related_ to entries 27, 30 and 34. | A Rollback is filed in two writes, so a tick can close it invalid before its related edge exists |
 | 26 | rollback | closure: completed, fix-forward, abandoned | Resolved by the Spec "Rollback closes name their outcome and successor, and the glossary lists every Rollback close and its TUI door". Was: the completed close writes no reason; the prefixes and the TUI-only door are not in the glossary. _Related_ to entry 3. | A Rollback's completed close writes no reason, and its fix-forward and abandoned prefixes and TUI-only door are not in the glossary |
-| 27 | surgery | creation: fresh doors, join door; the Critique hold | Filing is not atomic, and the hold on Critiques is a loop scan, not an edge. _Related_ to entries 25, 30 and 34. | Surgery filing is not atomic and its hold on Critiques is not an edge |
+| 27 | surgery | creation: fresh doors, join door; the Critique hold | Filing is not atomic, and the hold on Critiques is a loop scan, not an edge. _Related_ to entries 25, 30 and 34. Resolved by the Spec "A Surgery is filed as Drafts published in one batch…" (mc-3cnhf.90) (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…)): filing is Drafts published in one batch; the hold stays a scan by design (§5). | Surgery filing is not atomic and its hold on Critiques is not an edge |
 | 28 | surgery | closure: completed, abandoned | Closes are undocumented, and an idle Surgery can end only through its own session. _Related_ to entry 3. Resolved by the Spec "A finished Surgery closes ended, and the glossary lists every Surgery close and how an idle one ends": the completed close is `ended` and the glossary lists every close. The idle-end half is by design under ADR 0095 (mugicrew-surgery-tui-and-cli-affordances) §5: ending stays in-session, and the human may run `mugicrew surgery end <id>` by hand. | Surgery closes are undocumented and an idle Surgery can only end through its own session |
 | 29 | discussion, checkup | closure: completed, dropped, repaired, not a bead fault | Resolved by the Spec "Discussions close completed, and every Checkup close lifts its target's fence through one closer". Was: reasons are undocumented, and the two Checkup closers lift the target's fence differently. _Related_ to entry 3. | Discussion and Checkup closure reasons are undocumented, and Checkup closers lift the target's fence differently |
 | 30 | discussion (Retrospective), checkup | creation: TUI `n t`, Checkup doors | Resolved by the Specs "Rollback and Checkup are filed with their related edge in one write" (Checkup) and "A Retrospective is born with its related edge in one write and stays unstamped" (Retrospective). Was: filed by different code with a second-write `related` edge, and only Checkup stamps `context:` and `repo:`; the Retrospective is unstamped on purpose (see its section). _Related_ to entries 25, 27 and 34. | Retrospective and Checkup are filed by different code with a second-write related edge, and only Checkup stamps context and repo |

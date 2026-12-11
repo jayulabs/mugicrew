@@ -2,6 +2,7 @@ package luffy
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -692,7 +693,13 @@ func reconcileSignal(sig bd.Bead, context string) error {
 			_, err = repoCut(r, chartBranch, r.Mainline())
 		}
 	} else {
-		_, err = cutBranch(chartBranch, git.Mainline())
+		if err = stampCut(succ, chartID, "", chartBranch); err == nil {
+			_, err = cutBranch(chartBranch, git.Mainline())
+		}
+	}
+	if errors.Is(err, contexts.ErrForeignStamp) {
+		// a hand-run reconcile holds no claim and drops no Drafts: name the way out
+		return fmt.Errorf("%w: run reconcile on Device %s, or drop %s's Drafts here first", err, foreignDevice(err), sig.ID)
 	}
 	if err != nil {
 		return err
@@ -702,6 +709,15 @@ func reconcileSignal(sig bd.Bead, context string) error {
 		return err
 	}
 	return nil
+}
+
+// foreignDevice is the Device a ForeignStampError names.
+func foreignDevice(err error) string {
+	var f *contexts.ForeignStampError
+	if errors.As(err, &f) {
+		return f.Device
+	}
+	return ""
 }
 
 // carryOrdering carries pred's Ordering edges to succ outside the publish batch

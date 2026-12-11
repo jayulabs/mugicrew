@@ -74,9 +74,9 @@ func xOpen(t *testing.T, w, h int, plan func(string) (withdraw.Plan, error), run
 func ok(string, bool) (withdraw.Result, error) { return withdraw.Result{Closed: []string{"sig"}}, nil }
 
 func TestXOpensWithdrawDialogOnHeadRowsOnly(t *testing.T) {
-	m, _ := actModel(t)
+	m := actModelWith(t, buildBeads())
 	stubWithdraw(t, cleanPlan, ok)
-	for _, id := range []string{"live"} { // a live-session bead
+	for _, id := range []string{"spm"} { // a Spec under a Checkpoint: no head
 		o := selectBead(t, m, id)
 		if strings.Contains(hintsOf(o), "X withdraw") {
 			t.Errorf("%s hints offer X: %s", id, hintsOf(o))
@@ -468,9 +468,9 @@ func TestXLiveErrandOpensBarredWithSessionFix(t *testing.T) {
 }
 
 func TestXNonHeadStatusNamesErrand(t *testing.T) {
-	m, _ := actModel(t)
+	m := actModelWith(t, buildBeads())
 	stubWithdraw(t, cleanPlan, ok)
-	m = press(t, selectBead(t, m, "live"), runeKey("X"))
+	m = press(t, selectBead(t, m, "spm"), runeKey("X"))
 	if !strings.Contains(statusOf(m), "Errand") {
 		t.Errorf("status %q", statusOf(m))
 	}
@@ -770,8 +770,11 @@ func TestXHintAvailabilityAndPressAgree(t *testing.T) {
 		{"chain head", func(bs []bd.Bead) bd.Bead {
 			return bd.Bead{ID: "sig", Kind: contract.KindSignal, Status: "open", Title: "S", Created: epoch}
 		}, "withdraw"},
-		{"chain member", func(bs []bd.Bead) bd.Bead {
+		{"build", func(bs []bd.Bead) bd.Bead {
 			return bd.Bead{ID: "b1", Kind: contract.KindBuild, Status: "open", Title: "B", Parent: "sig", Created: epoch}
+		}, "withdraw"},
+		{"closed build", func(bs []bd.Bead) bd.Bead {
+			return bd.Bead{ID: "b1", Kind: contract.KindBuild, Status: "closed", Title: "B", Parent: "sig", Created: epoch}
 		}, ""},
 	}
 	for _, tc := range cases {

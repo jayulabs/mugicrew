@@ -92,7 +92,7 @@ func (v snapView) Bead(id string) (bd.Bead, error) {
 // eligibility is b's run-now verdict over the loaded graph: the refresh's exact frontier widened
 // with loop.Readmit, as the press widens its fresh one. It never errors (snapView can't).
 func (g graphData) eligibility(b *bd.Bead) loop.Verdict {
-	v, _ := loop.Judge(*b, loop.ModeRunNow, g.widened(), loop.Inputs{}, snapView{g})
+	v, _ := loop.Judge(*b, loop.ModeRunNow, g.widened(), g.branchInputs(loop.Inputs{}), snapView{g})
 	return v
 }
 

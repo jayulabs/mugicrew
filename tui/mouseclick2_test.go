@@ -75,7 +75,7 @@ func TestSettingsClickMatchesDrawnLine(t *testing.T) {
 		m, _ = send(t, m, tea.WindowSizeMsg{Width: 100, Height: h})
 		last := firstKindRow + len(kindKeys()) - 1
 		clickable := map[int]bool{}
-		for step := 0; step <= last; step++ {
+		for step := 0; step <= 2*last; step++ { // down with j, then back up with k: the pane scrolls both ways
 			body := strings.Split(m.View(), "\n")[4 : 4+m.h-chromeH]
 			for y, raw := range body {
 				text := strings.TrimSpace(ansi.Strip(raw))
@@ -95,7 +95,11 @@ func TestSettingsClickMatchesDrawnLine(t *testing.T) {
 					t.Errorf("h=%d sel=%d line %d %q selected row %d", h, m.setRow, y, text, after.setRow)
 				}
 			}
-			m = press(t, m, runeKey("j"))
+			if step < last {
+				m = press(t, m, runeKey("j"))
+			} else {
+				m = press(t, m, runeKey("k"))
+			}
 		}
 		for r := 0; r <= last; r++ {
 			if !clickable[r] {

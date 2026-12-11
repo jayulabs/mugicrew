@@ -36,6 +36,8 @@ builders see every Go and TUI title. Decided in grilling.
      `--title=X` in raw TUI args. This covers every Go-composed or inherited
      title, `mugicrew reconcile|pivot confirm|signal new|surgery new`, and
      every TUI create and edit.
+
+   Amended 2026-12-05 (Docs cite the bd create helpers that replaced unparentedArgs, newSignalArgs and bd.Update): `unparentedArgs` and `bd.Update` were deleted. Today's in-package strip call points are `unparentedSpec`, the Surgery's Checkpoint create, `successorSpec` / `successorCreateArgs`, `childSpec` / `childCreateArgs`, and `bd.SetField` / `bd.SetFields`. No raw `--title` argv path remains, so the field writes strip a title-field value instead. The decision (strip in package `bd`, never reject) is unchanged.
 3. **Strip, never reject.** A rejected publish fails the effort: AFK deletes
    its Drafts and starts over, and HITL is left stuck waiting for a resume or
    a drop. A rejected Go create fails a step over a title the step often

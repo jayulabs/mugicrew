@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +26,11 @@ import (
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/hitlclaim"
+	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/loop"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/route"
 	"jayulabs.org/mugicrew/session"
 )
@@ -112,14 +117,17 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		if s.State == session.Exited {
 			ctx := m.ctx
 			return m.startLaunch(b, bg, func() launchDoneMsg {
-				if err := bd.RefuseLegacyTasks(""); err != nil {
-					return launchDoneMsg{b: b, resume: true, refused: true, err: err}
-				}
-				pctx, err := resumeCtx(ctx, b, s.Profile)
-				if err != nil {
-					return launchDoneMsg{b: b, resume: true, refused: true, err: err}
-				}
-				return launchDoneMsg{b: b, resume: true, err: resumeSession(b, s, pctx.Harness())}
+				return underLaunchLock(b, true, func() launchDoneMsg {
+					m.beforeLaunch()
+					if err := bd.RefuseLegacyTasks(""); err != nil {
+						return launchDoneMsg{b: b, resume: true, refused: true, err: err}
+					}
+					pctx, err := resumeCtx(ctx, b, s.Profile)
+					if err != nil {
+						return launchDoneMsg{b: b, resume: true, refused: true, err: err}
+					}
+					return launchDoneMsg{b: b, resume: true, err: resumeSession(b, s, pctx.Harness())}
+				})
 			})
 		}
 		if bg {
@@ -132,11 +140,14 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 	}
 	blocked, pause := g.blocked(&b), g.pauseLine(&b)
 	paused := pause != ""
-	if !blocked && !paused {
+	dev := g.idleOn(&b) // another Device's idle claim: a y/N, then the handover (Spec mc-wuaek.26 D6)
+	if !blocked && !paused && dev == "" {
 		return m.launchNow(b, bg)
 	}
 	title := "Launch blocked bead?"
 	switch {
+	case dev != "":
+		title = "Take over claim?"
 	case blocked && paused:
 		title = "Launch blocked, paused bead?"
 	case paused:
@@ -145,6 +156,9 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 	blockers := g.heldBy(&b)
 	prompt := func(w int) []string {
 		var body []string
+		if dev != "" {
+			body = append(body, "take over "+b.ID+" from "+dev+"?")
+		}
 		if paused {
 			body = append(body, ansi.Truncate("paused: "+pause, w, "…"))
 		}
@@ -161,6 +175,13 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 				m.setStatus("launch cancelled: " + d.id + " no longer available")
 				return m, nil
 			}
+			if dev != "" {
+				if m.gateData().idleOn(&cur) == "" {
+					m.setStatus("take over cancelled: " + d.id + " no longer idle on another Device")
+					return m, nil
+				}
+				return into(m.launchTaking(cur, bg, true))
+			}
 			return into(m.launchNow(cur, bg))
 		})), nil
 }
@@ -169,55 +190,158 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 // (worktree cwd, busy interlock) the TUI attaches to unless bg. The command is
 // resolved inside the Cmd: a crewmate's Launch may read bd (ADR 0101 §3).
 func (m Model) launchNow(b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
+	return m.launchTaking(b, bg, false)
+}
+
+// launchTaking is launchNow, taking over another Device's idle claim first when takeover
+// (the y/N was answered): the handover runs under the launch lock, then the usual resume.
+func (m Model) launchTaking(b bd.Bead, bg, takeover bool) (tea.Model, tea.Cmd) {
 	ctx, crew := m.ctx, m.crew
 	return m.startLaunch(b, bg, func() launchDoneMsg {
-		if err := bd.RefuseLegacyTasks(""); err != nil { // before the claim: a refusal acts on nothing
-			return launchDoneMsg{b: b, refused: true, err: err}
-		}
-		pctx, profile, err := launchCtx(ctx, b) // before the claim: a refusal neither claims nor pauses
-		if err != nil {
-			return launchDoneMsg{b: b, refused: true, err: err}
-		}
-		lc, err := launchFor(pctx, crew, b)
-		if err != nil {
-			return launchDoneMsg{b: b, err: err}
-		}
-		c, ok := lc.(contract.AgentCommand)
-		switch {
-		case !ok:
-			return launchDoneMsg{b: b, err: fmt.Errorf("unknown command %T", lc)}
-		case len(c.Argv) == 0:
-			return launchDoneMsg{b: b, err: errors.New("empty command")}
-		}
-		c.Profile = profile
-		// The bead is claimed first, as AFK dispatch does: a failed claim starts
-		// nothing, and a failed start releases the claim (ADR 0034). A Surgery's
-		// filing already claimed it, and an idle in_progress Errand is resumed.
-		resume := (b.Kind == contract.KindErrand || b.Kind == contract.KindDiscussion || b.Kind == contract.KindCheckup) && b.Status == "in_progress"
-		claim := b.Kind != contract.KindSurgery && !resume
-		if claim {
-			if err := bd.Claim(b.ID); err != nil {
-				var held *bd.HeldError
-				switch {
-				case errors.As(err, &held):
-					return launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s — not launched", b.ID, held.Holder)}
-				case errors.Is(err, bd.ErrClaimedSince):
-					return launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s was claimed since the last refresh — not launched", b.ID)}
-				}
-				return launchDoneMsg{b: b, err: fmt.Errorf("claim: %w", err)}
-			}
-		}
-		d, _ := route.Route(b) // startSession routes too: a route error never reaches the busy check
-		err = startSession(b, c)
-		if err != nil && claim {
-			_ = bd.Unclaim(b.ID) // ponytail: a failed release strands the claim; bd unclaim by hand
-		}
-		msg := launchDoneMsg{b: b, context: contexts.Owner(b, d.Container), branch: d.Branch, err: err}
-		if _, busy := contexts.Busy(msg.owner(), err, d.Branch); busy {
-			msg.afk, msg.afkErr = afkHolder(d.Branch)
-		}
-		return msg
+		return underLaunchLock(b, false, func() launchDoneMsg { return m.launchLocked(ctx, crew, b, takeover) })
 	})
+}
+
+// underLaunchLock runs a launch under the bead's launch lock (ADR 0440 §1, §3): a
+// launcher that finds it held waits, and past the budget is refused with one line
+// naming the lock file. Once it holds the lock it re-reads the sessions: a session
+// the holder started is reattached (a success, so the attach slot attaches), an
+// exited one resumes. The lock is released when run returns, before any attach.
+func underLaunchLock(b bd.Bead, resume bool, run func() launchDoneMsg) launchDoneMsg {
+	msg := launchDoneMsg{b: b, resume: resume, refused: true, reload: true}
+	err := launchlock.With(b.ID, func() error {
+		if sess, err := readSessions(); err == nil && !resume && sess[b.ID].State == session.Alive {
+			msg = launchDoneMsg{b: b}
+			return nil
+		}
+		msg = run()
+		return nil
+	})
+	if err != nil {
+		msg.err = err
+	}
+	return msg
+}
+
+// launchLocked is launchNow's body, run under the launch lock.
+func (m Model) launchLocked(ctx contract.Ctx, crew map[string]contract.Crewmate, b bd.Bead, takeover bool) launchDoneMsg {
+	if fresh, err := bd.Show(b.ID); err == nil { // the bead as it is now, not as the snapshot read it
+		b = fresh
+	}
+	// The bead is claimed first, as AFK dispatch does: a failed claim starts
+	// nothing, and a failed start releases the claim (ADR 0034). A Surgery's
+	// filing already claimed it, and an idle in_progress Errand is resumed.
+	resume := (b.Kind == contract.KindErrand || b.Kind == contract.KindDiscussion || b.Kind == contract.KindCheckup) && b.Status == "in_progress"
+	claim := b.Kind != contract.KindSurgery && !resume
+	if !claim { // a claiming launch's claim cycle is its sync (Spec mc-wuaek.21 D4)
+		// before the refusals: a stamp the other Device just pushed counts
+		m.beforeLaunch()
+		if fresh, err := bd.Show(b.ID); err == nil { // the sync may have brought another Device's claim
+			b = fresh
+		}
+	}
+	if err := bd.RefuseLegacyTasks(""); err != nil { // before the claim: a refusal acts on nothing
+		return launchDoneMsg{b: b, refused: true, err: err}
+	}
+	if err := branchRefusal(b); err != nil { // before the claim: another Device's branch is never claimed onto
+		return launchDoneMsg{b: b, refused: true, err: err}
+	}
+	pctx, profile, err := launchCtx(ctx, b) // before the claim: a refusal neither claims nor pauses
+	if err != nil {
+		return launchDoneMsg{b: b, refused: true, err: err}
+	}
+	if resume && bd.ClaimedElsewhere(b.Assignee) { // always gated on the fresh bead, whatever the snapshot showed
+		if !takeover {
+			return *unaskedTakeoverRefusal(b)
+		}
+		if msg := handoverRefusal(b); msg != nil {
+			return *msg
+		}
+		if fresh, err := bd.Show(b.ID); err == nil {
+			b = fresh
+		}
+	}
+	lc, err := launchFor(pctx, crew, b)
+	if err != nil {
+		return launchDoneMsg{b: b, err: err}
+	}
+	c, ok := lc.(contract.AgentCommand)
+	switch {
+	case !ok:
+		return launchDoneMsg{b: b, err: fmt.Errorf("unknown command %T", lc)}
+	case len(c.Argv) == 0:
+		return launchDoneMsg{b: b, err: errors.New("empty command")}
+	}
+	c.Profile = profile
+	if claim {
+		if msg := claimRefusal(b); msg != nil {
+			return *msg
+		}
+	}
+	d, _ := route.Route(b) // startSession routes too: a route error never reaches the busy check
+	err = startSession(b, c)
+	if err != nil && claim {
+		_ = bd.Unclaim(b.ID) // ponytail: a failed release strands the claim; bd unclaim by hand
+	}
+	msg := launchDoneMsg{b: b, context: contexts.Owner(b, d.Container), branch: d.Branch, err: err}
+	if _, busy := contexts.Busy(msg.owner(), err, d.Branch); busy {
+		msg.afk, msg.afkErr = afkHolder(d.Branch)
+	}
+	return msg
+}
+
+// unaskedTakeoverRefusal refuses a resume of another actor's claim that the Graph snapshot did not
+// show, so no y/N was asked: one line with the reading, and a reload. A no-session reading says to
+// press enter again, which asks.
+func unaskedTakeoverRefusal(b bd.Bead) *launchDoneMsg {
+	recs, err := readPeers()
+	if err != nil {
+		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s — not taken over: reading its Device's liveness: %w", b.ID, b.Assignee, err)}
+	}
+	res := peerliveness.Reading(b, recs, time.Now())
+	if res.State == peerliveness.NoSession {
+		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — press enter again to take over", b.ID, b.Assignee, res.Text())}
+	}
+	return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — not taken over", b.ID, b.Assignee, res.Text())}
+}
+
+// handoverRefusal takes b's claim from its holder through the refereed handover and answers
+// the launch it refuses, nil when the claim is won. It re-reads the holder's liveness under the
+// launch lock: only a fresh no-session reading is taken over (Spec mc-wuaek.26 D6).
+func handoverRefusal(b bd.Bead) *launchDoneMsg {
+	recs, err := readPeers()
+	if err != nil {
+		return &launchDoneMsg{b: b, refused: true, err: fmt.Errorf("%s is claimed by %s — not taken over: reading its Device's liveness: %w", b.ID, b.Assignee, err)}
+	}
+	if res := peerliveness.Reading(b, recs, time.Now()); res.State != peerliveness.NoSession {
+		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — not taken over", b.ID, b.Assignee, res.Text())}
+	}
+	out, err := handoverClaim(os.Getenv("BEADS_DIR"), b, b.Assignee)
+	refusal := graphsync.HandoverRefusal(out, err, b.ID, b.Assignee)
+	if refusal == nil {
+		return nil
+	}
+	return &launchDoneMsg{b: b, refused: true, reload: out == graphsync.HandoverLost, err: refusal}
+}
+
+// claimRefusal takes b's HITL claim through the refereed seam and answers the launch
+// it refuses, nil when the claim is won (Spec mc-wuaek.21 D4).
+func claimRefusal(b bd.Bead) *launchDoneMsg {
+	err := hitlclaim.Take(b.ID)
+	if err == nil {
+		return nil
+	}
+	var held *bd.HeldError
+	var refusal *hitlclaim.Refusal
+	switch {
+	case errors.As(err, &refusal):
+		return &launchDoneMsg{b: b, refused: true, reload: refusal.Reload, err: refusal}
+	case errors.As(err, &held):
+		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s — not launched", b.ID, held.Holder)}
+	case errors.Is(err, bd.ErrClaimedSince):
+		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s was claimed since the last refresh — not launched", b.ID)}
+	}
+	return &launchDoneMsg{b: b, err: fmt.Errorf("claim: %w", err)}
 }
 
 // launchDone handles a start/resume outcome: attach on success only if this launch
@@ -369,9 +493,19 @@ func (m Model) dropKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 			})), nil
 	case "recover":
 		return m.openRecover(g, b)
+	case "release":
+		return m.openRelease(b)
+	}
+	if why := g.branchWhy(&b); why != "" && strandable(&b) {
+		m.setStatus(why)
+		return m, nil
 	}
 	if strandable(&b) && bd.ClaimedElsewhere(b.Assignee) { // restsClaimed kinds read differently on purpose (D6): x has nothing to offer there
-		m.setStatus(claimLine(&b))
+		m.setStatus(g.claimLine(&b))
+		return m, nil
+	}
+	if loop.IsActiveAFKEffort(b) && bd.ClaimedElsewhere(b.Assignee) { // an AFK effort another actor holds: same line, recover-worded
+		m.setStatus(g.holderLine(&b, "recover"))
 		return m, nil
 	}
 	if b.Kind == contract.KindInitiative { // a container with no effort (Spec D10)
@@ -477,6 +611,53 @@ func (m Model) openRecover(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 					})), nil
 			}
 			return m, nil
+		}}
+	})
+}
+
+// openRelease is x on another Device's no-session Signal or Initiative claim: the press-time
+// assessment, off the event loop, then a y/N naming its leftovers; y runs the refereed release
+// (Spec mc-wuaek.26 D5). Nothing is written before y, and a lost release changes nothing.
+func (m Model) openRelease(b bd.Bead) (tea.Model, tea.Cmd) {
+	id := b.ID
+	return m.startWrite(id, "checking", func() writeDoneMsg {
+		a, err := assessRelease(id)
+		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
+			switch {
+			case err != nil:
+				m.setStatus("release: " + err.Error())
+			case a == nil:
+				m.setStatus(id + ": nothing to release")
+			case !a.Offer:
+				m.setStatus(a.Refusal)
+			case len(m.modals) > 0: // a dialog opened meanwhile keeps the keys
+				m.setStatus(id + ": release read done; press x again")
+			default:
+				return m.push(confirmDialog("Release claim?", a.Confirmation(), id,
+					func(m Model, d dialog) (Model, tea.Cmd) { return into(m.releaseRun(d.id, a)) })), nil
+			}
+			return m, nil
+		}}
+	})
+}
+
+// releaseRun is the confirmed release, off the event loop: the refereed release and its
+// won-release follow-up, then a reload.
+func (m Model) releaseRun(id string, a *chopper.ReleaseAssessment) (tea.Model, tea.Cmd) {
+	return m.startAct(id, "releasing", func() writeDoneMsg {
+		r, err := releaseAssessed(a)
+		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
+			var rf *chopper.Refused
+			switch {
+			case errors.As(err, &rf):
+				m.setStatus(rf.Reason) // lost or held: nothing changed
+				return m, nil
+			case err != nil:
+				m.setStatus("release: " + err.Error()) // won; a re-run rolls the follow-up forward
+			default:
+				m.setStatus("released " + id + ": " + strings.Join(r.Lines, "; "))
+			}
+			return m, m.load()
 		}}
 	})
 }

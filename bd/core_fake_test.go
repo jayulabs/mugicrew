@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
@@ -220,6 +221,9 @@ func TestUnclaimRows(t *testing.T) {
 			if (c.errHas == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.errHas)) {
 				t.Fatalf("Unclaim = %v, want error containing %q", err, c.errHas)
 			}
+			if wantRefused := c.errHas != "" && c.errHas != "empty"; errors.Is(err, bd.ErrGuardRefused) != wantRefused {
+				t.Errorf("ErrGuardRefused = %v for %v", !wantRefused, err)
+			}
 			if b := f.Bead("t-x"); b.Status != c.want[0] || b.Assignee != c.want[1] {
 				t.Errorf("after: %s held by %q, want %v", b.Status, b.Assignee, c.want)
 			}
@@ -370,5 +374,100 @@ func TestSearchClosedOverCore(t *testing.T) {
 	}
 	if i := f.CallIndex(func(c string) bool { return c == "SearchClosed login" }); i < 0 {
 		t.Errorf("calls = %v; want a search on the longest word", f.Calls())
+	}
+}
+
+// A release (bd.Close, bd.Unclaim) that succeeded calls AfterRelease with the time bd
+// returned; one that failed does not, and the hook never changes the result.
+func TestReleaseCallsTheHookOnlyAfterASuccessfulWrite(t *testing.T) {
+	const me = bdtest.Actor
+	bdtest.New(t,
+		bd.Bead{ID: "t-a", Status: "in_progress", Assignee: me},
+		bd.Bead{ID: "t-b", Status: "in_progress", Assignee: "A"},
+	)
+	var calls int
+	bd.AfterRelease = func(time.Time) { calls++ }
+	t.Cleanup(func() { bd.AfterRelease = nil })
+	before := time.Now()
+	if err := bd.Unclaim("t-a"); err != nil || calls != 1 {
+		t.Fatalf("unclaim: %v, hook calls %d", err, calls)
+	}
+	if err := bd.Close("t-a", "done"); err != nil || calls != 2 {
+		t.Fatalf("close: %v, hook calls %d", err, calls)
+	}
+	if err := bd.Unclaim("t-b"); err == nil || calls != 2 {
+		t.Fatalf("a refused unclaim must not hook: %v, calls %d", err, calls)
+	}
+	if err := bd.Close("t-missing", "x"); err == nil || calls != 2 {
+		t.Fatalf("a failed close must not hook: %v, calls %d", err, calls)
+	}
+	var at time.Time
+	bd.AfterRelease = func(t time.Time) { at = t }
+	bdtest.New(t, bd.Bead{ID: "t-c", Status: "open"})
+	if err := bd.Close("t-c", "done"); err != nil || at.Before(before) {
+		t.Fatalf("hook time %v not after %v (%v)", at, before, err)
+	}
+}
+
+// PublishIDs opens only the named Drafts, claims the named bead, and leaves the
+// other creator's Drafts on the same Checkpoint alone.
+func TestPublishIDsTouchesOnlyTheGivenIDs(t *testing.T) {
+	f := bdtest.New(t,
+		bdtest.Draft("cp", bd.Bead{ID: "mc-cp"}),
+		bdtest.Draft("cp", bd.Bead{ID: "mc-s"}),
+		bdtest.Draft("other", bd.Bead{ID: "mc-o"}),
+	)
+	ids, err := bd.PublishIDs([]string{"mc-cp", "mc-s"}, []bd.Edge{{From: "mc-cp", To: "mc-s", Type: "blocks"}}, []string{"mc-s"})
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("PublishIDs = (%v,%v)", ids, err)
+	}
+	if s := f.Bead("mc-s"); s.Status != "in_progress" || s.Assignee != bdtest.Actor {
+		t.Errorf("mc-s = %s/%q; want claimed", s.Status, s.Assignee)
+	}
+	if c := f.Bead("mc-cp"); c.Status != "open" || c.HasLabel("drafted-by:cp") {
+		t.Errorf("mc-cp = %s %v", c.Status, c.Labels)
+	}
+	if o := f.Bead("mc-o"); o.Status != "deferred" || !o.HasLabel("drafted-by:other") {
+		t.Errorf("other's Draft changed: %s %v", o.Status, o.Labels)
+	}
+}
+
+func TestPublishIDsIsAtomic(t *testing.T) {
+	f := bdtest.New(t, bdtest.Draft("cp", bd.Bead{ID: "mc-a"}))
+	if _, err := bd.PublishIDs([]string{"mc-a"}, []bd.Edge{{From: "mc-a", To: "mc-gone", Type: "blocks"}}, []string{"mc-a"}); err == nil {
+		t.Fatal("a failed batch must fail PublishIDs")
+	}
+	if a := f.Bead("mc-a"); a.Status != "deferred" || a.Assignee != "" || !a.HasLabel("drafted-by:cp") {
+		t.Errorf("mc-a = %s %q %v; a failed batch changes nothing", a.Status, a.Assignee, a.Labels)
+	}
+}
+
+func TestDeleteDraftIDsRemovesOnlyTheGivenIDs(t *testing.T) {
+	f := bdtest.New(t,
+		bdtest.Draft("cp", bd.Bead{ID: "mc-a"}),
+		bdtest.Draft("other", bd.Bead{ID: "mc-o"}),
+	)
+	if _, err := bd.DeleteDraftIDs([]string{"mc-a"}, bd.AcceptedRace("test", "§0")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bd.Show("mc-a"); err == nil {
+		t.Error("mc-a survived")
+	}
+	if o := f.Bead("mc-o"); o.Status != "deferred" {
+		t.Errorf("other's Draft = %s", o.Status)
+	}
+}
+
+// The fake's guarded reassign refuses with ErrGuardRefused, as the CLI does, and writes nothing.
+func TestFakeReassignRefusalsAreGuardRefused(t *testing.T) {
+	f := bdtest.New(t, bd.Bead{ID: "t-x", Status: "in_progress", Assignee: "A"}, bd.Bead{ID: "t-y", Status: "open", Assignee: "A"})
+	if err := f.Reassign("t-x", "B", "in_progress"); !errors.Is(err, bd.ErrGuardRefused) {
+		t.Errorf("holder changed: %v", err)
+	}
+	if err := f.Reassign("t-y", "A", "in_progress"); !errors.Is(err, bd.ErrGuardRefused) {
+		t.Errorf("status changed: %v", err)
+	}
+	if b := f.Bead("t-x"); b.Assignee != "A" {
+		t.Errorf("a refusal wrote: %+v", b)
 	}
 }

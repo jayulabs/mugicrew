@@ -29,12 +29,18 @@ CPU time after `m.Run` and fails the binary when it is over a budget.
   fixes the number in CPU-seconds from the guard's own reading of the built
   code: the median of at least five runs inside the gate. At about 56 that is
   about 73. The figure is not taken from the 65 target, nor from a reading
-  made with `time`, which also counts child processes.
+  made with `time`, which also counts child processes. (Amended by ADR 0472 (mugicrew-the-tui-cpu-guard-reads-user-space-instructions…): the
+  figure is in user-space instructions retired, not CPU-seconds; still 1.3
+  times the median of at least five gate readings.)
 - **It arms only in the gate.** The flake's check phase sets an environment
   variable; without it the guard does not fail the binary. The budget is
   absolute CPU-seconds on the gate's host, so a plain `go test` on a slower
   machine must not fail on it.
-- **It reads `getrusage(RUSAGE_SELF)`**, not `runtime/metrics`.
+- **It reads `getrusage(RUSAGE_SELF)`**, not `runtime/metrics`. (Amended by ADR 0472 (mugicrew-the-tui-cpu-guard-reads-user-space-instructions…): it
+  reads the process's own user-space instructions retired, summed over the
+  cpu_core and cpu_atom PMUs, and stands down when the counters cannot be read.
+  CPU-seconds follow the clock: the same code read 36.6 s on AC and 85.9 s on
+  battery under load.)
 - **It stands down under `-race`.**
 
 ## Why
@@ -51,12 +57,16 @@ Measured on the unchanged tests (1350 tests, chart branch at 119c0543, Go
 | All four | 26 | 145.7 | 162.1 | 1.11 | |
 
 - **CPU time does not follow load.** Wall time stretched 5.6 times in the
-  starved runs; CPU time stayed in the quiet band. The worst of the 26 runs is
+  starved runs; CPU time stayed in the quiet band. (Amended by ADR 0472 (mugicrew-the-tui-cpu-guard-reads-user-space-instructions…): true only at
+  a fixed clock; on AC, load pulls the shared clock down and CPU time
+  goes 1.7 times.) The worst of the 26 runs is
   3% over the quiet median (157.2).
 - **1.3 times leaves 26% over the worst run seen**, catches a regrowth of
   about 40% on every run (some runs from about 26%), and a run sitting at the
   budget takes about 405 s when starved as above, against Go's 600 s, which
-  corresponds to about 108 CPU-seconds at that stretch.
+  corresponds to about 108 CPU-seconds at that stretch. (Amended by ADR 0472 (mugicrew-the-tui-cpu-guard-reads-user-space-instructions…): the
+  budget no longer bounds wall time; ADR 0472 records about 140 s at the
+  budget in the slowest power state and load measured.)
 - **1.5 times was chosen first, against the earlier 45 target, and dropped**
   when the target moved to 65: at 56 it is 84 CPU-seconds, about 467 s
   starved. **1.2 times was rejected**: 16% headroom, against three-run steps

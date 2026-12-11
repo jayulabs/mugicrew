@@ -31,6 +31,7 @@ func TestFloorWritesNameTheRig(t *testing.T) {
 	writes := map[string]error{
 		"AddEdge":  c.AddEdge("a", "b", "blocks"),
 		"Close":    c.Close([]string{"a"}, "r", false),
+		"Undefer":  c.Undefer([]string{"a"}),
 		"Comment":  c.AddComment("a", "x"),
 		"SetField": c.SetField("a", bd.TitleField, "x", nil),
 		"Batch":    c.Batch(nil),

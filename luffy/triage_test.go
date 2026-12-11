@@ -15,6 +15,8 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/forge"
@@ -1279,5 +1281,54 @@ func TestLatchVerbKeyDeployReachCarriesUntil(t *testing.T) {
 	}
 	if verb, key := latchVerbKey("jira-latch-PROJ-1"); verb != "jira" || key != "PROJ-1" {
 		t.Errorf("jira: %q %q", verb, key)
+	}
+}
+
+// deviceAStamper makes every bead the reconcile creates carry another Device's stamp.
+type deviceAStamper struct{ bd.Core }
+
+func (d deviceAStamper) Create(s bd.CreateSpec) (string, error) {
+	s.Labels = append(slices.Clone(s.Labels), "device:A")
+	return d.Core.Create(s)
+}
+
+// A hand-run reconcile over a Draft Chart another Device stamped (branch absent here, sync
+// remote on) refuses before it cuts, names the Device and the remedy, and carries nothing.
+func TestReconcileSignalRefusesAnotherDevicesChartWithTheRemedy(t *testing.T) {
+	g := stubSignalSeams(t)
+	g.dependent("ws-after")
+	root := t.TempDir()
+	contextstest.Git(t, root, "init", "-q", "-b", "main")
+	contextstest.Git(t, root, "commit", "-q", "--allow-empty", "-m", "root")
+	t.Chdir(root)
+	t.Cleanup(bd.PinActor("me@laptop"))
+	t.Cleanup(bd.PinSyncRemote(true))
+	t.Cleanup(bd.Use(deviceAStamper{bd.CurrentCore()})) // every bead created carries device:A
+	err := reconcileSignal(openSignal(), "")
+	want := bd.BranchOnLine("A") + ": run reconcile on Device A, or drop ws-sig's Drafts here first"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if !errors.Is(err, contexts.ErrForeignStamp) {
+		t.Errorf("err %v does not match the sentinel", err)
+	}
+	chart, _ := g.succ(contract.KindChart)
+	if len(g.cuts) != 0 || len(g.carried(chart)) != 0 {
+		t.Errorf("cuts = %v, carried = %v, want neither", g.cuts, g.carried(chart))
+	}
+}
+
+// Any other stamp-step error reaches the caller unwrapped.
+func TestReconcileSignalPassesOtherStampErrorsThrough(t *testing.T) {
+	g := stubSignalSeams(t)
+	g.dependent("ws-after")
+	boom := errors.New("stamp boom")
+	swap(t, &stampCut, func(bd.Bead, string, git.Repo, string) error { return boom })
+	if err := reconcileSignal(openSignal(), ""); err != boom {
+		t.Fatalf("err = %v, want the stamp error unwrapped", err)
+	}
+	chart, _ := g.succ(contract.KindChart)
+	if len(g.cuts) != 0 || len(g.carried(chart)) != 0 {
+		t.Errorf("cuts = %v, carried = %v, want neither", g.cuts, g.carried(chart))
 	}
 }

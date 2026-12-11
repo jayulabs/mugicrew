@@ -35,9 +35,11 @@ func Title(cp bd.Bead) string { return "Remnant of " + cp.Title }
 // work: it files no Remnant and no Errand: line. With nothing stranded (and no Remnant
 // yet) it files nothing, so an on-time land is untouched. Each leg is idempotent, in an
 // order a crash converges from: spawn the Remnant, hold it on each running child and open
-// pivot, list then force-close each unstarted child, record a before-land Errand. A Chart
-// whose Remnant is closed (dropped or offshoot) is left alone. claim serializes the spawn:
-// the dispatched bead's (the Landing's on Jinbe's Landing leg).
+// pivot, list then force-close each unstarted child, record a before-land Errand, and
+// hold each Errand an unstarted Build blocks on the Remnant (an after-build Errand:
+// line, then the Remnant's blocks edge). A Chart whose Remnant is closed (dropped or
+// offshoot) is left alone. claim serializes the spawn: the dispatched bead's (the
+// Landing's on Jinbe's Landing leg).
 func File(cp bd.Bead, branch, sha string, landing bd.Bead, hasLanding bool, claim bd.Serializer, g FileSeams) error {
 	rem, have, err := bd.RemnantOf(cp.ID)
 	if err != nil {
@@ -89,6 +91,9 @@ func File(cp bd.Bead, branch, sha string, landing bd.Bead, hasLanding bool, clai
 			}
 		}
 	}
+	if err := HoldAfterBuildErrands(rem.ID, kids, errands, g.IsHold); err != nil { // before the force-close, so a crash converges
+		return err
+	}
 	if _, err := SweepUnstarted(bd.AppendLines, bd.ForceCloseAll, g.Kept, rem.ID, kids); err != nil {
 		return err
 	}
@@ -98,11 +103,55 @@ func File(cp bd.Bead, branch, sha string, landing bd.Bead, hasLanding bool, clai
 		}
 	}
 	for _, e := range errands {
-		if err := bd.AppendLines(rem.ID, fmt.Sprintf("Errand: %s %s (a before-land hold: an exit carries or closes it)", e.ID, e.Title)); err != nil {
+		if err := bd.AppendLines(rem.ID, bd.FormatBeforeLandErrand(e.ID, e.Title)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// HoldAfterBuildErrands holds on the Remnant each open Errand an unstarted Build kid
+// blocks, ahead of the sweep that force-closes that Build: an after-build Errand: line
+// (skipped for a before-land Errand, which is recorded as such), then the Remnant's
+// blocks edge. Every sweep of unstarted kids (File's and a Remnant exit's) calls it
+// first, so no Errand is released by a Build closed obsolete. It is idempotent.
+func HoldAfterBuildErrands(remnantID string, kids, beforeLand []bd.Bead, isHold func(string) bool) error {
+	afterBuild, err := afterBuildErrands(kids, isHold)
+	if err != nil {
+		return err
+	}
+	for _, e := range afterBuild {
+		if !slices.ContainsFunc(beforeLand, func(b bd.Bead) bool { return b.ID == e.ID }) {
+			if err := bd.AppendLines(remnantID, bd.FormatAfterBuildErrand(e.ID, e.Title)); err != nil {
+				return err
+			}
+		}
+		if err := bd.Blocks(e.ID, remnantID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// afterBuildErrands is the open Errands blocked by an unstarted Build kid, Hold Errands
+// excluded, each once: they wait on a Build the sweep is about to close unbuilt.
+func afterBuildErrands(kids []bd.Bead, isHold func(string) bool) ([]bd.Bead, error) {
+	var out []bd.Bead
+	for _, k := range kids {
+		if k.Kind != contract.KindBuild || Running(k) {
+			continue
+		}
+		deps, err := bd.OpenBlockedBy(k.ID, contract.KindErrand)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range deps {
+			if !isHold(e.Description) && !slices.ContainsFunc(out, func(b bd.Bead) bool { return b.ID == e.ID }) {
+				out = append(out, e)
+			}
+		}
+	}
+	return out, nil
 }
 
 // strandedRangeInfo is the landed Tip: and the body line naming what the branch holds

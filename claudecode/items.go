@@ -10,7 +10,9 @@ import (
 
 // Item is one thing a transcript shows, in file order (timestamps are labels,
 // never a sort key: they are not monotonic). Kind is prompt, human, interrupt,
-// text, tool, result, apierr or continued (Text is the destination session id).
+// decision (the human's dialog answer: Text is approved or denied), text, tool,
+// result, apierr or continued (Text is the destination session id). The human's own
+// input is prompt/human/decision/interrupt, each at the time the human did it.
 type Item struct {
 	Kind  string
 	TS    time.Time // line timestamp, local
@@ -33,6 +35,7 @@ type ItemParser struct {
 	sawPrompt bool
 	seen      map[string]bool // uuids of lines already parsed: a handoff destination repeats them
 	cost      bool            // a cost-state line, with no continued-in after it
+	activity  []time.Time     // the timestamp of every user, assistant and attachment line, in file order
 }
 
 func (p *ItemParser) Write(b []byte) []Item {
@@ -48,12 +51,22 @@ func (p *ItemParser) Write(b []byte) []Item {
 
 func (p *ItemParser) line(raw []byte) []Item {
 	var l struct {
-		Type, Timestamp   string
-		UUID              string
-		ContinuedIn       string `json:"continuedInSessionId"`
-		IsMeta            bool
-		IsApiErrorMessage bool
-		Message           struct{ Content json.RawMessage }
+		Type, Timestamp    string
+		UUID               string
+		ContinuedIn        string `json:"continuedInSessionId"`
+		IsMeta             bool
+		IsCompactSummary   bool
+		IsSidechain        bool
+		IsApiErrorMessage  bool
+		SentAtMs           int64
+		Origin             struct{ Kind string }
+		PermissionDecision struct{ Decision, Source string }
+		Attachment         struct {
+			Type   string
+			Prompt json.RawMessage
+			Origin struct{ Kind string }
+		}
+		Message struct{ Content json.RawMessage }
 	}
 	if json.Unmarshal(raw, &l) != nil {
 		return nil
@@ -69,7 +82,7 @@ func (p *ItemParser) line(raw []byte) []Item {
 		}
 		return []Item{{Kind: "continued", Text: l.ContinuedIn}}
 	}
-	if (l.Type != "user" && l.Type != "assistant") || l.IsMeta {
+	if l.Type != "user" && l.Type != "assistant" && l.Type != "attachment" {
 		return nil
 	}
 	if l.UUID != "" {
@@ -81,18 +94,40 @@ func (p *ItemParser) line(raw []byte) []Item {
 		}
 		p.seen[l.UUID] = true
 	}
+	if at, err := time.Parse(time.RFC3339Nano, l.Timestamp); err == nil {
+		p.activity = append(p.activity, at)
+	}
+	if l.IsMeta {
+		return nil
+	}
 	ts, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
 	ts = ts.Local()
-	var s string
-	if json.Unmarshal(l.Message.Content, &s) == nil {
-		if strings.HasPrefix(s, "<") {
+	if l.Type == "attachment" { // B: a message the human sent mid-turn
+		var s string
+		if l.IsSidechain || l.Attachment.Type != "queued_command" || l.Attachment.Origin.Kind != "human" || json.Unmarshal(l.Attachment.Prompt, &s) != nil {
 			return nil
 		}
+		return []Item{{Kind: "human", TS: ts, Text: s}}
+	}
+	// A: the human's prompt line is the one marked origin human, at its send time.
+	prompt := l.Type == "user" && !l.IsSidechain && !l.IsCompactSummary && l.Origin.Kind == "human"
+	pts := ts
+	if l.SentAtMs > 0 {
+		pts = time.UnixMilli(l.SentAtMs).Local()
+	}
+	humanItem := func(text string) []Item {
 		k := "human"
 		if !p.sawPrompt {
 			k, p.sawPrompt = "prompt", true
 		}
-		return []Item{{Kind: k, TS: ts, Text: s}}
+		return []Item{{Kind: k, TS: pts, Text: text}}
+	}
+	var s string
+	if json.Unmarshal(l.Message.Content, &s) == nil {
+		if !prompt {
+			return nil
+		}
+		return humanItem(s)
 	}
 	var bs []struct {
 		Type, Text, Name, ID string
@@ -105,14 +140,21 @@ func (p *ItemParser) line(raw []byte) []Item {
 		return nil
 	}
 	var out []Item
+	firstText, sawResult := true, false
 	for _, b := range bs {
+		isFirstText := b.Type == "text" && firstText
+		if b.Type == "text" {
+			firstText = false
+		}
 		switch {
+		case l.Type == "user" && !l.IsSidechain && isFirstText && strings.HasPrefix(b.Text, "[Request interrupted"): // D
+			out = append(out, Item{Kind: "interrupt", TS: ts, Text: b.Text})
+		case prompt && isFirstText:
+			out = append(out, humanItem(b.Text)...)
 		case l.IsApiErrorMessage && l.Type == "assistant":
 			out = append(out, Item{Kind: "apierr", TS: ts, Text: b.Text})
 		case b.Type == "text" && l.Type == "assistant":
 			out = append(out, Item{Kind: "text", TS: ts, Text: strings.TrimSpace(b.Text)})
-		case b.Type == "text" && strings.HasPrefix(b.Text, "[Request interrupted"):
-			out = append(out, Item{Kind: "interrupt", TS: ts, Text: b.Text})
 		case b.Type == "tool_use":
 			full := ""
 			for _, k := range itemKeys {
@@ -127,7 +169,20 @@ func (p *ItemParser) line(raw []byte) []Item {
 			}
 			out = append(out, Item{Kind: "tool", TS: ts, Name: b.Name, ID: b.ID, Full: full})
 		case b.Type == "tool_result":
+			sawResult = true
 			out = append(out, Item{Kind: "result", TS: ts, Text: strings.TrimRight(resultText(b.Content), "\n"), ID: b.ToolUseID, IsErr: b.IsError})
+		}
+	}
+	// C: the human answered a dialog (a question, or a permission approve/deny). After
+	// the results, so a view pairs them with their calls before it breaks the run.
+	if l.Type == "user" && !l.IsSidechain && sawResult {
+		switch l.PermissionDecision.Source {
+		case "user_temporary", "user_permanent", "user_reject":
+			t := "approved"
+			if l.PermissionDecision.Decision == "reject" || l.PermissionDecision.Source == "user_reject" {
+				t = "denied"
+			}
+			out = append(out, Item{Kind: "decision", TS: ts, Text: t})
 		}
 	}
 	return out
@@ -149,6 +204,7 @@ type Tail struct {
 	started bool // the first file was read
 	whole   bool // the file is finished: its last line needs no newline
 	handed  bool // a continued-in was met
+	own     bool // stop at a continued-in: read only this session's own lines
 	next    string
 	tries   int
 	visited map[string]bool
@@ -201,6 +257,9 @@ func (t *Tail) Poll() []Item {
 					t.p.cost = true // a visited destination is the end of the follow
 					continue
 				}
+				if t.own {
+					continue
+				}
 				t.next, t.handed = it.Text, true
 			}
 			out = append(out, it)
@@ -248,4 +307,21 @@ func resultText(c json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// Times reads a session's own whole transcript (not a handoff destination's) for the Work log (Spec
+// D6): human is when the human did something (a typed or mid-turn message, a dialog
+// answer, an interrupt), never the launch prompt; activity is every timestamped line.
+// ok is false when the file is gone. A transcript without origin marks (before claude
+// 2.1.318) has no human times.
+func Times(sessionID string) (human, activity []time.Time, ok bool) {
+	t := NewTail(sessionID)
+	t.whole, t.own = true, true
+	for _, it := range t.Poll() {
+		switch it.Kind {
+		case "human", "decision", "interrupt":
+			human = append(human, it.TS)
+		}
+	}
+	return human, t.p.activity, t.Started()
 }

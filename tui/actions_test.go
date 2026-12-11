@@ -428,8 +428,8 @@ func TestGraphHintsListApplicableVerbs(t *testing.T) {
 		{"ini", "enter launch · b bg · d detail · " + find + "p pause · X cancel · t transcript · " + edit + " · +/- prio · c checkup · B add blocker"},
 		{"res", "enter run · d detail · " + find + "p pause · X withdraw · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
 		{"sess", "enter attach · d detail · " + find + "p pause · x drop · X withdraw · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
-		{"live", "d detail · " + find + "p pause · x abort · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
-		{"dead", "d detail · " + find + "p pause · x recover · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
+		{"live", "d detail · " + find + "p pause · x abort · X withdraw · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
+		{"dead", "d detail · " + find + "p pause · x recover · X withdraw · t transcript · " + edit + " · +/- prio · c checkup · a adopt · B add blocker"},
 	} {
 		m, _ := actModel(t)
 		m = selectBead(t, pick(t, m, "s", "any"), c.id) // done is closed

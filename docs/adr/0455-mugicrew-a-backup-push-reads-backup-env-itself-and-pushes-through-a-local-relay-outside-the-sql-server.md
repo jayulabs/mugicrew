@@ -1,6 +1,7 @@
 # ADR 0455: A backup push reads backup.env itself and pushes through a local relay, outside the sql-server
 
 Status: Accepted
+Amended by ADR 0496 (backup-push-force-only-seeds-a-backup-remote…) (§7: --force only seeds a backup remote with no main and refuses otherwise; a diverged backup moves to a fresh destination).
 Date: 2026-11-29
 
 Chart mc-cqhju (A backup push authenticates with the credential currently in

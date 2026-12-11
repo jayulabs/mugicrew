@@ -122,3 +122,18 @@ func TestRemnantBodyParsesStrandedLinesApartFromTheStrandedRange(t *testing.T) {
 		t.Errorf("a retitled bead line appended twice: %q", got)
 	}
 }
+
+// The two Errand: forms are told apart by their parenthetical: ErrandIDs keeps only the
+// before-land holds, AfterBuildErrandIDs the after-build ones.
+func TestRemnantBodyAfterBuildErrands(t *testing.T) {
+	r := ParseRemnantBody("Errand: e1 Hold (a before-land hold: x)\n" + FormatAfterBuildErrand("e2", "Walk it") + "\nErrand: e3 Old")
+	if got := r.ErrandIDs(); !reflect.DeepEqual(got, []string{"e1", "e3"}) {
+		t.Errorf("ErrandIDs = %v, want the before-land ids only", got)
+	}
+	if got := r.AfterBuildErrandIDs(); !reflect.DeepEqual(got, []string{"e2"}) {
+		t.Errorf("AfterBuildErrandIDs = %v, want e2", got)
+	}
+	if len(r.Errands()) != 3 {
+		t.Errorf("Errands = %v, want all three values", r.Errands())
+	}
+}

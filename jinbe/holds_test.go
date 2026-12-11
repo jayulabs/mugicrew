@@ -2,7 +2,10 @@ package jinbe
 
 import (
 	"errors"
+	"fmt"
+	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"slices"
+	"strings"
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
@@ -471,5 +474,111 @@ func TestClearHoldsResolvesRollbackOnce(t *testing.T) {
 	}
 	if targets, shows := count("Edges r1"), count("Show cp1"); targets != 1 || shows != 1 || x.fetches != 1 || x.mrReads != 1 {
 		t.Fatalf("target reads %d show reads %d fetches %d mr reads %d", targets, shows, x.fetches, x.mrReads)
+	}
+}
+
+// unreadRoot is the retryable root-read error as GraphID returns it, wrapped.
+func unreadRoot() error {
+	return fmt.Errorf("bd: read Bead Graph root (check): %w: i/o timeout", git.ErrGraphRootUnread)
+}
+
+func graphUnreadEvents(evs []eventlogtest.Event, name string) int {
+	n := 0
+	for _, e := range evs {
+		if e.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+// A Landing that hits the sentinel holds: nil every tick, one land.graph_unread over two
+// ticks, no land.failed, the Landing open; the first tick past the read drops the marker.
+func TestLandingHoldsOnUnreadGraphRoot(t *testing.T) {
+	evs := eventlogtest.Capture(t)
+	r := &jinbeSeamRec{pushFetchErr: unreadRoot()}
+	for i, err := range noAnswerTicks(t, r, 2) {
+		if err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	l := landGraph.Bead("ws-land")
+	if !l.Open() || strings.Count(l.Description, "Graph unread: logged") != 1 {
+		t.Errorf("open %v body %q, want open with one marker", l.Open(), l.Description)
+	}
+	if n := graphUnreadEvents(*evs, "land.graph_unread"); n != 1 {
+		t.Errorf("%d land.graph_unread events over 2 ticks, want 1", n)
+	}
+	if loud := loudEvents(*evs); !slices.Equal(loud, []string{"land.graph_unread"}) {
+		t.Errorf("warn/error events %v, want only land.graph_unread (no land.failed)", loud)
+	}
+	r.pushFetchErr = forge.ErrRateLimited // a later read got past the root and held on something else: the line drops
+	if err := reconcileLanding(landGraph.Bead("ws-land")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(landGraph.Bead("ws-land").Description, "Graph unread") {
+		t.Errorf("body %q keeps the marker after a read succeeded", landGraph.Bead("ws-land").Description)
+	}
+}
+
+// A Rollback that hits the sentinel holds the same way.
+func TestRollbackHoldsOnUnreadGraphRoot(t *testing.T) {
+	evs := eventlogtest.Capture(t)
+	r := pushRollback(t, func(r *rollbackRec) { r.pushFetchErr = unreadRoot() })
+	for i := 0; i < 2; i++ {
+		if err := reconcileRollback(r.rollback()); err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	if ok, _ := r.rbClosed(); ok || len(r.successors()) != 0 {
+		t.Errorf("the held Rollback closed or handed off")
+	}
+	if n := graphUnreadEvents(*evs, "revert.graph_unread"); n != 1 || strings.Count(r.rbBody(), "Graph unread: logged") != 1 {
+		t.Errorf("%d events, body %q; want one each", n, r.rbBody())
+	}
+	if loud := loudEvents(*evs); !slices.Equal(loud, []string{"revert.graph_unread"}) {
+		t.Errorf("warn/error events %v, want only revert.graph_unread", loud)
+	}
+	r.pushFetchErr = forge.ErrRateLimited
+	if err := reconcileRollback(r.rollback()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(r.rbBody(), "Graph unread") {
+		t.Errorf("closed %v body %q, want the marker dropped", false, r.rbBody())
+	}
+}
+
+// A Checkpoint whose landed read hits the sentinel holds before any spawn.
+func TestCheckpointHoldsOnUnreadGraphRoot(t *testing.T) {
+	evs := eventlogtest.Capture(t)
+	r := &jinbeSeamRec{landedErr: unreadRoot()}
+	g := seedJinbe(t, r, openCheckpoint())
+	r.rg = g
+	for i := 0; i < 2; i++ {
+		if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	cp := g.Bead("ws-cp")
+	if !cp.Open() || strings.Count(cp.Description, "Graph unread: logged") != 1 || len(r.spawned()) != 0 {
+		t.Errorf("open %v body %q spawned %v", cp.Open(), cp.Description, r.spawned())
+	}
+	if n := graphUnreadEvents(*evs, "checkpoint.graph_unread"); n != 1 {
+		t.Errorf("%d checkpoint.graph_unread events, want 1", n)
+	}
+	r.landedErr = nil
+	if err := reconcileCheckpoint(g.Bead("ws-cp")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(g.Bead("ws-cp").Description, "Graph unread") {
+		t.Errorf("body %q keeps the marker", g.Bead("ws-cp").Description)
+	}
+}
+
+// Any other error is not the sentinel and still fails loudly.
+func TestHoldGraphUnreadPassesOtherErrorsThrough(t *testing.T) {
+	boom := errors.New("boom")
+	if got := holdGraphUnread(func(bd.Bead, func(string) string) {}, bd.Bead{}, "x", boom, nil); got != boom {
+		t.Errorf("got %v, want the error unchanged", got)
 	}
 }

@@ -130,7 +130,6 @@ const runTailLines = 12
 // and the claim, in that order. It returns the crewmate and the minted Inflight
 // once b is claimed, else a nil crewmate and the refusal or error status.
 func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate, force bool) (string, contract.Crewmate, dispatch.Inflight) {
-	stampModes() // before each press: IsAFKLeaf and CountInflight read this moment's mode (Spec D4)
 	fail := func(err error) (string, contract.Crewmate, dispatch.Inflight) {
 		return "run-now: " + err.Error(), nil, dispatch.Inflight{}
 	}
@@ -159,6 +158,7 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 	if err != nil {
 		return fail(err)
 	}
+	stampModes(slices.Concat(open, inProgress)) // this press's mode: IsAFKLeaf and CountInflight read it (Spec D4)
 	// The paused list plus in-progress rows seed the view, so the inherited-pause walk
 	// (ADR 0081 §7) answers them without a bd show; any other hop is read through the view.
 	paused, err := bd.PausedList()
@@ -166,7 +166,12 @@ func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate
 		return fail(err)
 	}
 	view := newPressView(memoEfforts(bd.EffortRefsAcross), slices.Concat(paused, inProgress), ready)
-	v, err := loop.Judge(b, loop.ModeRunNow, ready, loop.Inputs{Force: force}, view)
+	in := loop.Inputs{Force: force, SyncHold: eventlog.CurrentSyncStatus().HoldReason(), LandHold: readLandHold()}
+	if bd.SyncRemote() { // the press reads fresh: a stamp written since the last refresh counts
+		in.Device = bd.DeviceName()
+		in.Gates = func(p bd.Bead) (string, error) { id, _, err := bd.PivotCheckpoint(p.ID); return id, err }
+	}
+	v, err := loop.Judge(b, loop.ModeRunNow, ready, in, view)
 	if err != nil {
 		return fail(err)
 	}

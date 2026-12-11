@@ -52,6 +52,9 @@ const (
 	CauseNoMembers        Cause = "no-members"
 	CauseLandHeld         Cause = "land-held"
 	CauseReviewDue        Cause = "review-due"
+	CauseBranchOnDevice   Cause = "branch-on-device"
+	CauseSyncHold         Cause = "sync-hold"
+	CauseMainBehindGraph  Cause = "main-behind-graph"
 )
 
 // Causes is every Cause, in precedence order where one applies.
@@ -59,6 +62,7 @@ var Causes = []Cause{
 	CauseNotCandidate, CausePaused, CauseInheritedPause, CauseContainerFrozen, CauseBlocked, CauseBehindMainline, CausePaced,
 	CauseSurgeryHold, CauseUndrained, CauseLandingOpen, CauseForeignLanding,
 	CauseDefectOpen, CausePivotOpen, CauseAwaitingApproval, CauseNoMembers, CauseLandHeld, CauseReviewDue,
+	CauseBranchOnDevice, CauseSyncHold, CauseMainBehindGraph,
 }
 
 // Holder is a bead that holds a verdict's cause, whole so a caller's wording can name its
@@ -78,6 +82,10 @@ type Verdict struct {
 	PauseCause string
 	Holders    []Holder
 	Foreign    *git.ForeignLanding
+	// Device is the Device whose stamp holds the branch, set only for CauseBranchOnDevice.
+	Device string
+	// Reason is the one-line why, set only for CauseSyncHold and CauseMainBehindGraph.
+	Reason string
 }
 
 // Blocker is a raw blocker bead with the type of the edge that names it.
@@ -131,6 +139,20 @@ type Inputs struct {
 	// NoInheritable is the caller's word that no bead in its graph carries a manual or
 	// context pause, so the inherited-pause walk is skipped (no bd show per hop).
 	NoInheritable bool
+	// Device is this Device's name: set, it turns on the refusal of work whose container's
+	// stamp names another Device (Spec mc-wuaek.10 D9), on a graph with a sync remote. ""
+	// leaves the leg off. Gates names a Pivot's Checkpoint where the caller can read it.
+	Device string
+	Gates  func(pivot bd.Bead) (string, error)
+	// RemoteKnown says the caller already knows the graph has a sync remote, so Device is
+	// set only when it does: Judge does not probe it again (the TUI's render runs no SQL, ADR 0101).
+	RemoteKnown bool
+	// SyncHold is the sync hold's one-line reason (eventlog.SyncStatus.HoldReason), "" when
+	// none: run-now's callers set it; the loop stops dispatch with its own tick filter.
+	SyncHold string
+	// LandHold is the land hold's one-line reason (graphsync.LandHold), "" when none: main lacks
+	// a land the graph records (Spec mc-wuaek.10 D10).
+	LandHold string
 }
 
 // retryable is run-now's pass list of pause causes (ADR 0377 §2): a bead whose causes are
@@ -172,6 +194,19 @@ func Judge(b bd.Bead, mode Mode, frontier []bd.Bead, in Inputs, view View) (Verd
 	} else if len(frozen) > 0 {
 		return no(CauseContainerFrozen, frozen...)
 	}
+	if in.Device != "" {
+		ownerOf := bd.BranchOwner
+		if in.RemoteKnown {
+			ownerOf = bd.BranchOwnerOn
+		}
+		owner, err := ownerOf(b, in.Device, bd.BranchResolver{Get: view.Bead, Gates: in.Gates})
+		if err != nil {
+			return Verdict{}, err
+		}
+		if owner != "" {
+			return Verdict{Cause: CauseBranchOnDevice, Device: owner}, nil
+		}
+	}
 	onFrontier := slices.ContainsFunc(frontier, func(f bd.Bead) bool { return f.ID == b.ID })
 	if !onFrontier && cp { // a landed Checkpoint is past every blocker, a pivot's included: closeLanded must run
 		if t, err := view.Landed(b); err != nil {
@@ -210,6 +245,12 @@ func Judge(b bd.Bead, mode Mode, frontier []bd.Bead, in Inputs, view View) (Verd
 		v, err = chartArm(b, view)
 	default:
 		v, err = checkpointArm(b, mode, view)
+	}
+	if err == nil && v.Runnable && in.SyncHold != "" { // last: every other cause still reads as itself
+		return Verdict{Cause: CauseSyncHold, Reason: in.SyncHold}, nil
+	}
+	if err == nil && v.Runnable && in.LandHold != "" {
+		return Verdict{Cause: CauseMainBehindGraph, Reason: in.LandHold}, nil
 	}
 	if err == nil && v.Runnable && retry != "" {
 		v.Action = retry
@@ -403,6 +444,8 @@ func leafArm(b bd.Bead, view View) (Verdict, error) {
 		if err != nil {
 			return Verdict{}, err
 		}
+		// a Surgery Draft is mid-filing (ADR 0487): the tick does not see it until its door publishes it
+		kids = filter(kids, func(k bd.Bead) bool { return !k.Draft() })
 		if open := openOfKind(kids, contract.KindSurgery); len(open) > 0 {
 			return Verdict{Cause: CauseSurgeryHold, Holders: holders(open)}, nil
 		}

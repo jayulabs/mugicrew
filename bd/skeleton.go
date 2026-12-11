@@ -41,6 +41,13 @@ const skeletonSQL = "SELECT 'e' AS t, issue_id AS a, depends_on_issue_id AS b, t
 	"UNION ALL SELECT 'b', i.id, COALESCE((SELECT MIN(l.label) FROM labels l WHERE l.issue_id = i.id AND l.label LIKE 'kind:%'), ''), i.status, i.issue_type, " +
 	"CAST(i.created_at AS CHAR), COALESCE(CAST(i.closed_at AS CHAR), ''), COALESCE(i.close_reason, '') FROM issues i"
 
+// SkeletonSQL is skeletonSQL for a direct read, which scans its eight columns as text and hands
+// the rows to ParseSkeleton.
+const SkeletonSQL = skeletonSQL
+
+// ParseSkeleton reads SkeletonSQL's rows (no header): the one parse behind bd sql and a direct read.
+func ParseSkeleton(rows [][]string) Skeleton { return parseSkeleton(rows) }
+
 func (cli) Skeleton() (Skeleton, error) {
 	out, err := run("sql", "--csv", skeletonSQL)
 	if err != nil {
@@ -121,6 +128,10 @@ func DefaultIDs() ([]string, error) {
 	}
 	return defaultIDsOf(sk, now()), nil
 }
+
+// DefaultIDsAt is the default set's ids over sk with the 24 h windows read at the given
+// instant: the TUI's age-out runs it over its last skeleton on its own clock (ADR 0497).
+func DefaultIDsAt(sk Skeleton, at time.Time) []string { return defaultIDsOf(sk, at) }
 
 func defaultIDsOf(sk Skeleton, at time.Time) []string {
 	by := sk.beadMap()
@@ -322,4 +333,29 @@ func (b SkeletonBead) kindLabel() string {
 		return ""
 	}
 	return "kind:" + string(b.Kind)
+}
+
+// SQLRows runs q through bd sql and returns its data rows, the header dropped: a read-only
+// query over the Graph's tables, for a mugicrew-owned table bd has no verb for.
+func SQLRows(q string) ([][]string, error) {
+	out, err := run("sql", "--csv", q)
+	if err != nil {
+		return nil, fmt.Errorf("bd: sql: %w", err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("bd: sql: %w", err)
+	}
+	return rows[min(1, len(rows)):], nil
+}
+
+// ParseSQLTime reads a Dolt datetime (UTC) as bd sql prints it, fractional seconds
+// included; "" and NULL are the zero time.
+func ParseSQLTime(s string) time.Time {
+	for _, layout := range []string{"2006-01-02 15:04:05.999999", "2006-01-02 15:04:05", time.RFC3339} {
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }

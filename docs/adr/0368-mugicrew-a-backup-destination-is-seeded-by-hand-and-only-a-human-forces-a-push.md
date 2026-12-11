@@ -3,6 +3,7 @@
 Status: Accepted
 Date: 2026-10-28
 Amended by ADR 0455 (a-backup-push-reads-backup-env-itself…) (§2: the human's forced push is `mugicrew backup push --force`, and a destination that shares history or an empty file:// one needs no hand push).
+Amended by ADR 0496 (backup-push-force-only-seeds-a-backup-remote…) (§3: --force only seeds a backup remote with no main and refuses otherwise; a diverged backup moves to a fresh destination).
 
 Chart mc-wmn0w (A user's Bead Graph backs up off-machine to a Dolt destination
 they name). Settles grilling mc-wmn0w.8. Builds on ADR 0367

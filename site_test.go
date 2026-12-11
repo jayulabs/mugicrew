@@ -98,3 +98,22 @@ func TestLearnVerbsPageListsEveryUsageVerb(t *testing.T) {
 		}
 	}
 }
+
+// The flake carries the hermetic site unit check, so a later edit can't
+// silently drop the gate on the site's suite (and the glossary citation rule).
+func TestFlakeDeclaresSiteUnitCheck(t *testing.T) {
+	b, err := os.ReadFile("flake.nix")
+	if err != nil {
+		t.Skip("no flake.nix in this tree")
+	}
+	for _, want := range []string{
+		"checks.site-unit = site-unit;",
+		"pkgs.nodejs_22",
+		`node --test "src/plugins/*.test.mjs" "scripts/*.test.mjs"`,
+		"./GLOSSARY.md",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("flake.nix does not declare the site-unit check: missing %q", want)
+		}
+	}
+}

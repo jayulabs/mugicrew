@@ -105,9 +105,7 @@ func TestBurnChartTooShort(t *testing.T) {
 
 // Goldens for one wide and one narrow render at a fixed epoch (UPDATE_GOLDEN=1 re-records).
 func TestBurnChartGolden(t *testing.T) {
-	prev := time.Local
-	time.Local = time.UTC // the reset note renders in Local
-	defer func() { time.Local = prev }()
+	pinLocal(t, time.UTC) // the reset note renders in Local
 	reset := burnNow.Add(2 * time.Hour)
 	var evs []eventlog.Event
 	for i := 0; i < 30; i++ {

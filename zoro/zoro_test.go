@@ -12,6 +12,7 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/promptguard"
@@ -895,6 +896,29 @@ func TestSlicingPromptFilesSpecErrands(t *testing.T) {
 	}
 }
 
+// An Errand entry may carry `after: build <work>`: Zoro resolves it to every Build he
+// lays that delivers the work, each laid with --deps blocks:<errand> in its own create.
+func TestSlicingPromptResolvesAfterBuildLines(t *testing.T) {
+	p := strings.Join(strings.Fields(slicingPrompt("mc-x")), " ")
+	for _, want := range []string{
+		"`after: build <work>`",
+		"every Build you plan that delivers any part of the named work, not only the last one in a chain",
+		"Before laying any Build",
+		"fail the slice loudly, naming the entry and the line, and lay no Build",
+		"--deps blocks:<errandID>",
+		"once for each Errand it gates",
+		"a closed adopted Errand is skipped and gets no edge",
+		"every `after: build` line is dropped",
+		"may repeat",
+		"`after: <Errand title>`",
+		"on an adopted `errand: <id>` entry",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("slicing prompt missing after: build rule %q", want)
+		}
+	}
+}
+
 // Each --after <T> needs T's id when the later Errand is filed, so the slicing
 // prompt files Errands in dependency order and says where <T> comes from.
 func TestSlicingPromptFilesErrandsInDependencyOrder(t *testing.T) {
@@ -1330,6 +1354,9 @@ func TestPivotPromptReadsErrandRaiser(t *testing.T) {
 	if strings.Contains(p, "%!") {
 		t.Fatalf("bad pivot prompt render: %q", p)
 	}
+	if strings.Contains(p, "--direction=down -t parent-child") || strings.Contains(p, "<buildID> --direction=down") {
+		t.Errorf("pivot prompt reads children or a Build's gated Errands on the down side")
+	}
 	for _, want := range []string{
 		"An Errand raiser: a `kind:errand` row", // Raised by read
 		"stuck comment",
@@ -1345,6 +1372,14 @@ func TestPivotPromptReadsErrandRaiser(t *testing.T) {
 		"no Steps body",                            // ...
 		"stays open for the human to abandon",      // left-out Errand
 		"name each held Errand and whether the human wants it adopted", // escalate evidence
+		"blocked by any of the Checkpoint's Builds",                    // step 2: second source of held Errands
+		"kind:build",                                              // ...
+		"once even when it is in both sets",                       // ...deduped
+		"`after: build <work>`",                                   // confirm: adopted entry
+		"that now delivers the work",                              // ...names the corrected Spec's decision
+		"released until the corrected slice",                      // no hold in the gap
+		"bd dep list ws-cp --direction=up -t parent-child --json", // children are the up side
+		"bd dep list <buildID> --direction=up -t blocks --json",   // Errands a Build gates
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("pivot prompt missing %q", want)
@@ -1470,4 +1505,18 @@ func TestCheckpointBaseNestedFetchesUnderPush(t *testing.T) {
 	if got, err := checkpointBase(bd.Bead{ID: "k-s", Description: "body\nAnchor: pinsha\n"}); err != nil || got != "pinsha" || fetched != 1 {
 		t.Errorf("checkpointBase = %q, %v, fetched %d; want pinsha, 1", got, err, fetched)
 	}
+}
+
+// Spec D8, the Spec reconcile site: the Checkpoint it spawns is stamped before its cut.
+func TestReconcileSpecCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		f := stubSpecSeams(t, &specSeamRec{}, "", false, nil)
+		pin()
+		swap(t, &cutBranch, func(name, base string) (bool, error) {
+			ok, err := cut(name, base)
+			layBuilds(t, f, 1) // the slicing fork's Build, so the reconcile settles
+			return ok, err
+		})
+		return reconcileSpec(stubCtx{&recordingHarness{}}, openSpec())
+	})
 }

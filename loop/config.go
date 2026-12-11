@@ -11,8 +11,12 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/bmatcuk/doublestar/v4"
 
+	"jayulabs.org/mugicrew/approvalmode"
+	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/cfglayer"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/registry"
@@ -257,6 +261,27 @@ func SetLocalAutoApprove(root string, v *bool) error {
 			delete(cfg, "approvals")
 		} else {
 			cfg["approvals"] = ap
+		}
+	})
+}
+
+// SetLocalWorklog sets the machine-local [worklog] enabled to *v, or deletes the key when
+// v is nil, as SetLocalMouse does for [tui] mouse; idle_gap beside it is kept.
+func SetLocalWorklog(root string, v *bool) error {
+	return editLocal(root, true, func(cfg map[string]any) {
+		t, ok := cfg["worklog"].(map[string]any)
+		if !ok {
+			t = map[string]any{}
+		}
+		if v == nil {
+			delete(t, "enabled")
+		} else {
+			t["enabled"] = *v
+		}
+		if len(t) == 0 {
+			delete(cfg, "worklog")
+		} else {
+			cfg["worklog"] = t
 		}
 	})
 }
@@ -518,16 +543,175 @@ var ReadAutoApprove = func() AutoApprove {
 	return AutoApproveSetting(root)
 }
 
-// StampModeSnapshots stamps the registry's auto-approve snapshot from the layered
-// setting, at the start of a one-shot verb or TUI refresh that reaches a mode
-// predicate (Spec D4, ADR 0353).
+// ApprovalRules is the layered [[approvals.rule]] list (Spec D1).
+type ApprovalRules = approvalmode.Rules
+
+// ApprovalRulesSetting reads [[approvals.rule]] from both layers, re-read on every
+// call: the machine-local rules and the checked-in ones, each in file order. Unlike the
+// bool, an unusable layer does not fall through: any rule failing validation in either
+// layer sets Unusable ("<file>: <error>", local first), which poisons every Decision
+// to HITL. A missing file or table is no rules.
+func ApprovalRulesSetting(root string) ApprovalRules {
+	var r ApprovalRules
+	var errLocal, errShared string
+	r.Local, errLocal = readApprovalRules(cfglayer.LocalPath(root))
+	r.Shared, errShared = readApprovalRules(cfglayer.SharedPath(root))
+	r.Unusable = errLocal
+	if r.Unusable == "" {
+		r.Unusable = errShared
+	}
+	return r
+}
+
+// ReadApprovalRules is the layered rules read, a var so tests fake it; an unresolved
+// repo reads no rules, as ReadAutoApprove reads off.
+var ReadApprovalRules = func() ApprovalRules {
+	root, err := git.RepoRoot()
+	if err != nil {
+		return ApprovalRules{}
+	}
+	return ApprovalRulesSetting(root)
+}
+
+// readApprovalRules decodes the [[approvals.rule]] entries of one config file; path ""
+// is none. A rule failing validation makes the whole file unusable (rules nil, the
+// error "<path>: <why>").
+func readApprovalRules(path string) ([]approvalmode.ApprovalRule, string) {
+	if path == "" {
+		return nil, ""
+	}
+	var cfg struct {
+		Approvals *struct {
+			Rule []struct {
+				Context   []string `toml:"context"`
+				Priority  []string `toml:"priority"`
+				Container []string `toml:"container"`
+				Paths     []string `toml:"paths"`
+				Mode      string   `toml:"mode"`
+			} `toml:"rule"`
+		} `toml:"approvals"`
+	}
+	md, err := toml.DecodeFile(path, &cfg)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	}
+	if err != nil {
+		return nil, unusableRules(path, err.Error())
+	}
+	if cfg.Approvals == nil {
+		return nil, ""
+	}
+	for _, k := range md.Undecoded() {
+		if len(k) > 2 && k[0] == "approvals" && k[1] == "rule" {
+			return nil, unusableRules(path, fmt.Sprintf("unknown key %s", k))
+		}
+	}
+	var out []approvalmode.ApprovalRule
+	for i, r := range cfg.Approvals.Rule {
+		n := i + 1
+		rule := approvalmode.ApprovalRule{Context: r.Context, Priority: r.Priority, Container: r.Container, Paths: r.Paths}
+		switch r.Mode {
+		case "hitl":
+			rule.Mode = registry.HITL
+		case "afk":
+			rule.Mode = registry.AFK
+		default:
+			return nil, unusableRules(path, fmt.Sprintf("rule %d has bad or missing mode %q (want hitl or afk)", n, r.Mode))
+		}
+		for _, p := range r.Priority {
+			if !slices.Contains([]string{"P0", "P1", "P2", "P3", "P4"}, p) {
+				return nil, unusableRules(path, fmt.Sprintf("rule %d has bad priority %q (want P0-P4)", n, p))
+			}
+		}
+		for _, c := range r.Container {
+			if c != "chart" && c != "checkpoint" {
+				return nil, unusableRules(path, fmt.Sprintf("rule %d has bad container %q (want chart or checkpoint)", n, c))
+			}
+		}
+		for _, g := range r.Paths {
+			if !doublestar.ValidatePattern(g) {
+				return nil, unusableRules(path, fmt.Sprintf("rule %d has bad glob %q", n, g))
+			}
+		}
+		if len(r.Context)+len(r.Priority)+len(r.Container)+len(r.Paths) == 0 {
+			return nil, unusableRules(path, fmt.Sprintf("rule %d has no match fields", n))
+		}
+		out = append(out, rule)
+	}
+	return out, ""
+}
+
+func unusableRules(path, why string) string {
+	slog.Warn("config.unusable", "path", path, "approvals.rule", why)
+	return path + ": " + why
+}
+
+// changedPaths reads an Approval's changed-path set, a var so tests fake it.
+var changedPaths = git.PinChangedPaths
+
+// approvalPaths is the lazy changed-path read for an Approval: its Commit: pin
+// diffed in its container's repo.
+func approvalPaths(approval, container bd.Bead) func() ([]string, error) {
+	return func() ([]string, error) {
+		pin, ok := git.ParseCommit(approval.Description)
+		if !ok {
+			return nil, fmt.Errorf("approval %s has no Commit: pin", approval.ID)
+		}
+		return changedPaths(string(contexts.RepoOf(container)), pin)
+	}
+}
+
+// ResolveApproval decides one Approval at run start (Spec D5): it reads the layered rules
+// and auto_approve once and resolves with the container the caller holds and the shared
+// changed-path cache.
+func ResolveApproval(approval, container bd.Bead) approvalmode.Decision {
+	setting := ReadAutoApprove()
+	auto := approvalmode.AutoApprove{On: setting.On, Source: setting.Source}
+	return approvalmode.Resolve(approval, container, approvalPaths(approval, container), ReadApprovalRules(), auto)
+}
+
+// StampModeSnapshots stamps the registry's Approval mode snapshot from the bead list
+// the caller holds (Spec D4, ADR 0353): it reads the layered rules and auto_approve once,
+// resolves every open Approval in beads, and stores the ID-keyed result. An Approval's
+// container is found through Parent in beads (its live context: label and priority); one
+// missing from beads makes a rule needing it unreadable. An Approval not in beads is
+// absent and so reads HITL.
 //
 // It stamps the land-strategy snapshot too: under gitlab an Approval is AFK whether or
 // not auto-approve is on. An unusable land_strategy reads as not gitlab.
-func StampModeSnapshots() {
-	registry.SetAutoApprove(ReadAutoApprove().On)
+func StampModeSnapshots(beads []bd.Bead) {
+	setting := ReadAutoApprove()
+	auto := approvalmode.AutoApprove{On: setting.On, Source: setting.Source}
+	rules := ReadApprovalRules()
+	byID := make(map[string]bd.Bead, len(beads))
+	for _, b := range beads {
+		byID[b.ID] = b
+	}
+	modes := map[string]registry.Mode{}
+	decided := map[string]approvalmode.Decision{}
+	for _, b := range beads {
+		if b.Kind != contract.KindApproval || b.Status == "closed" {
+			continue
+		}
+		container := byID[b.Parent]
+		d := approvalmode.Resolve(b, container, approvalPaths(b, container), rules, auto)
+		modes[b.ID], decided[b.ID] = d.Mode, d
+	}
+	approvalmode.SetDecisions(decided)
+	registry.SetApprovalModes(modes)
 	name, err := git.LandStrategyName()
 	registry.SetGitlab(err == nil && name == git.LandStrategyGitlab)
+}
+
+// StampModeSnapshotsFromOpen is StampModeSnapshots for a one-shot verb with no bead
+// list in hand: it reads the live set once (open and in-progress). A failed read
+// stamps nothing, so every Approval reads HITL.
+func StampModeSnapshotsFromOpen() {
+	beads, err := bd.OpenSet()
+	if err != nil {
+		slog.Warn("loop.stamp_read_failed", "err", err.Error())
+	}
+	StampModeSnapshots(beads)
 }
 
 // Mouse is the resolved [tui] mouse and where it came from, from one read.

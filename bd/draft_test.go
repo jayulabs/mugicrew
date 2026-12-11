@@ -113,6 +113,38 @@ func TestCliBatchScript(t *testing.T) {
 	}
 }
 
+// The claim op encodes as an update to in_progress under the resolved actor.
+func TestClaimOpBatchEncoding(t *testing.T) {
+	oactor := actor
+	t.Cleanup(func() { actor = oactor })
+	actor = func() string { return "alice" }
+	var got string
+	t.Cleanup(swapBatch(func(script string) error { got = script; return nil }))
+	if err := (cli{}).Batch([]Op{ClaimOp("mc-s")}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "update mc-s status=in_progress assignee=\"alice\"\n"; got != want {
+		t.Errorf("script = %q, want %q", got, want)
+	}
+}
+
+// DeleteDraftIDs deletes the branch of a Checkpoint among the ids only when its tip is on mainline.
+func TestDeleteDraftIDsBranchGate(t *testing.T) {
+	ws, _ := contextstest.Workspace(t)
+	contextstest.Git(t, ws, "branch", "checkpoint/ws-clean")
+	contextstest.Git(t, ws, "branch", "checkpoint/ws-work")
+	contextstest.Git(t, ws, "checkout", "-q", "checkpoint/ws-work")
+	contextstest.Git(t, ws, "commit", "-q", "--allow-empty", "-m", "work")
+	contextstest.Git(t, ws, "checkout", "-q", "-")
+	outs := deleteDraftBranches([]Bead{
+		{ID: "ws-clean", Kind: contract.KindCheckpoint},
+		{ID: "ws-work", Kind: contract.KindCheckpoint},
+	})
+	if len(outs) != 2 || outs[0].Err != nil || outs[1].Err == nil {
+		t.Fatalf("outcomes = %v", outs)
+	}
+}
+
 func swapBatch(fn func(string) error) (restore func()) {
 	old := runBatch
 	runBatch = fn

@@ -287,3 +287,29 @@ func TestProbeRaiseReportsExistingDrafts(t *testing.T) {
 		}
 	}
 }
+
+// A raise whose host Checkpoint another Device stamped refuses before any Draft; this
+// Device's stamp, none, and a graph without a sync remote raise.
+func TestRaiseFromErrandForeignDeviceStamp(t *testing.T) {
+	for _, c := range []struct {
+		name, stamp string
+		sync, deny  bool
+	}{{"other", "other", true, true}, {"mine", "here", true, false}, {"unstamped", "", true, false}, {"no remote", "other", false, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Cleanup(bd.PinSyncRemote(c.sync))
+			g := stubRaiseSeams(t, openErrand)
+			t.Cleanup(bd.PinActor("me@here")) // after the graph: its stub pins its own actor
+			if c.stamp != "" {
+				g.f.Mutate(hostID, func(b *bd.Bead) { b.Labels = append(b.Labels, "device:"+c.stamp) })
+			}
+			err := RaiseFromErrand(openErrand.ID, RaiseRequest{Critiques: []string{"c"}})
+			if c.deny {
+				if err == nil || !strings.Contains(err.Error(), "branch on Device other") || len(g.spawned()) != 0 {
+					t.Errorf("err %v, %d Drafts: want the refusal and none", err, len(g.spawned()))
+				}
+			} else if err != nil || len(g.spawned()) != 1 {
+				t.Errorf("err %v, %d Drafts: want one", err, len(g.spawned()))
+			}
+		})
+	}
+}

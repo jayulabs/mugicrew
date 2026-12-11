@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/term"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
 	"jayulabs.org/mugicrew/release"
 	"jayulabs.org/mugicrew/selfexe"
 )
@@ -18,10 +19,14 @@ import (
 // notice's print. A no-op unless startReleaseNotice armed it.
 var afterVerb = func() {}
 
+// exitDrain bounds how long a process's exit waits for a timed-out Auto sync's event.
+const exitDrain = 30 * time.Second
+
 // exit runs afterVerb, then exits: main's os.Exit, so a verb that exits itself
 // still gets its Release notice.
 func exit(code int) {
 	afterVerb()
+	graphsync.Drain(exitDrain)
 	os.Exit(code)
 }
 

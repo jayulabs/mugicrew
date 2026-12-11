@@ -1,8 +1,8 @@
 // Package git is the single shell-out choke point for the git-branch layer
 // (ADR 0009/0010). Every git footgun is encapsulated in the private run(...),
 // never at a call site, and the argv is split into pure helpers that are
-// checkable without a real repo — mirroring bd/'s newSignalArgs /
-// successorCreateArgs pattern.
+// checkable without a real repo — mirroring bd/'s successorCreateArgs /
+// childCreateArgs pattern.
 //
 // The core ops are CutBranch (idempotent branch-if-absent),
 // Land (rebase+squash onto mainline, git-native idempotent), and LandedBase
@@ -762,6 +762,10 @@ var errBdUnwired = errors.New("git: bd reads are not wired (import jayulabs.org/
 func SetBdReads(graphRoot, issuePrefix func() (string, error)) {
 	readGraphRoot, readIssuePrefix = graphRoot, issuePrefix
 }
+
+// ErrGraphRootUnread marks a failed read of the Bead Graph's root as retryable;
+// bd wraps it around the cause, and it survives every %w wrap above GraphID.
+var ErrGraphRootUnread = errors.New("Bead Graph root unread")
 
 var graphCache struct {
 	sync.Mutex
@@ -1935,6 +1939,12 @@ func Compose(branch, trailer, packet, subject string) (composed, base, pin strin
 // child's detached land-tree path (<tree>/<dir>), where the rebase and squash happen.
 // Main-clean and the ADR-clash check read the child, never the Workspace.
 func (r Repo) Compose(branch, trailer, packet, subject string) (composed, base, pin string, err error) {
+	// The Graph id is read first: a failed read must return before the land tree is
+	// detached, rebased or soft-reset (Spec D7), so no retry starts from a half-prepared tree.
+	graph, err := GraphID()
+	if err != nil {
+		return "", "", "", err
+	}
 	if err := r.mainClean(); err != nil {
 		return "", "", "", err
 	}
@@ -1965,10 +1975,6 @@ func (r Repo) Compose(branch, trailer, packet, subject string) (composed, base, 
 		return "", "", "", &RebaseConflict{Base: base}
 	}
 	if _, err := r.run(softResetArgs(base)...); err != nil {
-		return "", "", "", err
-	}
-	graph, err := GraphID()
-	if err != nil {
 		return "", "", "", err
 	}
 	if _, err := r.run(squashCommitArgs(branch, subject, pin, trailer, graph, packet)...); err != nil {
@@ -2829,13 +2835,20 @@ func (r Repo) OwnWorkStart(id, effort, tip string) (start, cut string, err error
 // returns the published tip, "" when the container already contains the effort's
 // HEAD (nothing ahead, or a re-run after the CAS) or the effort holds nothing past
 // the pin (a recut at it after an earlier replace published). An
-// effort already holding the container tip (cut at it) replays nothing.
-func IntegrateReplace(container, pinned string) (sha string, retries int, err error) {
-	return Repo("").IntegrateReplace(container, pinned)
+// effort already holding the container tip (cut at it) replays nothing. Before
+// each CAS, after any replay, the effort's HEAD is amended to carry trailer (the
+// bead's TrailerFor) as a whole line unless it already does, so the published tip
+// leaves the same land trailer a squash does; an amend, not an empty commit, so a
+// later --empty=drop replay keeps it. Nothing ahead is never stamped. A lost CAS
+// retries from the replay: attempt 1 stamped the effort's own commit and attempt 2
+// stamps the replayed HEAD again, so the trailer may land on two commits of the
+// container (the Spec allows it; CommitsByTrailer then counts 2).
+func IntegrateReplace(container, pinned, trailer string) (sha string, retries int, err error) {
+	return Repo("").IntegrateReplace(container, pinned, trailer)
 }
 
 // IntegrateReplace is the package IntegrateReplace in the child worktree r (tree-scoped).
-func (r Repo) IntegrateReplace(container, pinned string) (sha string, retries int, err error) {
+func (r Repo) IntegrateReplace(container, pinned, trailer string) (sha string, retries int, err error) {
 	return r.integrateLoop(container, func(tip string) (string, error) {
 		head, err := r.run("rev-parse", "HEAD")
 		if err != nil {
@@ -2864,8 +2877,28 @@ func (r Repo) IntegrateReplace(container, pinned string) (sha string, retries in
 				return "", err
 			}
 		}
+		if head, err = r.stampTrailer(trailer); err != nil {
+			return "", err
+		}
 		return r.casLocked(container, tip, func() (string, error) { return head, nil })
 	})
+}
+
+// stampTrailer returns HEAD with trailer as a whole line of its message: HEAD
+// itself when it already holds it, else HEAD amended (same tree and parents) so
+// the effort branch moves to the commit the caller publishes.
+func (r Repo) stampTrailer(trailer string) (string, error) {
+	msg, err := r.run("log", "-1", "--format=%B", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if slices.Contains(strings.Split(msg, "\n"), trailer) {
+		return r.run("rev-parse", "HEAD")
+	}
+	if _, err := r.run("commit", "--amend", "--only", "--no-edit", "--allow-empty", "--trailer", trailer); err != nil {
+		return "", err
+	}
+	return r.run("rev-parse", "HEAD")
 }
 
 // integrateLoop is Integrate's and IntegrateReplace's shared retry: it runs
@@ -3711,6 +3744,32 @@ func (r Repo) DeleteBranch(name string) error {
 	return r.dropCut(name)
 }
 
+// RenameBranch renames the local branch oldName to newName in the child, moving an
+// effort branch's cut ref with it (`mugicrew sync --rename`, ADR 0453). moved is false
+// when oldName is absent: a re-run after an interruption finds it already done.
+func (r Repo) RenameBranch(oldName, newName string) (moved bool, err error) {
+	if !r.HasBranch(oldName) {
+		return false, nil
+	}
+	if _, err := r.run("branch", "-m", oldName, newName); err != nil {
+		return false, err
+	}
+	oldID, isEffort := strings.CutPrefix(oldName, effortPrefix)
+	newID, _ := strings.CutPrefix(newName, effortPrefix)
+	if !isEffort {
+		return true, nil
+	}
+	sha, err := r.run("rev-parse", "--verify", "--quiet", cutRefPrefix+oldID)
+	if err != nil {
+		return true, nil // an effort cut before cut refs carries none
+	}
+	if _, err := r.run("update-ref", cutRefPrefix+newID, sha); err != nil {
+		return true, err
+	}
+	_, err = r.run("update-ref", "-d", cutRefPrefix+oldID)
+	return true, err
+}
+
 // worktreeOn and landedBase are WorktreeOn and LandedBase on r; the empty Repo keeps
 // the package funcs (and their test seams).
 func (r Repo) worktreeOn(branch string) (Holder, bool, error) {
@@ -3771,6 +3830,22 @@ func (r Repo) BranchRefs() (efforts *EffortSet, tips map[string]string, err erro
 		}
 	}
 	return efforts, tips, nil
+}
+
+// ContainerBranches is the child's local chart/<id> and checkpoint/<id> branch names,
+// from one for-each-ref.
+func (r Repo) ContainerBranches() ([]string, error) {
+	out, err := r.run("for-each-ref", "--format=%(refname)", "refs/heads/chart/", "refs/heads/checkpoint/")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for line := range strings.Lines(out) {
+		if b, ok := strings.CutPrefix(strings.TrimSpace(line), "refs/heads/"); ok {
+			names = append(names, b)
+		}
+	}
+	return names, nil
 }
 
 // CheckedOut is the set of branch names some worktree of the child has checked out,

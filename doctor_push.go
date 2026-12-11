@@ -144,10 +144,16 @@ func pushAhead(root string, t pushTarget, remote string) []result {
 
 // pushWaiting is one WARN per open Landing whose body carries the No answer: logged line.
 func pushWaiting(root string) []result {
+	if bdServerMismatch {
+		return bdMismatchSkip("push landings")
+	}
 	out, err := doctorPushOpenLandings(root)
 	var ls []struct {
 		Title       string `json:"title"`
 		Description string `json:"description"`
+	}
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow("push landings")}
 	}
 	if err != nil || json.Unmarshal([]byte(out), &ls) != nil {
 		return []result{quiet(stSkip, "push landings", "cannot list open Landings")}

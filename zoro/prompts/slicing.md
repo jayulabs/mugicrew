@@ -131,6 +131,28 @@ left out of the title-dedupe enumeration. Resolve it first:
 - The adopted Errand stays where it is: print a line saying so, and that the human
   moves it into an Initiative with `initiative adopt`.
 
+### `after: build <work>` lines
+
+An entry may carry `after: build <work>`, naming one of the Spec's Build-sliceable
+Implementation Decisions by heading or clear gist: the Errand needs that work. The line
+may repeat, combines with `before: land`, `after: land` and `after: <Errand title>`, and
+is allowed on an adopted `errand: <id>` entry. It is never a flag of `mugicrew errand
+new` and never part of the filed description: the edge rides the Builds' creates.
+
+Before laying any Build, map each `after: build` line to every Build you plan that
+delivers any part of the named work, not only the last one in a chain. If a line maps to
+no planned Build, fail the slice loudly, naming the entry and the line, and lay no Build
+(Errands already filed stay Drafts of a session that did not exit cleanly).
+
+Each Build that resolves for an Errand is laid with `--deps blocks:<errandID>` in its own
+`bd create`, once for each Errand it gates (see "Lay each Build" below). `<errandID>` is
+the id `mugicrew errand new` printed, or the adopted entry's id; a closed adopted Errand
+is skipped and gets no edge. A re-run needs nothing more: a Build already laid carries its
+edge from its create.
+
+When the slice lays no Builds, every `after: build` line is dropped, and an entry left
+with no flags is filed `--after <checkpointID>`, as above.
+
 The Errands publish with your Builds.
 
 ## Lay each Build into the Checkpoint
@@ -143,7 +165,8 @@ of a Build that is already there.
 Lay each missing Build as a member of the Checkpoint epic:
 
     bd create --type task --labels kind:build,drafted-by:%[1]s -s deferred \
-      --no-inherit-labels --parent <checkpointID> --title "..." --description "..."
+      --no-inherit-labels --parent <checkpointID> --title "..." --description "..." \
+      [--deps blocks:<errandID>]...
 
 If it fails with *already exists* or *1213*, re-run the same create: nothing was written, and the retry gets a fresh ID.
 

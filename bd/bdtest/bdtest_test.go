@@ -81,9 +81,6 @@ func TestSealRefusesTheCLI(t *testing.T) {
 	if _, err := bd.RunIn("", "sql", "select 1"); err == nil || !strings.Contains(err.Error(), "sql select 1") || !strings.Contains(err.Error(), "sealed") {
 		t.Errorf("RunIn = %v, want a seal refusal naming the argv", err)
 	}
-	if err := bd.Update("t-d", []string{"--priority", "1"}); err == nil || !strings.Contains(err.Error(), "sealed") {
-		t.Errorf("a helper off the core = %v, want a seal refusal", err)
-	}
 }
 
 func TestSealLiftsWithTheFake(t *testing.T) {

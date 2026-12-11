@@ -37,3 +37,7 @@ func errUnpinned(argv ...string) error {
 
 // CLI is the real bd core, for a contract leg that runs against a scratch graph.
 func CLI() Core { return cli{} }
+
+// CurrentCore is the installed Core, for a test harness that wraps it (bdtest installs
+// its own through Use).
+func CurrentCore() Core { return core }

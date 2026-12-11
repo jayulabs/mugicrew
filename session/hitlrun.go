@@ -20,6 +20,7 @@ import (
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
 	"jayulabs.org/mugicrew/luffy"
 	"jayulabs.org/mugicrew/route"
 )
@@ -51,6 +52,13 @@ var (
 		return cmd.Wait()
 	}
 	removeWorktree = removeSessionWorktree
+	// syncPublished is the graph sync after a clean exit's Drafts publish (trigger
+	// publish, Spec mc-wuaek.10 D7): the beads the session filed reach the sync remote
+	// before the other Device mints the same ids. Bounded, and a failure never fails the
+	// session; a graph with no sync remote makes it a silent no-op.
+	syncPublished = func(trigger string) {
+		graphsync.Auto(os.Getenv("BEADS_DIR"), trigger, 30*time.Second)
+	}
 )
 
 // hupGrace is how long a clean exit waits for a drop's hangup to land before
@@ -235,7 +243,7 @@ func settle(bead string) (branch string, err error) {
 // so the branch is free (§2). The last act, after hitl.exited, is killing the
 // pane's own tmux session (endSession), which removes it from the table whatever
 // other panes are open in it (ADR 0037 (session-end-teardown-in-pane)). A non-zero exit or a signal keeps everything:
-// remain-on-exit failed leaves the dead pane listed as exited and the
+// the agent pane's remain-on-exit failed pane option leaves the dead pane listed as exited and the
 // worktree on disk for a resume (§3). It is the one place that sees every session
 // end, so it writes hitl.exited / hitl.failed (ADR 0029 amendment), with the
 // Session cost meter reads around the agent run for the session attr. meter is the
@@ -244,7 +252,7 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 	// Every --key=value before -- is an event attr (Start passes the bead attrs and
 	// session); --worktree also names the tree a clean exit removes ("" = repo root).
 	var attrs []any
-	worktree, bead, sess, argvFile, envFile, startEvent := "", "", "", "", "", "hitl.launched"
+	worktree, bead, sess, argvFile, envFile, crewmate, startEvent := "", "", "", "", "", "", "hitl.launched"
 	for _, a := range args {
 		if a == "--resume" {
 			startEvent = "hitl.resumed"
@@ -269,6 +277,8 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 			bead = v
 		case "session":
 			sess = v
+		case "crewmate":
+			crewmate = v
 		}
 	}
 	if argvFile == "" {
@@ -293,9 +303,16 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 	if err := applyEnvFile(envFile, "TERM"); err != nil {
 		// Loud, not a fall-through: the stale server env is what FR5 rules out.
 		fmt.Fprintln(os.Stderr, "mugicrew hitl-run:", err)
+		// No sweep: it needs the agent's CLAUDE_CONFIG_DIR, which this file failed to give.
+		// The run still leaves its opened and closed rows (Spec D4, FR 6).
+		beginWorklog(bead, sess, crewmate).close()
 		eventlog.Record("hitl.exited", "hitl.failed", err, append(attrs, "dur_ms", time.Since(began).Milliseconds())...)
 		return 1
 	}
+	// The agent's CLAUDE_CONFIG_DIR is valid only now, so the sweep reads orphans' transcripts
+	// from here: before this run's own opened row (Spec D7), beside hitl.launched / hitl.resumed (Spec D4).
+	RecoverWorklog()
+	wl := beginWorklog(bead, sess, crewmate)
 	// The pane's address for the agent's hitl-hook (Spec D3); none outside
 	// tmux, so a stale one from the launcher's env never names another pane.
 	if sock, _, _ := strings.Cut(tmuxEnv, ","); sock != "" && pane != "" {
@@ -306,6 +323,7 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 	argv, err := readArgvFile(argvFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mugicrew hitl-run:", err)
+		wl.close()
 		eventlog.Record("hitl.exited", "hitl.failed", err, append(attrs, "dur_ms", time.Since(began).Milliseconds())...)
 		return 1
 	}
@@ -319,7 +337,13 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 	err = runAgent(argv, fire)
 	close(done)
 	metered := readCost()
-	cost, follow := Handoff(sessAttrs, metered, SpawnFollower) // resolves the log before the teardown
+	followAttrs := sessAttrs
+	if wl != nil { // the follower writes the entry's afk-tail row under its key
+		c := ResolveAfkTailCtx() // before the teardown removes the cwd
+		followAttrs = append(slices.Clip(sessAttrs), "worklog_session", wl.base.SessionID,
+			"worklog_root", c.Root, "worklog_ws", c.Workspace, "worklog_device", c.Device, "worklog_beads", c.BeadsDir)
+	}
+	cost, follow := Handoff(followAttrs, metered, SpawnFollower) // resolves the log before the teardown
 	dropped := err == nil && bead != "" && hungUp(hup)
 	chartBranch, stranded := "", false
 	if err == nil && bead != "" && !dropped {
@@ -332,6 +356,7 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 		// (which publishes on its own clean exit) or a drop. A hangup is a drop's
 		// kill-session: an agent exiting 0 on it must not publish what the drop deletes.
 		if err = PublishDrafts(bead, attrs); err == nil {
+			syncPublished(eventlog.SyncPublish)
 			chartBranch, err = settle(bead)
 		}
 	}
@@ -377,6 +402,7 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 		eventlog.RecordBranches([]bd.BranchOutcome{{Branch: chartBranch, Err: deleteBranch(chartBranch)}}, sessAttrs...)
 	}
 	follow() // before hitl.exited, which it never delays (Spec mc-11b8 D4)
+	wl.close()
 	if eventlog.Record("hitl.exited", "hitl.failed", err, attrs...) == nil {
 		// The close is done and recorded: end the session with every pane a human
 		// or crewmate split into it (ADR 0037). Its SIGHUP lands on hup, unread now.

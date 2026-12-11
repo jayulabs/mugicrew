@@ -52,6 +52,7 @@ type usageMsg struct {
 // usageState is the poller's cache and backoff; the shell owns it and render only
 // formats it.
 type usageState struct {
+	syncRun     syncRunner         // the graph sync (WithSync); nil = none
 	usageRead   usageReader        // the Plan usage reader (WithUsage); nil = unavailable, no polling
 	usage       contract.PlanUsage // the last good Plan usage read
 	usageAt     time.Time          // when that read landed; zero = no good read yet

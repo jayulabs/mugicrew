@@ -137,10 +137,27 @@ func RenumberCheckpointsOf(containerID string) ([]Bead, error) {
 
 // NewRemnantOffshoot files the offshoot Signal an offshoot exit of a Remnant records:
 // an open unparented kind:signal discovered-from the Remnant (the exit is a human's
-// act, so it is no Draft).
-func NewRemnantOffshoot(title, body, remnantID string) (string, error) {
-	args := unparentedArgs(Successor{Kind: contract.KindSignal}, title, body)
-	return run(append(args, "--deps", "discovered-from:"+remnantID)...)
+// act, so it is no Draft), one Core.Create. The one-Signal-per-title guard is the land
+// lock (ADR 0469 row 12), in NewLatch's shape: under one WithLandLock token it re-reads
+// RemnantOffshootTitled and returns the standing Signal when it finds one, else creates.
+func NewRemnantOffshoot(title, body, remnantID string) (id string, err error) {
+	err = WithLandLock(func(land Serializer) error {
+		if found, ok, err := RemnantOffshootTitled(remnantID, title); err != nil {
+			return err
+		} else if ok {
+			id = found
+			return nil
+		}
+		spec, err := successorSpec("", Successor{Kind: contract.KindSignal,
+			Title: stripTitle(title, "kind", string(contract.KindSignal)), Description: body, Serializer: land},
+			Edge{Type: "discovered-from", To: remnantID})
+		if err != nil {
+			return err
+		}
+		id, err = core.Create(spec)
+		return err
+	})
+	return id, err
 }
 
 // RemnantOffshootTitled is the Signal titled title already discovered-from the Remnant

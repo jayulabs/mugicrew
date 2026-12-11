@@ -290,3 +290,72 @@ func TestCloseLandedForceClosesOverHoldErrand(t *testing.T) {
 		})
 	}
 }
+
+// An Errand blocked by an unstarted Build the early land sweeps is held on the Remnant: its
+// after-build Errand: line and the Remnant's blocks edge land before the Build's force-close,
+// a re-run adds neither twice, a Hold Errand is ignored, and an Errand that is also a
+// before-land hold is recorded once, as before-land, and still gets the edge.
+func TestFileRemnantHoldsAfterBuildErrand(t *testing.T) {
+	setup := func(t *testing.T, before bool) (*jinbeSeamRec, *remRec) {
+		r := &jinbeSeamRec{head: "oldtip", landedTip: "oldtip", trailerLanded: true,
+			kids: []bd.Bead{kid("ws-b1", contract.KindBuild, "open")}}
+		r.claimCheckpoint = true
+		if before {
+			r.blockers = []bd.Bead{kid("ws-er", contract.KindErrand, "open")}
+		}
+		stubJinbeSeams(t, r)
+		er := kid("ws-er", contract.KindErrand, "open")
+		er.BlockedBy = []string{"ws-b1"}
+		hold := bd.Bead{ID: "ws-hold", Kind: contract.KindErrand, Status: "open", Description: "Closed MR: !7", BlockedBy: []string{"ws-b1"}}
+		if before {
+			r.rg.Mutate("ws-er", func(b *bd.Bead) { b.BlockedBy = append(b.BlockedBy, "ws-b1") })
+			r.rg.Seed(hold)
+		} else {
+			r.rg.Seed(er, hold)
+		}
+		return r, r.rem
+	}
+	t.Run("after-build", func(t *testing.T) {
+		r, rr := setup(t, false)
+		for range 2 {
+			if err := reconcileCheckpoint(openCheckpoint()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		body := rr.remnant().Description
+		if line := bd.FormatAfterBuildErrand("ws-er", "ws-er title"); strings.Count(body, line) != 1 {
+			t.Errorf("body %q, want the after-build line once", body)
+		}
+		if strings.Contains(body, "ws-hold") {
+			t.Errorf("body %q names the Hold Errand", body)
+		}
+		if !slices.Contains(r.rg.Bead("ws-er").BlockedBy, rr.remnant().ID) || slices.Contains(r.rg.Bead("ws-hold").BlockedBy, rr.remnant().ID) {
+			t.Errorf("ws-er blocked by %v, ws-hold by %v; want the Remnant edge on ws-er only", r.rg.Bead("ws-er").BlockedBy, r.rg.Bead("ws-hold").BlockedBy)
+		}
+		if !slices.Equal(r.rg.Bead("ws-er").BlockedBy, []string{"ws-b1", rr.remnant().ID}) {
+			t.Errorf("edges %v, want one Remnant edge", r.rg.Bead("ws-er").BlockedBy)
+		}
+		if r.rg.Bead("ws-er").Status != "open" {
+			t.Errorf("Errand status %q, want open", r.rg.Bead("ws-er").Status)
+		}
+		// both writes precede the Build's force-close
+		line := r.rg.CallIndex(func(c string) bool { return strings.Contains(c, "ws-er") && strings.Contains(c, rr.remnant().ID) })
+		cl := r.rg.CallIndex(func(c string) bool { return strings.Contains(c, "Close") && strings.Contains(c, "ws-b1") })
+		if line < 0 || cl < 0 || line > cl {
+			t.Errorf("edge call at %d, force-close at %d; want the edge first (calls %v)", line, cl, r.rg.Calls())
+		}
+	})
+	t.Run("also before-land", func(t *testing.T) {
+		r, rr := setup(t, true)
+		if err := reconcileCheckpoint(openCheckpoint()); err != nil {
+			t.Fatal(err)
+		}
+		body := rr.remnant().Description
+		if strings.Count(body, "Errand: ws-er") != 1 || strings.Contains(body, bd.AfterBuildMarker) {
+			t.Errorf("body %q, want one before-land Errand: line", body)
+		}
+		if !slices.Contains(r.rg.Bead("ws-er").BlockedBy, rr.remnant().ID) {
+			t.Errorf("ws-er blocked by %v, want the Remnant edge", r.rg.Bead("ws-er").BlockedBy)
+		}
+	})
+}

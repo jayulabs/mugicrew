@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contexts/contextstest"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
@@ -215,6 +217,71 @@ func TestStampCutStampsBeforeTheCutAndRetries(t *testing.T) {
 	}
 }
 
+// The stamp step refuses a target another Device stamped whose branch is absent here.
+func TestStampCutRefusesAForeignStampWhoseBranchIsAbsent(t *testing.T) {
+	root := repo(t, "", "")
+	t.Chdir(root)
+	r := git.Repo(root)
+	if out, err := exec.Command("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i").CombinedOutput(); err != nil {
+		t.Fatalf("commit: %v: %s", err, out)
+	}
+	writes := func(g *bdtest.Fake, from int) bool {
+		return slices.ContainsFunc(g.Calls()[from:], func(c string) bool { return strings.HasPrefix(c, "AddLabels") })
+	}
+	t.Run("refuses with the sentinel and writes nothing", func(t *testing.T) {
+		g := bdtest.New(t, bd.Bead{ID: "c1", Labels: []string{"device:A"}})
+		t.Cleanup(bd.PinActor("me@B"))
+		t.Cleanup(bd.PinSyncRemote(true))
+		before := len(g.Calls())
+		err := StampCut(bd.Bead{}, "c1", r, "chart/c1")
+		var fe *ForeignStampError
+		if !errors.Is(err, ErrForeignStamp) || !errors.As(err, &fe) || fe.Device != "A" || err.Error() != "branch on Device A" {
+			t.Fatalf("err = %v; want the foreign-stamp sentinel, text %q", err, "branch on Device A")
+		}
+		if writes(g, before) {
+			t.Errorf("a refusal wrote labels: %v", g.Bead("c1").Labels)
+		}
+	})
+	t.Run("no sync remote never refuses", func(t *testing.T) {
+		bdtest.New(t, bd.Bead{ID: "c1", Labels: []string{"device:A"}})
+		t.Cleanup(bd.PinActor("me@B"))
+		t.Cleanup(bd.PinSyncRemote(false))
+		if err := StampCut(bd.Bead{}, "c1", r, "chart/c1"); err != nil {
+			t.Errorf("err = %v; want none", err)
+		}
+	})
+	t.Run("a branch present here short-circuits", func(t *testing.T) {
+		g := bdtest.New(t, bd.Bead{ID: "c1", Labels: []string{"device:A"}})
+		t.Cleanup(bd.PinActor("me@B"))
+		t.Cleanup(bd.PinSyncRemote(true))
+		if _, err := r.CutBranch("chart/c1", "HEAD"); err != nil {
+			t.Fatal(err)
+		}
+		before := len(g.Calls())
+		if err := StampCut(bd.Bead{}, "c1", r, "chart/c1"); err != nil || len(g.Calls()) != before {
+			t.Errorf("err = %v, calls %v; want no error and no read", err, g.Calls()[before:])
+		}
+	})
+	t.Run("this Device's own stamp re-cuts", func(t *testing.T) {
+		g := bdtest.New(t, bd.Bead{ID: "c1", Labels: []string{"device:B"}})
+		t.Cleanup(bd.PinActor("me@B"))
+		t.Cleanup(bd.PinSyncRemote(true))
+		before := len(g.Calls())
+		if err := StampCut(bd.Bead{}, "c1", r, "chart/c9"); err != nil || writes(g, before) {
+			t.Errorf("err = %v; want no error and no write", err)
+		}
+	})
+	t.Run("no Device name reads nothing", func(t *testing.T) {
+		g := bdtest.New(t, bd.Bead{ID: "c1", Labels: []string{"device:A"}})
+		t.Cleanup(bd.PinActor("bare"))
+		t.Cleanup(bd.PinSyncRemote(true))
+		before := len(g.Calls())
+		if err := StampCut(bd.Bead{}, "c1", r, "chart/c9"); err != nil || len(g.Calls()) != before {
+			t.Errorf("err = %v, calls %v; want no error and no read", err, g.Calls()[before:])
+		}
+	})
+}
+
 func TestDrift(t *testing.T) {
 	live := map[string]string{"x": "vendor/y/"}
 	for _, c := range []struct {
@@ -351,4 +418,66 @@ func TestLandedTipReadsTheChild(t *testing.T) {
 	if tip, _ := LandedTip(bd.Bead{}, sha, ws); tip != "ws" {
 		t.Errorf("Workspace LandedTip = %q, want ws", tip)
 	}
+}
+
+// Spec D8: the first cut writes device:<name> before it cuts; a branch that exists, or a
+// Device name of "none", writes nothing.
+func TestCutStampedWritesTheDeviceBeforeTheCut(t *testing.T) {
+	root := repo(t, "", "")
+	t.Chdir(root)
+	if out, err := exec.Command("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i").CombinedOutput(); err != nil {
+		t.Fatalf("commit: %v: %s", err, out)
+	}
+	g := bdtest.New(t, bd.Bead{ID: "c1"}, bd.Bead{ID: "c2"})
+	t.Cleanup(bd.PinActor("me@laptop"))
+	var order []string
+	cut := func(name, base string) (bool, error) {
+		order = append(order, "cut:"+name+"@"+base)
+		order = append(order, strings.Join(g.Bead("c1").Labels, ","))
+		return true, nil
+	}
+	if _, err := CutStamped(bd.Bead{}, "c1", "", "chart/c1", "HEAD", cut); err != nil {
+		t.Fatal(err)
+	}
+	if got := bd.DeviceStampOf(g.Bead("c1")); got != "laptop" || order[1] != "device:laptop" {
+		t.Errorf("stamp %q, labels at the cut %q; want device:laptop written before the cut", got, order[1])
+	}
+	// a re-run on a graph that already names the Device writes no second label
+	before := len(g.Calls())
+	if _, err := CutStamped(bd.Bead{}, "c1", "", "chart/c1", "HEAD", cut); err != nil ||
+		slices.ContainsFunc(g.Calls()[before:], func(c string) bool { return strings.HasPrefix(c, "AddLabels") }) {
+		t.Errorf("re-stamped: %v", err)
+	}
+	// an existing branch: nothing written
+	if _, err := git.Repo(root).CutBranch("chart/c2", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CutStamped(bd.Bead{}, "c2", "", "chart/c2", "HEAD", cut); err != nil || bd.DeviceStampOf(g.Bead("c2")) != "" {
+		t.Errorf("stamped an existing branch: %v %v", err, g.Bead("c2").Labels)
+	}
+	// "none": cuts unstamped
+	t.Cleanup(bd.PinActor("bare"))
+	cuts := 0
+	if _, err := CutStamped(bd.Bead{}, "c2", "", "chart/c3", "HEAD", func(string, string) (bool, error) { cuts++; return true, nil }); err != nil ||
+		cuts != 1 || bd.DeviceStampOf(g.Bead("c2")) != "" {
+		t.Errorf("none: cuts=%d labels=%v err=%v; want one unstamped cut", cuts, g.Bead("c2").Labels, err)
+	}
+}
+
+// Spec D8, the fresh Surgery site: bd.NewSurgery's Checkpoint cut goes through the stamp.
+func TestSurgeryCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		bdtest.New(t)
+		pin()
+		oCut := bd.CutCheckpoint
+		if reflect.ValueOf(oCut).Pointer() != reflect.ValueOf(cutCheckpoint).Pointer() {
+			t.Fatal("bd.CutCheckpoint is not the Device-stamping seam")
+		}
+		t.Cleanup(func() { bd.CutCheckpoint = oCut })
+		bd.CutCheckpoint = func(cp, branch, head string, _ func(string, string) (bool, error)) error {
+			return cutCheckpoint(cp, branch, head, cut)
+		}
+		_, _, err := bd.NewSurgeryUnder("Tweak", "problem", "", false, bd.AcceptedRace("test", "0: x"))
+		return err
+	})
 }

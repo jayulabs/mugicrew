@@ -28,6 +28,8 @@ Read the bead's "What to build" and acceptance criteria, and ground the work in
 the code the bead touches. {{if .SpecID -}}
 Read crew doc checkpoint-rules.md: build to the
 **effective** Spec (`bd show {{.SpecID}}` prints the body and its AMENDMENT comments).
+A dropped FR (`AMENDMENT (<build>): FR <n> — dropped: <why>`) is excluded from
+what you implement; code already on the branch for it is left in place.
 {{- else if .Surgeries -}}
 Build to the human's intent in the Surgeries above
 (`bd show <id>` prints a description and comments).

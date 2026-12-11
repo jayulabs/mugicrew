@@ -8,6 +8,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
@@ -688,4 +689,14 @@ func TestEscalateFetchesTheNestedRepo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Spec D8, the pivot escalate site: the Chart it cuts is stamped before its cut.
+func TestEscalateCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		newSweepRig(t, "ws-chart")
+		pin()
+		swap(t, &cutBranch, cut)
+		return Escalate("ws-pv", "evidence", nil)
+	})
 }

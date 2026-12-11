@@ -172,7 +172,9 @@ func removeFiles(paths ...string) {
 
 // preamble is the server-wide setup (tmux argv after -S) that both a HITL Start
 // and the TUI self-launch run first, since either may start the server (ADR 0065
-// §4): remain-on-exit failed (ADR 0037 §2), and F1, F6 and F10 in the HITL key
+// §4): the server's remain-on-exit default off, so a side pane closes when its
+// process ends however it ends (the agent pane alone keeps a failed exit, as a pane
+// option set where it is created or respawned, ADR 0037 §2), and F1, F6 and F10 in the HITL key
 // table only, so none does anything on a TUI session (ADR 0065 §5). F1 opens the
 // "HITL keys" menu (ADR 0296): Back to TUI (F6), Bead pane (F10), and while the
 // pressing session's @autofinish is set a separator and Cancel auto-exit (c),
@@ -198,7 +200,7 @@ func preamble() []string {
 	f10 := slices.Concat([]string{"bind-key", "-T", hitlTable, "F10"}, beadCmd())
 	return slices.Concat([]string{
 		"start-server", ";",
-		"set-option", "-gw", "remain-on-exit", "failed", ";",
+		"set-option", "-gw", "remain-on-exit", "off", ";",
 		"run-shell", copyMouse, ";"},
 		f1, []string{";"},
 		f6, []string{";"},
@@ -343,10 +345,10 @@ func beadSplitSide(exe string) string {
 	return beadSplit(exe, "split-window -h -l 40%")
 }
 
-// beadSplit also turns remain-on-exit off for the pane, in the same command list
-// as @beadpane so it is never alive without it. ADR 0037 §2 keeps failed agent
-// panes so a human can resume or drop them; that doesn't apply to a less viewer,
-// and on tmux 3.4 q can end less in a state recorded as failed, leaving a blank
+// beadSplit also pins remain-on-exit off for the pane, in the same command list
+// as @beadpane so it is never alive without it. The server default is already off
+// (only the agent pane keeps a failed exit, ADR 0037 §2), so this is belt-and-braces:
+// on tmux 3.4 q can end less in a state recorded as failed, leaving a blank
 // dead pane. Render errors stay readable: stderr rides the pipe into less until q.
 func beadSplit(exe, split string) string {
 	sh := "'" + strings.ReplaceAll(exe, "'", `'\''`) + "'"
@@ -366,13 +368,24 @@ const ttyOption = "@tty"
 const ownTUI = "#{S:#{?#{==:#{" + ttyOption + "},#{client_tty}},#{session_name},}}"
 
 // launchArgs is the pure tmux argv (after -S) that starts one bead's detached
-// session: the preamble first so a pane that dies at once is already kept, then
-// new-session running the wrapper, then its tags.
+// session: the preamble first, then new-session running the wrapper, then the
+// agent pane's remain-on-exit failed pane option (ADR 0037 §2) in the same ;-joined
+// list, so tmux applies it before it can reap an agent that dies at once, then the
+// tags. It is a pane option, never a window one: side panes split in the window
+// would inherit it and linger dead.
 // new-session refuses a duplicate name (ADR 0036 §3). The tags ride the same ;-joined command so the session is
 // never listed untagged: an untagged live session's tree would read as an orphan.
 func launchArgs(sess, cwd string, pane []string, t sessionTags) []string {
 	args := append(preamble(), ";", "new-session", "-d", "-s", sess, "-c", literal(cwd))
-	return append(append(append(appendPane(append(args, "--"), pane), ";"), tagArgs(sess, t)...), unmarkArgs(sess)...)
+	args = append(appendPane(append(args, "--"), pane), keepFailedArgs(sess)...)
+	return append(append(append(args, ";"), tagArgs(sess, t)...), unmarkArgs(sess)...)
+}
+
+// keepFailedArgs is the ;-led set-option argv making session sess's agent pane keep
+// a failed exit as a dead pane listed as exited (ADR 0037 §2). A pane option, so
+// side panes never inherit it.
+func keepFailedArgs(sess string) []string {
+	return []string{";", "set-option", "-p", "-t", exact(sess) + ":", "remain-on-exit", "failed"}
 }
 
 // sessionTags is what a session carries: its bead, the agent's session id, its
@@ -599,10 +612,13 @@ func Start(b bd.Bead, ac contract.AgentCommand) error {
 // respawnArgs is the pure tmux argv (after -S) that reruns an exited session's
 // dead pane in its kept worktree. No -k: tmux refuses to respawn a live pane, so a
 // stale "exited" read can't kill a running agent. The session and its @ tags stay;
+// the agent pane's remain-on-exit failed pane option is set again first (before
+// the respawn, so a pane that dies at once is kept), so a pane
+// launched by an older mugicrew under the global setting keeps failures too, and
 // the bar is set afresh for b, so a session launched by an older mugicrew gets it,
 // and the waiting bit and Closing mark are unset.
 func respawnArgs(sess, cwd string, pane []string, b bd.Bead) []string {
-	args := []string{"respawn-pane", "-t", exact(sess) + ":", "-c", literal(cwd)}
+	args := append(keepFailedArgs(sess)[1:], ";", "respawn-pane", "-t", exact(sess)+":", "-c", literal(cwd))
 	return append(append(append(appendPane(append(args, "--"), pane), ";"), setArgs(sess, bar(b))...), unmarkArgs(sess)...)
 }
 

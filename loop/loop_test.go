@@ -24,14 +24,20 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/agentprofile"
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
+	"jayulabs.org/mugicrew/bddirect"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/history"
+	"jayulabs.org/mugicrew/peerliveness"
+	"jayulabs.org/mugicrew/session"
 )
 
 // The loop resolves its cwd to the repo root via git.RepoRoot (FR8/FR21), so the
@@ -226,6 +232,20 @@ func TestCandidatesHoldCritiqueWhileSurgeryOpen(t *testing.T) {
 	}
 }
 
+// A Surgery Draft (a filing between its create and its publish, ADR 0487) is invisible to
+// the tick: its Checkpoint dispatches nothing for it and it holds no Critique.
+func TestCandidatesIgnoreSurgeryDraft(t *testing.T) {
+	critique := bd.Bead{ID: "ws-crit", Kind: contract.KindCritique, Status: "open", Parent: "ws-cp"}
+	draft := bd.Bead{ID: "ws-surg", Kind: contract.KindSurgery, Status: "deferred", Parent: "ws-cp"}
+	stubLoopReads(t, bd.Bead{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open"}, critique, draft)
+	if got, err := (&Loop{}).candidates([]bd.Bead{critique}, nil); err != nil || len(got) != 1 {
+		t.Errorf("candidates = %v, %v; want the Critique, not held by a Surgery Draft", bd.IDs(got), err)
+	}
+	if got, err := (&Loop{}).candidates([]bd.Bead{draft}, nil); err != nil || len(got) != 0 {
+		t.Errorf("candidates = %v, %v; want the Draft never dispatched", bd.IDs(got), err)
+	}
+}
+
 // An open Initiative is a HITL container with no effort (FR45): never a
 // candidate, and an in_progress one takes no pool slot.
 func TestInitiativeIsInertToTheLoop(t *testing.T) {
@@ -242,7 +262,8 @@ func TestInitiativeIsInertToTheLoop(t *testing.T) {
 // No test reaches a live bd for the inherited-pause reads: nothing is paused and
 // an unknown parent is an unpaused root. A test that cares stubs them.
 func TestMain(m *testing.M) {
-	StopWindow = 0 // tests send stop and force back to back; window tests set their own
+	warmGraph = func() (string, error) { select {} } // no test reaches the real bd, and the warm logs nothing into a test's events
+	StopWindow = 0                                   // tests send stop and force back to back; window tests set their own
 	// The tick's mode stamp must not read the machine's auto_approve or land_strategy.
 	// land_strategy is read from the cwd's repo: inside the package dir (the checkout
 	// under test) it reads local; tests that chdir into their own repo get the real read.
@@ -256,12 +277,25 @@ func TestMain(m *testing.M) {
 		return realStrategy()
 	}
 	effortRefsAcross = func() (*git.EffortSet, error) { return git.NewEffortSet(), nil }
+	sweepRepos = func() []git.Repo { return nil } // no tick sweeps the real repo's branches
 	headOf = func(string) (string, error) { return "", errors.New("headOf reached unstubbed") }
 	landedBase = func(string) (string, error) {
 		return "", errors.New("landedBase reached unstubbed: it would read the real repo")
 	}
 	// Run starts a backup push at once: never take the repo's backup lock or reach a live bd sql-server.
 	backupSync = func(_, _ string) (backup.Outcome, error) { return backup.NoRemote, nil }
+	// Bounding follows the push: never read a live graph's history or run the verb.
+	historyDue = func(_, _, _ string) (bool, error) { return false, nil }
+	historyBound = func(_, _, _, _ string, _ func() bool) (history.Outcome, error) {
+		return history.Bounded, errors.New("historyBound reached unstubbed")
+	}
+	// The land hold reads the shared git dir's land-pending file: never the machine's.
+	landHold = func() string { return "" }
+	retryLandFetch = func() {}
+	// Likewise the sync job: never reach a live graph's sync remote.
+	syncGraph = func(_, _ string) (graphsync.Outcome, graphsync.Result, error) {
+		return graphsync.NoRemote, graphsync.Result{}, graphsync.ErrNoRemote
+	}
 	// A test that seeds a ready bead without stubbing runEffort would run the real dispatch.Dispatch,
 	// whose Backstop forks this binary as `loop.test integrate` and runs the suite as a child
 	// (CREW.md's backstop fork trap): refuse and fail the test instead. claimBead has no default.
@@ -270,6 +304,7 @@ func TestMain(m *testing.M) {
 	}
 	// Every test runs on the sealed floor behind the failing-bd fence (ADR 0465): none reaches the
 	// live Bead Graph, and one that runs bd fails the binary with the leak verdict.
+	startGate = func(string) *bddirect.Gate { return nil }
 	bd.PinActor(bdtest.Actor)
 	guardDir, guardLog, restorePath := bdtest.FenceBd("loop")
 	restoreCore := bd.Use(bdtest.Floor())
@@ -817,6 +852,7 @@ func (idleCrew) Launch(contract.Ctx, contract.Bead) (contract.LaunchCommand, err
 // A failed claim is claim.failed at Error (by, err) and dispatches nothing — no
 // effort.* from the loop, which no longer reports a Run itself.
 func TestClaimFailureIsAnEvent(t *testing.T) {
+	t.Cleanup(dispatch.PinNoSyncRemote())
 	evs := captureEvents(t)
 	b := bd.Bead{ID: "mc-r", Kind: contract.KindResearch, Status: "open", Parent: "mc-c"}
 	bdtest.New(t, b).FailOn("Claim", b.ID, errors.New("bd update: outage"))
@@ -3445,12 +3481,13 @@ func TestTickDispatchesApprovalOnlyWhileAutoApproveIsOn(t *testing.T) {
 func TestCountInflightCountsClaimedApprovalOnlyWhileAutoApproveIsOn(t *testing.T) {
 	on := false
 	stubAutoApprove(t, &on)
-	claimed := bd.Bead{Kind: contract.KindApproval, Status: "in_progress"}
-	registry.SetAutoApprove(false)
+	claimed := bd.Bead{ID: "ap", Kind: contract.KindApproval, Status: "in_progress"}
+	StampModeSnapshots([]bd.Bead{claimed})
 	if n := CountInflight([]bd.Bead{claimed}, nil); n != 0 {
 		t.Errorf("off: CountInflight = %d, want 0 (a HITL Approval takes no slot)", n)
 	}
-	registry.SetAutoApprove(true)
+	on = true
+	StampModeSnapshots([]bd.Bead{claimed})
 	if n := CountInflight([]bd.Bead{claimed}, nil); n != 1 {
 		t.Errorf("on: CountInflight = %d, want 1", n)
 	}
@@ -3858,5 +3895,481 @@ func TestAdoptedGrillingAndPrototypeAreNotAFKLeaves(t *testing.T) {
 		if IsAFKLeaf(bd.Bead{Kind: k, Status: "open", Description: "Adopted: effort/x (work of y, finished; integrate and close)"}) {
 			t.Errorf("%s is dispatched AFK", k)
 		}
+	}
+}
+
+// The sync job syncs at start (loop-start), on the interval (timer) and once at stop
+// after the drain (loop-stop); a failed sync is the job's own and the loop keeps polling.
+func TestSyncJobStartsTicksAndSyncsAtStopAfterDrain(t *testing.T) {
+	captureEvents(t)
+	l, _, started, release, _ := blockingLoop(t)
+	var mu sync.Mutex
+	var triggers []string
+	var drained atomic.Bool
+	var stopAfterDrain atomic.Bool
+	oSync, oEvery := syncGraph, SyncInterval
+	t.Cleanup(func() { syncGraph, SyncInterval = oSync, oEvery })
+	SyncInterval = 5 * time.Millisecond
+	syncGraph = func(_, tr string) (graphsync.Outcome, graphsync.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		triggers = append(triggers, tr)
+		if tr == eventlog.SyncLoopStop {
+			stopAfterDrain.Store(drained.Load())
+		}
+		return graphsync.Failed, graphsync.Result{}, errors.New("offline")
+	}
+	snap := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(triggers) }
+	sig := make(chan os.Signal, 2)
+	errc, _ := run(t, l, sig)
+	<-started
+	waitFor(t, "start and two timer syncs", func() bool { return len(snap()) >= 3 })
+	if got := snap(); got[0] != eventlog.SyncLoopStart || got[1] != eventlog.SyncTimer {
+		t.Errorf("triggers = %v, want loop-start then timer", got)
+	}
+	sig <- syscall.SIGTERM
+	<-l.gen.Load().stop
+	if slices.Contains(snap(), eventlog.SyncLoopStop) {
+		t.Fatal("loop-stop synced before the drain finished")
+	}
+	drained.Store(true)
+	close(release)
+	if err := <-errc; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	got := snap()
+	if got[len(got)-1] != eventlog.SyncLoopStop || !stopAfterDrain.Load() {
+		t.Errorf("triggers = %v: want loop-stop last, after the drain", got)
+	}
+	n := len(got)
+	time.Sleep(30 * time.Millisecond)
+	if len(snap()) != n {
+		t.Error("sync job kept running after Run returned")
+	}
+}
+
+// A sync hold stops every dispatch, a Mechanical landing included, while housekeeping
+// runs; the next clean sync lifts it (Spec mc-wuaek.10 D3).
+func TestSyncHoldStopsAllDispatchUntilACleanSync(t *testing.T) {
+	g := seedParents(t, bd.Bead{Parent: "mc-c"})
+	notLanded(t)
+	oClaim, oRun, oStatus := claimBead, runEffort, eventlog.CurrentSyncStatus
+	t.Cleanup(func() { claimBead, runEffort, eventlog.CurrentSyncStatus = oClaim, oRun, oStatus })
+	g.Seed(bd.Bead{ID: "land", Kind: contract.KindLanding, Status: "open", Parent: "mc-c"},
+		bd.Bead{ID: "build", Kind: contract.KindBuild, Status: "open", Parent: "mc-c"})
+	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
+	var ran []string
+	var ranMu sync.Mutex
+	runEffort = func(_ contract.Ctx, _ contract.Crewmate, b bd.Bead, _ io.Writer, _ string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
+		ranMu.Lock()
+		defer ranMu.Unlock()
+		ran = append(ran, b.ID)
+		return dispatch.Outcome{Cut: dispatch.CutOK}, nil
+	}
+	held := eventlog.SyncStatus{Failed: true, Class: eventlog.SyncConflict}
+	eventlog.CurrentSyncStatus = func() eventlog.SyncStatus { return held }
+	housekept := 0
+	oClear := ClearHolds
+	t.Cleanup(func() { ClearHolds = oClear })
+	ClearHolds = func([]bd.Bead, func(string) bool, func(string)) { housekept++ }
+	l := &Loop{Crew: map[string]contract.Crewmate{"nami": nil, "jinbe": nil, "franky": nil}}
+	if err := l.tick(); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	if len(ran) != 0 || housekept == 0 {
+		t.Fatalf("under the hold ran = %v, housekeeping runs = %d; want no dispatch and housekeeping", ran, housekept)
+	}
+	held = eventlog.SyncStatus{} // a clean sync.done is the latest event
+	if err := l.tick(); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	slices.Sort(ran)
+	if !slices.Equal(ran, []string{"build", "land"}) {
+		t.Fatalf("after the clean sync ran = %v", ran)
+	}
+}
+
+// A held Device stays held across an offline timer tick: the pre-merge transient that
+// follows a conflict is the latest attempt but leaves the hold standing.
+func TestSyncHoldSurvivesAPreMergeTransient(t *testing.T) {
+	at := time.Unix(1, 0)
+	conflict := eventlog.Event{Msg: "sync.failed", Time: at, Raw: map[string]any{"class": eventlog.SyncConflict, "kind": "edit", "beads": "a", "reached_merge": true}}
+	offline := eventlog.Event{Msg: "sync.failed", Time: at.Add(time.Minute), Raw: map[string]any{"class": eventlog.SyncTransient, "err": "offline", "reached_merge": false}}
+	st := eventlog.SyncStatusOf([]eventlog.Event{conflict, offline})
+	if !st.Held() || st.HoldReason() == "" {
+		t.Fatalf("status after an offline tick = %+v", st)
+	}
+}
+
+// A land hold stops every dispatch, a Mechanical landing included, while housekeeping
+// runs; it lifts once main holds the sha (Spec mc-wuaek.10 D10). HITL launches do not
+// pass through the tick.
+func TestLandHoldStopsAllDispatchUntilMainHoldsTheSha(t *testing.T) {
+	g := seedParents(t, bd.Bead{Parent: "mc-c"})
+	notLanded(t)
+	oClaim, oRun, oHold, oClear := claimBead, runEffort, landHold, ClearHolds
+	t.Cleanup(func() { claimBead, runEffort, landHold, ClearHolds = oClaim, oRun, oHold, oClear })
+	g.Seed(bd.Bead{ID: "land", Kind: contract.KindLanding, Status: "open", Parent: "mc-c"},
+		bd.Bead{ID: "build", Kind: contract.KindBuild, Status: "open", Parent: "mc-c"})
+	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
+	var ran []string
+	var ranMu sync.Mutex
+	runEffort = func(_ contract.Ctx, _ contract.Crewmate, b bd.Bead, _ io.Writer, _ string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
+		ranMu.Lock()
+		defer ranMu.Unlock()
+		ran = append(ran, b.ID)
+		return dispatch.Outcome{Cut: dispatch.CutOK}, nil
+	}
+	reason := "main is behind the graph: the land abc is not in it; run `git pull`"
+	landHold = func() string { return reason }
+	housekept := 0
+	ClearHolds = func([]bd.Bead, func(string) bool, func(string)) { housekept++ }
+	l := &Loop{Crew: map[string]contract.Crewmate{"nami": nil, "jinbe": nil, "franky": nil}}
+	if err := l.tick(); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	if len(ran) != 0 || housekept == 0 {
+		t.Fatalf("under the hold ran = %v, housekeeping runs = %d", ran, housekept)
+	}
+	reason = ""
+	if err := l.tick(); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	slices.Sort(ran)
+	if !slices.Equal(ran, []string{"build", "land"}) {
+		t.Fatalf("after the lift ran = %v", ran)
+	}
+}
+
+// Under push the hold shows only after a fetch got no answer, and no dispatch fetches
+// while it is up: the tick re-tries the fetch itself, and the hold lifts with no
+// dispatch having run before it (Spec mc-wuaek.10 D10).
+func TestLandHoldLiftsWhenTheTickRetriedFetchSucceeds(t *testing.T) {
+	g := seedParents(t, bd.Bead{Parent: "mc-c"})
+	notLanded(t)
+	oClaim, oRun, oHold, oRetry := claimBead, runEffort, landHold, retryLandFetch
+	t.Cleanup(func() { claimBead, runEffort, landHold, retryLandFetch = oClaim, oRun, oHold, oRetry })
+	g.Seed(bd.Bead{ID: "build", Kind: contract.KindBuild, Status: "open", Parent: "mc-c"})
+	claimBead = func(bd.Bead) (*liveness.Hold, error) { return nil, nil }
+	var ran []string
+	runEffort = func(_ contract.Ctx, _ contract.Crewmate, b bd.Bead, _ io.Writer, _ string, _ dispatch.InflightFunc) (dispatch.Outcome, error) {
+		ran = append(ran, b.ID)
+		return dispatch.Outcome{Cut: dispatch.CutOK}, nil
+	}
+	held := true
+	landHold = func() string {
+		if held {
+			return "main is behind the graph and origin did not answer; retrying"
+		}
+		return ""
+	}
+	retries := 0
+	retryLandFetch = func() { retries++; held = false }
+	l := &Loop{Crew: map[string]contract.Crewmate{"nami": nil, "jinbe": nil, "franky": nil}}
+	if err := l.tick(); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	if retries != 1 || !slices.Equal(ran, []string{"build"}) {
+		t.Fatalf("retries = %d, ran = %v", retries, ran)
+	}
+}
+
+// With auto-approve on, a paths = ["**/*.rs"] hitl rule keeps a Rust-touching Approval out
+// of AFK dispatch while a non-Rust Approval still dispatches; the next stamp sees an edit.
+func TestApprovalRuleKeepsRustApprovalOutOfAFKDispatch(t *testing.T) {
+	oAuto, oRules, oPaths := ReadAutoApprove, ReadApprovalRules, changedPaths
+	t.Cleanup(func() {
+		ReadAutoApprove, ReadApprovalRules, changedPaths = oAuto, oRules, oPaths
+		registry.ResetModeSnapshots()
+	})
+	ReadAutoApprove = func() AutoApprove { return AutoApprove{On: true, Source: "local"} }
+	rules := ApprovalRules{Shared: []approvalmode.ApprovalRule{{Paths: []string{"**/*.rs"}, Mode: registry.HITL}}}
+	ReadApprovalRules = func() ApprovalRules { return rules }
+	changedPaths = func(_, pin string) ([]string, error) {
+		return map[string][]string{"rs": {"src/a.rs"}, "md": {"docs/a.md"}}[pin], nil
+	}
+	cp := bd.Bead{ID: "cp", Kind: contract.KindCheckpoint, Status: "open"}
+	rust := bd.Bead{ID: "ap1", Kind: contract.KindApproval, Status: "open", Parent: "cp", Description: "Commit: rs"}
+	docs := bd.Bead{ID: "ap2", Kind: contract.KindApproval, Status: "open", Parent: "cp", Description: "Commit: md"}
+	StampModeSnapshots([]bd.Bead{cp, rust, docs})
+	if IsAFKLeaf(rust) {
+		t.Error("a Rust-touching Approval dispatched AFK past its hitl rule")
+	}
+	if !IsAFKLeaf(docs) {
+		t.Error("a non-Rust Approval should still dispatch AFK")
+	}
+	rules = ApprovalRules{} // a rule edit lands on the next stamp, no restart
+	StampModeSnapshots([]bd.Bead{cp, rust, docs})
+	if !IsAFKLeaf(rust) {
+		t.Error("the rule edit did not take effect on the next stamp")
+	}
+}
+
+// Run reaches its first poll while the loop-start warm's read is still blocked.
+func TestRunPollsWhileWarmReadBlocks(t *testing.T) {
+	l, _, started, release, _ := blockingLoop(t)
+	block := make(chan struct{})
+	o := warmGraph
+	t.Cleanup(func() { warmGraph = o })
+	warmGraph = func() (string, error) { <-block; return "", nil }
+	sig := make(chan os.Signal, 2)
+	errc, _ := run(t, l, sig)
+	<-started // the first poll dispatched
+	sig <- syscall.SIGTERM
+	close(release)
+	if err := <-errc; err != nil {
+		t.Fatalf("Run = %v with the warm still blocked", err)
+	}
+	close(block)
+}
+
+func TestWarmLogsWarmedOnSuccess(t *testing.T) {
+	evs := captureEvents(t)
+	o := warmGraph
+	t.Cleanup(func() { warmGraph = o })
+	warmGraph = func() (string, error) { return "id", nil }
+	runWarm()
+	if len(*evs) != 1 || (*evs)[0].Name != "graph.warmed" || (*evs)[0].Level != slog.LevelInfo {
+		t.Fatalf("events = %+v", *evs)
+	}
+}
+
+func TestWarmLogsWarmFailedOnFailure(t *testing.T) {
+	evs := captureEvents(t)
+	o := warmGraph
+	t.Cleanup(func() { warmGraph = o })
+	warmGraph = func() (string, error) { return "", errors.New("dolt down") }
+	runWarm()
+	if len(*evs) != 1 || (*evs)[0].Name != "graph.warm_failed" || (*evs)[0].Level != slog.LevelError || (*evs)[0].Attrs["err"] != "dolt down" {
+		t.Fatalf("events = %+v", *evs)
+	}
+}
+
+// A timer tick skips its cycle while a Synced cycle's stamp is fresh and runs otherwise;
+// the loop-start and loop-stop syncs never consult it (Spec mc-wuaek.21 D5).
+func TestSyncTimerSkipsOnAFreshStamp(t *testing.T) {
+	captureEvents(t)
+	l, _, started, release, _ := blockingLoop(t)
+	var mu sync.Mutex
+	var triggers []string
+	var fresh atomic.Bool
+	fresh.Store(true)
+	oSync, oEvery, oFresh := syncGraph, SyncInterval, syncFresh
+	t.Cleanup(func() { syncGraph, SyncInterval, syncFresh = oSync, oEvery, oFresh })
+	SyncInterval = 5 * time.Millisecond
+	syncFresh = fresh.Load
+	syncGraph = func(_, tr string) (graphsync.Outcome, graphsync.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		triggers = append(triggers, tr)
+		return graphsync.Synced, graphsync.Result{}, nil
+	}
+	snap := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(triggers) }
+	sig := make(chan os.Signal, 2)
+	errc, _ := run(t, l, sig)
+	<-started
+	waitFor(t, "loop-start sync", func() bool { return len(snap()) >= 1 })
+	time.Sleep(40 * time.Millisecond)
+	if got := snap(); len(got) != 1 || got[0] != eventlog.SyncLoopStart {
+		t.Fatalf("fresh stamp: triggers = %v, want only loop-start", got)
+	}
+	fresh.Store(false)
+	waitFor(t, "a timer sync", func() bool { return slices.Contains(snap(), eventlog.SyncTimer) })
+	sig <- syscall.SIGTERM
+	<-l.gen.Load().stop
+	close(release)
+	if err := <-errc; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if got := snap(); got[len(got)-1] != eventlog.SyncLoopStop {
+		t.Errorf("triggers = %v: loop-stop must run regardless", got)
+	}
+}
+
+func TestReleaseStrandedLatches(t *testing.T) {
+	t.Cleanup(bd.PinActor("me@here"))
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	oNow, oRead, oRel, oHeld := now, peerRecords, releaseLatch, syncHeld
+	t.Cleanup(func() { now, peerRecords, releaseLatch, syncHeld = oNow, oRead, oRel, oHeld })
+	now = func() time.Time { return t0 }
+	syncHeld = func() bool { return false }
+	started := t0.Add(-time.Hour)
+	rec := func(dead time.Duration, claims ...string) map[string]peerliveness.Record {
+		return map[string]peerliveness.Record{"desk": {Device: "desk", WrittenAt: t0.Add(-time.Minute), Claims: claims,
+			DeadSince: map[string]time.Time{"l": t0.Add(-time.Minute - dead)}}}
+	}
+	latch := bd.Bead{ID: "l", Kind: contract.KindLatch, Status: "in_progress", Assignee: "al@desk", Started: started}
+	for _, c := range []struct {
+		name    string
+		remote  bool
+		held    bool
+		recs    map[string]peerliveness.Record
+		b       bd.Bead
+		release bool
+	}{
+		{"due", true, false, rec(17 * time.Minute), latch, true},
+		{"below T", true, false, rec(5 * time.Minute), latch, false},
+		{"unknown (stale record)", true, false, map[string]peerliveness.Record{"desk": {Device: "desk", WrittenAt: t0.Add(-time.Hour), DeadSince: map[string]time.Time{"l": t0.Add(-3 * time.Hour)}}}, latch, false},
+		{"live", true, false, rec(17*time.Minute, "l"), latch, false},
+		{"own latch", true, false, rec(17 * time.Minute), func() bd.Bead { b := latch; b.Assignee = "me@here"; return b }(), false},
+		{"not a latch", true, false, rec(17 * time.Minute), func() bd.Bead { b := latch; b.Kind = contract.KindSignal; return b }(), false},
+		{"sync hold", true, true, rec(17 * time.Minute), latch, false},
+		{"no remote", false, false, rec(17 * time.Minute), latch, false},
+	} {
+		restore := bd.PinSyncRemote(c.remote)
+		peerRecords = func() (map[string]peerliveness.Record, error) { return c.recs, nil }
+		syncHeld = func() bool { return c.held }
+		var got []string
+		releaseLatch = func(_ string, b bd.Bead, holder string, by graphsync.ReleaseBy, wait bool) (graphsync.ReleaseOutcome, graphsync.ReleaseInfo, error) {
+			if by != graphsync.ByLoop || wait || holder != "al@desk" {
+				t.Errorf("%s: wait %v holder %q", c.name, wait, holder)
+			}
+			got = append(got, b.ID)
+			return graphsync.ReleaseWon, graphsync.ReleaseInfo{Device: "desk", DeadFor: 16 * time.Minute}, nil
+		}
+		evs := eventlogtest.Capture(t)
+		releaseStranded([]bd.Bead{c.b})
+		restore()
+		if (len(got) == 1) != c.release {
+			t.Errorf("%s: released %v, want %v", c.name, got, c.release)
+		}
+		names := eventlogtest.Names(*evs)
+		if c.release && (len(names) != 1 || names[0] != "loop.released" || (*evs)[0].Attrs["line"] != "released Latch l from desk (no session 16m)") {
+			t.Errorf("%s: events %v %v", c.name, names, *evs)
+		}
+		if !c.release && len(names) != 0 {
+			t.Errorf("%s: events %v", c.name, names)
+		}
+	}
+}
+
+// stubBounding stubs the idle Bounding step's seams; the returned counter counts Bound calls.
+func stubBounding(t *testing.T, sessions map[string]session.Info, sessErr error, due bool, dueErr error, out history.Outcome, boundErr error) *atomic.Int32 {
+	t.Helper()
+	oS, oD, oB, oR, oC := sessionTable, historyDue, historyBound, boundRepoRoot, boundCommonDir
+	t.Cleanup(func() { sessionTable, historyDue, historyBound, boundRepoRoot, boundCommonDir = oS, oD, oB, oR, oC })
+	boundRepoRoot = func() (string, error) { return t.TempDir(), nil } // no repo under the cwd in the nix sandbox
+	boundCommonDir = func() (string, error) { return t.TempDir(), nil }
+	var calls atomic.Int32
+	sessionTable = func() (map[string]session.Info, error) { return sessions, sessErr }
+	historyDue = func(_, _, _ string) (bool, error) { return due, dueErr }
+	historyBound = func(_, _, _, trigger string, _ func() bool) (history.Outcome, error) {
+		if trigger != eventlog.BackupLoop {
+			t.Errorf("trigger = %q", trigger)
+		}
+		calls.Add(1)
+		return out, boundErr
+	}
+	return &calls
+}
+
+func TestBoundIfDueRunsOnlyWhenIdleAndDue(t *testing.T) {
+	alive := map[string]session.Info{"b": {State: session.Alive}}
+	cases := []struct {
+		name     string
+		sessions map[string]session.Info
+		sessErr  error
+		due      bool
+		dueErr   error
+		want     int32
+	}{
+		{"idle and due", nil, nil, true, nil, 1},
+		{"a session is live", alive, nil, true, nil, 0},
+		{"no copy past 2x", nil, nil, false, nil, 0},
+		{"session table unreadable", nil, errors.New("tmux"), true, nil, 0},
+		{"due unreadable", nil, nil, true, errors.New("no server"), 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			calls := stubBounding(t, c.sessions, c.sessErr, c.due, c.dueErr, history.Bounded, nil)
+			boundIfDue()
+			if calls.Load() != c.want {
+				t.Errorf("Bound calls = %d, want %d", calls.Load(), c.want)
+			}
+		})
+	}
+}
+
+// A held lock, a refusal (no remote, not a server) and a failure are quiet: the loop writes no
+// tick failure and keeps backing up.
+func TestBoundIfDueQuietOnHeldRefusedAndFailed(t *testing.T) {
+	evs := captureEvents(t)
+	for name, c := range map[string]struct {
+		out history.Outcome
+		err error
+	}{
+		"held":    {history.Held, nil},
+		"refused": {history.Refused, &history.Refusal{Reason: "no backup remote"}},
+		"failed":  {history.Failed, errors.New("history: recut: boom")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := stubBounding(t, nil, nil, true, nil, c.out, c.err)
+			boundIfDue()
+			if calls.Load() != 1 {
+				t.Errorf("Bound calls = %d, want 1", calls.Load())
+			}
+		})
+	}
+	for _, e := range *evs {
+		if e.Name == "loop.tick_failed" {
+			t.Errorf("a Bounding outcome became %+v", e)
+		}
+	}
+}
+
+// The backup job bounds after its push, on the same tick.
+func TestBackupJobBoundsAfterPush(t *testing.T) {
+	calls := stubBounding(t, nil, nil, true, nil, history.Bounded, nil)
+	oSync, oEvery := backupSync, BackupInterval
+	t.Cleanup(func() { backupSync, BackupInterval = oSync, oEvery })
+	BackupInterval = time.Hour
+	var pushed atomic.Int32
+	backupSync = func(_, _ string) (backup.Outcome, error) {
+		pushed.Add(1)
+		if calls.Load() != 0 {
+			t.Error("Bounded before the push")
+		}
+		return backup.Pushed, nil
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go runBackups(quit, done)
+	waitFor(t, "a Bounding after the push", func() bool { return calls.Load() >= 1 })
+	close(quit)
+	<-done
+	if pushed.Load() < 1 {
+		t.Error("no push")
+	}
+}
+
+// The idle guard the loop hands Bounding re-reads the session table, so a session dispatched
+// after the start check (during the re-cuts) stops the live swap.
+func TestBoundIfDueGuardsTheSwapWithAFreshSessionRead(t *testing.T) {
+	stubBounding(t, nil, nil, true, nil, history.Bounded, nil)
+	var guard func() bool
+	historyBound = func(_, _, _, _ string, idle func() bool) (history.Outcome, error) {
+		guard = idle
+		return history.Bounded, nil
+	}
+	table := map[string]session.Info{}
+	sessionTable = func() (map[string]session.Info, error) { return table, nil }
+	boundIfDue()
+	if guard == nil {
+		t.Fatal("Bound got no idle guard")
+	}
+	if !guard() {
+		t.Error("guard busy with no session live")
+	}
+	table = map[string]session.Info{"b": {State: session.Alive}}
+	if guard() {
+		t.Error("guard idle with a session live")
+	}
+	sessionTable = func() (map[string]session.Info, error) { return nil, errors.New("tmux") }
+	if guard() {
+		t.Error("guard idle with the session table unreadable")
 	}
 }

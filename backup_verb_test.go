@@ -13,6 +13,7 @@ import (
 
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/internal/isolate"
+	"jayulabs.org/mugicrew/location"
 )
 
 // backupWorld runs the verb in a temp git repo with backup.SQL scripted and the
@@ -29,6 +30,8 @@ type backupWorld struct {
 	noRelayRemote bool
 	// doltFail maps a dolt CLI command line (space-joined args) to its failure.
 	doltFail map[string]error
+	// doltOut maps a dolt CLI command line to the output it prints.
+	doltOut map[string]string
 	// preClone makes the relay's clone exist before the run.
 	preClone bool
 	// fetchErr fails the server's fetch of the relay.
@@ -40,6 +43,10 @@ type backupWorld struct {
 	events                 bytes.Buffer
 	// envFile, when set, is the body of ~/.config/mugicrew/backup.env.
 	envFile string
+	// liveShallow makes the live store read as a --depth copy, so the verb seeds the relay.
+	liveShallow bool
+	// verdict is the location record's answer; nil reads as Owned.
+	verdict *location.Verdict
 }
 
 type doltCall struct {
@@ -66,6 +73,9 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 			t.Fatal(err)
 		}
 	}
+	// The host's store must not leak in: a bounded one reads shallow and sends every push down
+	// the seed path.
+	t.Setenv("BEADS_DIR", filepath.Join(repo, "scratch-beads"))
 	for k, v := range env {
 		t.Setenv(k, v)
 	}
@@ -93,25 +103,39 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 			t.Fatal(err)
 		}
 	}
-	origSQL, origDolt, origLog := backup.SQL, backup.Dolt, slog.Default()
-	t.Cleanup(func() { backup.SQL = origSQL; backup.Dolt = origDolt; slog.SetDefault(origLog) })
+	origSQL, origDolt, origLog, origShallow := backup.SQL, backup.Dolt, slog.Default(), backup.LiveShallow
+	t.Cleanup(func() {
+		backup.SQL, backup.Dolt, backup.LiveShallow = origSQL, origDolt, origShallow
+		slog.SetDefault(origLog)
+	})
+	backup.LiveShallow = func(string) bool { return w.liveShallow }
+	origCheck := backup.CheckLocation
+	t.Cleanup(func() { backup.CheckLocation = origCheck })
+	backup.CheckLocation = func(string) (location.Verdict, error) {
+		if w.verdict != nil {
+			return *w.verdict, nil
+		}
+		return location.Verdict{Kind: location.Owned}, nil
+	}
 	backup.Dolt = func(dir string, env []string, args ...string) (string, error) {
 		line := strings.Join(args, " ")
 		w.dolt = append(w.dolt, doltCall{dir, line, env})
 		if args[0] == "clone" {
-			os.MkdirAll(filepath.Join(dir, args[len(args)-1], ".dolt"), 0o755)
+			os.MkdirAll(filepath.Join(dir, args[len(args)-1], ".dolt", "noms"), 0o755)
 		}
 		for k, err := range w.doltFail {
 			if strings.HasPrefix(line, k) {
 				return "", err
 			}
 		}
-		return "", nil
+		return w.doltOut[line], nil
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&w.events, nil)))
 	backup.SQL = func(_, q string) (string, error) {
 		w.calls = append(w.calls, q)
 		switch {
+		case strings.Contains(q, "count(*) from dolt_log('main')"):
+			return "count(*)\n3\n", nil
 		case strings.Contains(q, "'backup_relay'") && strings.Contains(q, "dolt_remotes"):
 			if w.noRelayRemote {
 				return "url\n", nil
@@ -438,5 +462,94 @@ func TestBackupUsageNamesForce(t *testing.T) {
 		if rc := runBackup(argv, &out, &errb); rc != 1 || !strings.Contains(errb.String(), "--force") {
 			t.Errorf("%v: rc %d: %s", argv, rc, errb.String())
 		}
+	}
+}
+
+func TestBackupForceRefusesDestinationWithMain(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, doltOut: map[string]string{
+		"branch -r": "  remotes/backup/main\n  remotes/origin/main\n"}}, nil)
+	if rc != 1 || !strings.Contains(out, "has main") || !strings.Contains(out, "tamper evidence") {
+		t.Errorf("rc %d: %s", rc, out)
+	}
+	for _, l := range lines(w) {
+		if strings.HasPrefix(l, "push ") {
+			t.Errorf("pushed after refusal: %q", l)
+		}
+	}
+	if !strings.Contains(w.events.String(), `"msg":"backup.failed"`) || strings.Contains(w.events.String(), "backup.pushed") {
+		t.Errorf("events: %s", w.events.String())
+	}
+}
+
+func TestBackupForceSeedsDestinationWithoutMain(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, doltOut: map[string]string{
+		"branch -r": "  remotes/origin/main\n"}}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	var forced bool
+	for _, l := range lines(w) {
+		forced = forced || strings.HasPrefix(l, "push --force")
+	}
+	if !forced {
+		t.Error("seed not pushed")
+	}
+}
+
+func TestBackupPushSeedsRelayFromShallowLiveStore(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{liveShallow: true, doltOut: map[string]string{
+		"sql -r csv -q select min(date) from dolt_log('main')": "min(date)\n2026-11-01 00:00:00\n"}}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	var cloned, gced bool
+	for _, l := range lines(w) {
+		cloned = cloned || strings.HasPrefix(l, "clone --depth 3 ")
+		gced = gced || l == "gc"
+	}
+	if !cloned || !gced {
+		t.Errorf("seed not run (clone %v, gc %v): %v", cloned, gced, lines(w))
+	}
+}
+
+func TestRefusedBackupPushTouchesNothing(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		w := backupWorld{
+			remote: "file:///x", unpushed: "2,2026-10-28 01:00:00",
+			verdict: &location.Verdict{Kind: location.Moved, RecordedPath: "/orig/db", CurrentPath: "/copy/db"},
+		}
+		if force {
+			w.args = []string{"--force"}
+		}
+		rc, out, events := w.run(t, false, nil)
+		if rc != 1 || !strings.Contains(out, "moved from /orig/db") || !strings.Contains(out, "run `mugicrew remotes own` to push from here") {
+			t.Errorf("force=%v: rc %d out %q", force, rc, out)
+		}
+		if len(w.dolt) != 0 {
+			t.Errorf("force=%v: dolt CLI reached: %v", force, w.dolt)
+		}
+		for _, q := range w.calls {
+			if strings.Contains(q, "DOLT_PUSH") || strings.Contains(q, "backup_relay") || strings.Contains(q, "dolt_log") {
+				t.Errorf("force=%v: refused push reached %q", force, q)
+			}
+		}
+		if !strings.Contains(events, `"msg":"backup.refused"`) || !strings.Contains(events, `"level":"WARN"`) ||
+			!strings.Contains(events, `"recorded":"/orig/db"`) || !strings.Contains(events, `"current":"/copy/db"`) ||
+			strings.Contains(events, "backup.failed") || strings.Contains(events, "backup.pushed") {
+			t.Errorf("force=%v: events %s", force, events)
+		}
+	}
+}
+
+func TestNoRemoteAnswersBeforeTheRecordIsRead(t *testing.T) {
+	w := backupWorld{verdict: &location.Verdict{Kind: location.Unowned}}
+	rc, out, _ := w.run(t, false, nil)
+	for _, q := range w.calls {
+		if strings.Contains(q, "backup_relay") {
+			t.Errorf("no-remote graph reached the relay: %q", q)
+		}
+	}
+	if rc != 1 || !strings.Contains(out, "install.md's Backup section") || strings.Contains(out, "refused") {
+		t.Errorf("rc %d out %q", rc, out)
 	}
 }

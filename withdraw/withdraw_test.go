@@ -634,7 +634,7 @@ func TestFencesApprovalByAutoApproveMode(t *testing.T) {
 			ap := b("ap", contract.KindApproval, "cp")
 			ap.Labels = tc.labels
 			f := seeded(t, append(fixture(), ap)...)
-			registry.SetAutoApprove(tc.on)
+			registry.SetApprovalModes(map[string]registry.Mode{"ap": modeOf(tc.on)})
 			t.Cleanup(registry.ResetModeSnapshots)
 			if _, err := Withdraw("cp", Opts{}); err != nil {
 				t.Fatal(err)
@@ -646,6 +646,14 @@ func TestFencesApprovalByAutoApproveMode(t *testing.T) {
 	}
 }
 
+// modeOf is the Decision mode a fallthrough gives with the bool on or off.
+func modeOf(on bool) registry.Mode {
+	if on {
+		return registry.AFK
+	}
+	return registry.HITL
+}
+
 // An Approval in the busy set follows the live auto-approve mode: AFK on, it is
 // reported under the in-flight effort refusal; off, under the HITL session one.
 func TestInFlightRefusalsFollowApprovalMode(t *testing.T) {
@@ -653,7 +661,7 @@ func TestInFlightRefusalsFollowApprovalMode(t *testing.T) {
 		on  bool
 		fix string
 	}{{true, inFlightFix}, {false, sessionFix}} {
-		registry.SetAutoApprove(tc.on)
+		registry.SetApprovalModes(map[string]registry.Mode{"ap": modeOf(tc.on)})
 		t.Cleanup(registry.ResetModeSnapshots)
 		got := inFlightRefusals([]bd.Bead{b("ap", contract.KindApproval, "cp")})
 		if len(got) != 1 || got[0].Kind != InFlight || got[0].Fix != tc.fix || !slices.Equal(got[0].Beads, []string{"ap"}) {

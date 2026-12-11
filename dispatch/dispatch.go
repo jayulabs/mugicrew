@@ -42,6 +42,7 @@ import (
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
 	"jayulabs.org/mugicrew/liveness"
 	"jayulabs.org/mugicrew/route"
 	"jayulabs.org/mugicrew/selfexe"
@@ -593,6 +594,25 @@ func ForeignHeld(b bd.Bead, inflight InflightFunc) (branch string, foreign bool,
 // sessions is the detached-session table, a var so tests script it without tmux.
 var sessions = session.Sessions
 
+// claimRefereed is graphsync's refereed claim on this graph; a var so tests replace it.
+var claimRefereed = func(id string) (graphsync.ClaimOutcome, error) {
+	return graphsync.Claim(os.Getenv("BEADS_DIR"), id, false)
+}
+
+// PinNoSyncRemote makes Claim see a graph with no sync remote, so it takes bd's local
+// CAS, for a test outside the package whose subject is not the referee; it returns
+// the restore.
+func PinNoSyncRemote() (restore func()) {
+	old := claimRefereed
+	claimRefereed = graphsync.NoRemoteClaim
+	return func() { claimRefereed = old }
+}
+
+// ErrClaimSkipped is Claim's refusal when the refereed claim did not run to a
+// verdict: sync.lock was held, or its cycle failed (already recorded as sync.failed).
+// It records no claim event: the loop skips the tick and the next one tries again.
+var ErrClaimSkipped = errors.New("claim skipped: the sync remote did not referee it")
+
 // Claim takes b's in_progress claim for its owning crewmate and records
 // claim.taken, or claim.failed at Error (ADR 0029 §5). bd stays event-blind: the
 // loop and the TUI run-now claim through here. It takes the bead's per-effort
@@ -600,16 +620,39 @@ var sessions = session.Sessions
 // success the caller owns the hold and releases it when done with the bead. A
 // hold that can't be acquired means another dispatcher has the bead: claim.failed,
 // no claim. A failed claim releases the hold.
+//
+// On a graph with a sync remote the claim is refereed by it (Spec mc-wuaek.21 D4):
+// only Won returns the hold. Lost records claim.failed; Held and Failed release the
+// hold and return ErrClaimSkipped with no event, and nothing falls back to a local
+// claim. A graph with no sync remote takes bd's local CAS, as before.
 func Claim(b bd.Bead) (*liveness.Hold, error) {
 	h, err := liveness.Acquire(b.ID)
 	if err != nil {
 		return nil, eventlog.RecordClaim(b, "claim.taken", err)
 	}
-	if err := eventlog.RecordClaim(b, "claim.taken", bd.Claim(b.ID)); err != nil {
+	out, cerr := claimRefereed(b.ID)
+	switch out {
+	case graphsync.ClaimHeld, graphsync.ClaimFailed:
+		h.Release()
+		return nil, fmt.Errorf("%w: %s", ErrClaimSkipped, claimSkipWhy(out, cerr))
+	case graphsync.ClaimNoRemote:
+		cerr = bd.Claim(b.ID)
+	}
+	if err := eventlog.RecordClaim(b, "claim.taken", cerr); err != nil {
 		h.Release()
 		return nil, err
 	}
 	return h, nil
+}
+
+func claimSkipWhy(out graphsync.ClaimOutcome, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	if out == graphsync.ClaimHeld {
+		return "another sync of this Device's graph holds sync.lock"
+	}
+	return "the sync cycle failed"
 }
 
 // Reconcile is the reconcile verb: crew's Run over b with session logging, recorded
@@ -768,8 +811,10 @@ func (h sessionHarness) Run(ctx contract.Ctx, inv contract.Invocation) (contract
 	}
 	attrs := append(h.attrs, "session", inv.SessionID)
 	slog.Info("session.started", attrs...)
+	closeWorklog := session.BeginAfkWorklog(attrs, inv.SessionID) // beside session.started (Spec D4)
 	start := time.Now()
 	res, err := h.Harness.Run(ctx, inv)
+	closeWorklog() // beside session.ended / session.failed, success or not
 	attrs = append(attrs, "exit", res.Exit, "dur_ms", time.Since(start).Milliseconds(), "result", res.Summary)
 	if res.Signal != "" {
 		attrs = append(attrs, "signal", res.Signal)

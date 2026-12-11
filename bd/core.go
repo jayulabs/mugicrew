@@ -14,7 +14,7 @@ import (
 // mugicrew-the-bd-core-types-its-write-class…, and the test-seam ADR). Its signature is
 // its ADR 0070 (mugicrew-one-bd-write-rule) write class:
 //   - a read takes no class;
-//   - a commutative or idempotent write takes none either (AddEdge, RemoveEdge, Supersede, AddLabels, AddComment, Close);
+//   - a commutative or idempotent write takes none either (AddEdge, RemoveEdge, Supersede, AddLabels, AddComment, Close, Undefer);
 //   - a single insert takes none (Create), or the Serializer of its read-then-create (ADR 0413);
 //   - a CAS write takes its guard (Claim, Unclaim);
 //   - a read-then-write takes the Serializer it runs under (SetField, Delete, Reopen);
@@ -47,7 +47,13 @@ type Core interface {
 	RemoveLabel(ids []string, label string) error
 	Claim(id string, g IfStatus) error
 	Unclaim(id string, g IfAssignee) error
+	// Reassign hands an in_progress claim from the guarded holder to this actor in one CAS,
+	// status unchanged (Spec mc-wuaek.26 D6). bd leaves started_at; graphsync restarts it.
+	Reassign(id string, from IfAssignee, g IfStatus) error
 	Close(ids []string, reason string, force bool) error
+	// Undefer is bd undefer <ids…>: each deferred id goes back to open with its defer_until cleared.
+	// An idempotent write, so no class.
+	Undefer(ids []string) error
 	Reopen(id string, s Serializer) error
 	Delete(ids []string, s Serializer) error
 	AddComment(id, text string) error
@@ -109,6 +115,9 @@ const (
 	Metadata    Field = "metadata"
 	ParentField Field = "parent"
 	TitleField  Field = "title"
+	// Notes is the whole notes field, replacing any: a copy of one bead's notes onto another.
+	// A line added to the notes is AppendNotes.
+	Notes Field = "notes"
 	// Priority is written whole by the TUI's +/- bump, an accepted race (ADR 0438 §2); a
 	// successor's birth level rides CreateSpec.Priority instead.
 	Priority Field = "priority"
@@ -167,13 +176,17 @@ func incomingArg(e Edge) (string, error) {
 
 // Op is one line of an atomic Batch.
 type Op struct {
-	Verb                     string // "dep add", "open", "close"
+	Verb                     string // "dep add", "open", "close", "claim"
 	ID, To, Type, Title, Why string
 }
 
 func EdgeOp(from, to, typ string) Op { return Op{Verb: "dep add", ID: from, To: to, Type: typ} }
 func OpenOp(id, title string) Op     { return Op{Verb: "open", ID: id, Title: title} }
 func CloseOp(id, reason string) Op   { return Op{Verb: "close", ID: id, Why: reason} }
+
+// ClaimOp moves a bead straight to in_progress under the acting user inside a batch.
+// It is a filing claim (a Surgery born claimed), not the refereed claim (ADR 0486 §5).
+func ClaimOp(id string) Op { return Op{Verb: "claim", ID: id} }
 
 // Serializer names what makes a read-then-write exclusive (ADR 0070 §1). The real core
 // ignores it; the bdtest fake checks it. It is sealed to four kinds: a claim, a land lock, a
@@ -434,7 +447,12 @@ func (cli) Claim(id string, g IfStatus) error {
 
 func (cli) Unclaim(id string, g IfAssignee) error {
 	_, err := run("unclaim", id, "--if-assignee", string(g))
-	return err
+	return classifyGuard(err)
+}
+
+func (cli) Reassign(id string, from IfAssignee, g IfStatus) error {
+	_, err := run("update", id, "--if-assignee", string(from), "--if-status", string(g), "--assignee", actor())
+	return classifyGuard(err)
 }
 
 func (cli) Close(ids []string, reason string, force bool) error {
@@ -446,6 +464,11 @@ func (cli) Close(ids []string, reason string, force bool) error {
 		args = append(args, "--reason", reason)
 	}
 	_, err := run(args...)
+	return err
+}
+
+func (cli) Undefer(ids []string) error {
+	_, err := run(append([]string{"undefer"}, ids...)...)
 	return err
 }
 
@@ -508,6 +531,8 @@ func (cli) Batch(ops []Op) error {
 				line += " title=" + batchQuote(o.Title)
 			}
 			b.WriteString(line + "\n")
+		case "claim":
+			b.WriteString("update " + o.ID + " status=in_progress assignee=" + batchQuote(actor()) + "\n")
 		case "close":
 			line := "close " + o.ID
 			if r := batchQuote(o.Why); r != `""` {

@@ -80,3 +80,10 @@ filing fails, the press is refused with that error, just as it fails the
 loop's tick. The TUI row hint reads the snapshot without I/O and never sees
 the trailer. It never files the hold, and the row reads as held only once the
 Errand blocks it.
+
+## Amendment: the Graph id is read from a committed row
+
+The Graph id stays the root commit hash, but it is read from a committed row in
+`mugicrew_graph`, checked against the root wherever the root is present, so a
+store bounded to a window still reads it. See ADR 0480
+(mugicrew-the-graph-id-is-read-from-a-committed-row…).

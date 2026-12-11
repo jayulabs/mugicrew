@@ -1,6 +1,7 @@
 # ADR 0402: A Remnant's respin carries Builds and Critiques and leaves every other stranded child closed
 
 Status: Accepted
+Amended by ADR 0499 (an-errand-ordered-after-build…) (§3: the after-build Errand hold on the Remnant and its three exits).
 Date: 2026-10-29
 
 Chart "A Forge merge that strands in-flight Checkpoint work asks the human how to recover it" settled that every open child of a landed gitlab Checkpoint closes `obsolete: container landed; carried by <remnant>`, and that the Remnant is not takeable while a child still runs. So when the human picks an exit, each stranded child is either unstarted or finished and refused. This ADR fixes, per child kind, which ones a respin re-files onto the new Checkpoint and what drop and offshoot do with them.

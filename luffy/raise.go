@@ -212,6 +212,9 @@ func RaiseFromErrand(errandID string, r RaiseRequest) error {
 		return err
 	}
 	host := t.host
+	if err := bd.RefuseForeignBranch(host); err != nil {
+		return fmt.Errorf("%s: %w", leg, err)
+	}
 	if err := checkMerges(host.ID, r.Merges); err != nil {
 		return fmt.Errorf("%s: %w", leg, err)
 	}

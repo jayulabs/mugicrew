@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -59,7 +60,7 @@ func (m Model) syncScan() (Model, tea.Cmd) {
 		if l.kind != "" && m.kindsStale() { // the scan waits for the kinds; foldKinds restarts it
 			m, cmd = m.readKinds(false)
 		} else {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(scanParent())
 			l.scan.cancel = cancel
 			cmd = startScan(ctx, m.logPath, l.scan.gen, l.prefilter(), l.matcher(), l.base().tally())
 		}
@@ -117,6 +118,14 @@ func (m Model) foldKinds(s logKindsMsg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+// scanParent is the context every scan descends from, and scans counts the scan goroutines
+// still running: tests cancel the one and wait on the other, so no scan outlives its test
+// and reads process globals (time.Local) a later test rewrites.
+var (
+	scanParent = context.Background
+	scans      sync.WaitGroup
+)
+
 func startScan(ctx context.Context, path string, gen int, pre []string, match func(eventlog.Event) bool, base eventlog.Base) tea.Cmd {
 	ch := make(chan logsScanMsg)
 	send := func(s logsScanMsg) bool {
@@ -127,7 +136,9 @@ func startScan(ctx context.Context, path string, gen int, pre []string, match fu
 			return false
 		}
 	}
+	scans.Add(1)
 	go func() {
+		defer scans.Done()
 		var t eventlog.Tally
 		err := eventlog.ScanTally(path, pre, match, func(evs []eventlog.Event) bool {
 			return send(logsScanMsg{gen: gen, evs: evs, tally: t})

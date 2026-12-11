@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -507,7 +508,25 @@ func replaceRepo(t *testing.T) (pin string) {
 }
 
 func replaceB1(pin string) (string, int, error) {
-	return IntegrateReplace(integCP, pin)
+	return IntegrateReplace(integCP, pin, replaceTrailer)
+}
+
+// replaceTrailer is the land trailer the replace tests stamp.
+const replaceTrailer = "Critique: b1"
+
+// wantStamped asserts the container tip is sha, carries replaceTrailer as a whole
+// line, and counts exactly once on main..container.
+func wantStamped(t *testing.T, sha string) {
+	t.Helper()
+	if tip := mustGit(t, "rev-parse", integCP); tip != sha {
+		t.Errorf("container tip %s, want the published %s", tip, sha)
+	}
+	if msg := mustGit(t, "log", "-1", "--format=%B", integCP); !slices.Contains(strings.Split(msg, "\n"), replaceTrailer) {
+		t.Errorf("container tip message %q lacks the trailer line", msg)
+	}
+	if n, err := CommitsByTrailer("main", integCP, replaceTrailer); err != nil || n != 1 {
+		t.Errorf("CommitsByTrailer = (%d, %v), want 1", n, err)
+	}
 }
 
 // An unmoved pin: the container becomes the rewritten tip, no squash, and a re-run
@@ -517,15 +536,20 @@ func TestIntegrateReplacePublishesTheRewrite(t *testing.T) {
 	head := mustGit(t, "rev-parse", "HEAD")
 
 	sha, _, err := replaceB1(pin)
-	if err != nil || sha != head {
-		t.Fatalf("IntegrateReplace = (%q, %v), want the rewritten tip %s", sha, err, head)
+	if err != nil || sha == "" || sha == head {
+		t.Fatalf("IntegrateReplace = (%q, %v), want the rewritten tip %s amended with the trailer", sha, err, head)
 	}
-	if tip := mustGit(t, "rev-parse", integCP); tip != head {
-		t.Errorf("container tip %s, want the rewritten tip %s", tip, head)
+	if mustGit(t, "rev-parse", sha+"^{tree}") != mustGit(t, "rev-parse", head+"^{tree}") || mustGit(t, "rev-parse", sha+"^") != mustGit(t, "rev-parse", head+"^") {
+		t.Errorf("stamp changed the tree or parent, want an amend")
+	}
+	wantStamped(t, sha)
+	if got := mustGit(t, "rev-parse", EffortBranch("b1")); got != sha {
+		t.Errorf("effort branch at %s, want the stamped tip %s", got, sha)
 	}
 	if again, _, err := replaceB1(pin); err != nil || again != "" {
 		t.Errorf("re-run = (%q, %v), want (\"\", nil): already integrated", again, err)
 	}
+	wantStamped(t, sha)
 }
 
 // As for a squash, a replace whose update-ref fails without the tip moving
@@ -561,6 +585,7 @@ func TestIntegrateReplaceKeepsSiblingWorkPastThePin(t *testing.T) {
 	if !IsAncestor("main", integCP) {
 		t.Error("container does not sit on main: the rewrite was lost")
 	}
+	wantStamped(t, sha)
 	if again, _, err := replaceB1(pin); err != nil || again != "" {
 		t.Errorf("re-run = (%q, %v), want (\"\", nil): already integrated", again, err)
 	}
@@ -620,12 +645,11 @@ func TestIntegrateReplacePublishesADropOnlyRewrite(t *testing.T) {
 	mustGit(t, "reset", "--hard", pin+"^")
 	head := mustGit(t, "rev-parse", "HEAD")
 
-	if sha, _, err := replaceB1(pin); err != nil || sha != head {
-		t.Fatalf("IntegrateReplace = (%q, %v), want the dropped-to %s", sha, err, head)
+	sha, _, err := replaceB1(pin)
+	if err != nil || sha == "" || sha == head {
+		t.Fatalf("IntegrateReplace = (%q, %v), want the dropped-to %s stamped", sha, err, head)
 	}
-	if tip := mustGit(t, "rev-parse", integCP); tip != head {
-		t.Errorf("container tip %s, want %s", tip, head)
-	}
+	wantStamped(t, sha)
 	if again, _, err := replaceB1(pin); err != nil || again != "" {
 		t.Errorf("re-run = (%q, %v), want (\"\", nil): already integrated", again, err)
 	}
@@ -681,8 +705,64 @@ func TestEffortCutAfterAReplaceStartsAtTheContainer(t *testing.T) {
 	t.Chdir(wt)
 	commitFile(t, "more.txt", "more\n")
 	head := mustGit(t, "rev-parse", "HEAD")
-	if sha, _, err := IntegrateReplace(integCP, pin); err != nil || sha != head {
-		t.Fatalf("IntegrateReplace on the recut = (%q, %v), want %s", sha, err, head)
+	sha, _, err := IntegrateReplace(integCP, pin, replaceTrailer)
+	if err != nil || sha == "" || sha == head {
+		t.Fatalf("IntegrateReplace on the recut = (%q, %v), want %s stamped", sha, err, head)
+	}
+	if msg := mustGit(t, "log", "-1", "--format=%B", integCP); !slices.Contains(strings.Split(msg, "\n"), replaceTrailer) {
+		t.Errorf("container tip message %q lacks the trailer line", msg)
+	}
+}
+
+// An effort HEAD already carrying the trailer as a whole line is published as is.
+func TestIntegrateReplaceLeavesAnAlreadyStampedHeadAlone(t *testing.T) {
+	pin := replaceRepo(t)
+	mustGit(t, "commit", "--amend", "--no-edit", "--allow-empty", "--trailer", replaceTrailer)
+	head := mustGit(t, "rev-parse", "HEAD")
+
+	sha, _, err := replaceB1(pin)
+	if err != nil || sha != head {
+		t.Fatalf("IntegrateReplace = (%q, %v), want the unamended %s", sha, err, head)
+	}
+	wantStamped(t, sha)
+}
+
+// The stamp is message-only: a file staged but not committed in the effort tree
+// is neither published nor unstaged.
+func TestIntegrateReplaceStampLeavesStagedWorkOut(t *testing.T) {
+	pin := replaceRepo(t)
+	head := mustGit(t, "rev-parse", "HEAD")
+	if err := os.WriteFile("stray.txt", []byte("stray\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, "add", "stray.txt")
+
+	sha, _, err := replaceB1(pin)
+	if err != nil || sha == "" || sha == head {
+		t.Fatalf("IntegrateReplace = (%q, %v), want %s stamped", sha, err, head)
+	}
+	if mustGit(t, "rev-parse", sha+"^{tree}") != mustGit(t, "rev-parse", head+"^{tree}") {
+		t.Errorf("published tree differs from the pre-stamp HEAD's: staged work leaked")
+	}
+	if out := mustGit(t, "diff", "--cached", "--name-only"); out != "stray.txt" {
+		t.Errorf("staged files after integrate = %q, want stray.txt still staged", out)
+	}
+}
+
+// Nothing ahead of the container publishes nothing and amends nothing.
+func TestIntegrateReplaceNothingAheadStampsNothing(t *testing.T) {
+	pin := replaceRepo(t)
+	mustGit(t, "checkout", "-B", EffortBranch("b1"), pin)
+	head := mustGit(t, "rev-parse", "HEAD")
+
+	if sha, _, err := replaceB1(pin); err != nil || sha != "" {
+		t.Fatalf("IntegrateReplace = (%q, %v), want (\"\", nil)", sha, err)
+	}
+	if got := mustGit(t, "rev-parse", "HEAD"); got != head {
+		t.Errorf("HEAD amended %s → %s with nothing ahead", head, got)
+	}
+	if n, err := CommitsByTrailer("main", integCP, replaceTrailer); err != nil || n != 0 {
+		t.Errorf("CommitsByTrailer = (%d, %v), want 0", n, err)
 	}
 }
 
@@ -1215,5 +1295,29 @@ func TestNoopIntegrateMovesTheCutRefAndKeepsTheEffort(t *testing.T) {
 	}
 	if tip := mustGit(t, "rev-parse", "refs/heads/"+EffortBranch("b1")); tip != head {
 		t.Errorf("effort tip %s, want %s", tip, head)
+	}
+}
+
+func TestRenameBranchMovesAnEffortBranchAndItsCutRef(t *testing.T) {
+	_, root, wt := cutRepoAt(t)
+	t.Chdir(root)
+	mustGit(t, "worktree", "remove", "--force", wt)
+	cut, _ := run("rev-parse", cutRefPrefix+"b1")
+	moved, err := Repo("").RenameBranch(EffortBranch("b1"), EffortBranch("b2"))
+	if err != nil || !moved {
+		t.Fatalf("RenameBranch = (%v, %v)", moved, err)
+	}
+	if Repo("").HasBranch(EffortBranch("b1")) || !Repo("").HasBranch(EffortBranch("b2")) {
+		t.Error("the branch did not move")
+	}
+	if got, _ := run("rev-parse", cutRefPrefix+"b2"); got != cut {
+		t.Errorf("cut ref b2 = %q, want %q", got, cut)
+	}
+	if _, err := run("rev-parse", "--verify", "--quiet", cutRefPrefix+"b1"); err == nil {
+		t.Error("the old cut ref stayed")
+	}
+	// A second run finds the old name gone: nothing to do, no error.
+	if moved, err := (Repo("")).RenameBranch(EffortBranch("b1"), EffortBranch("b2")); err != nil || moved {
+		t.Errorf("rerun = (%v, %v), want (false, nil)", moved, err)
 	}
 }

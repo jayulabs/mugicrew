@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
@@ -202,4 +203,14 @@ func TestReconcileSignalFetchesTheNestedRepo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Spec D8, the Signal accept site: the Chart it spawns is stamped before its cut.
+func TestReconcileSignalCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		stubSignalSeams(t)
+		pin()
+		swap(t, &cutBranch, cut)
+		return reconcileSignal(openSignal(), "")
+	})
 }

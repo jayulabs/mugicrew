@@ -128,3 +128,10 @@ func TestResultOfFlushedCallAddsNoBlankLine(t *testing.T) {
 func bodyOf(its ...claudecode.Item) []string {
 	return body(its, Opts{Width: 40, Color: true, Wrap: true})
 }
+
+func TestDecisionShowsAsHumanVoice(t *testing.T) {
+	out := strings.Join(bodyOf(claudecode.Item{Kind: "decision", TS: at(0), Text: "approved"}), "\n")
+	if !strings.Contains(out, "▍dialog approved") {
+		t.Errorf("decision not shown as the human's voice:\n%s", out)
+	}
+}

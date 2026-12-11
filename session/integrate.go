@@ -39,7 +39,7 @@ const (
 // Integrate is mugicrew integrate for bead b, run in its effort tree (Spec
 // D3, ADR 0102 §3, ADR 0104 §1/§2/§9): it squashes the effort onto the
 // container route names (replace mode, a replace-CAS at its pinned Tip, for a
-// conflict or chart-conflict) and returns the exit code, 0 integrated or nothing
+// conflict, chart-conflict or Base-pinned Critique) and returns the exit code, 0 integrated or nothing
 // ahead, 2 a conflict (rebase, held), 3 the container already landed, 4 no cut
 // point survived a rewrite, 5 a replace refused off its pinned tip, 1 transient.
 // A 0 lifts paused:integrate-conflict. It never closes b.
@@ -80,7 +80,7 @@ func IntegrateIn(c Child, b bd.Bead, by eventlog.IntegrateBy, w io.Writer) int {
 				return ExitTransient
 			}
 		}
-		sha, retries, err = integrateReplace(c.Repo, d.Container, d.Tip)
+		sha, retries, err = integrateReplace(c.Repo, d.Container, d.Tip, git.TrailerFor(string(b.Kind), b.ID))
 	} else {
 		sha, retries, err = integrateGit(c.Repo, d.Container, b.ID, git.IntegrateSubject(string(b.Kind), b.ID, b.Title, subjectContext(b)), git.TrailerFor(string(b.Kind), b.ID))
 	}

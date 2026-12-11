@@ -66,8 +66,19 @@
   inside a Checkpoint.
   - _Owner:_ Franky
   - _Structure:_ leaf
-  - _Operations:_ Franky executes → close. May raise a `critique` (offshoot
-    defect) or a `pivot` (Spec proven wrong).
+  - _Operations:_ Franky executes → close `built`. May raise a `critique` (offshoot
+    defect) or a `pivot` (Spec proven wrong). A Build Franky cannot build stays open
+    and paused (`paused:not-built` or `paused:behind-mainline`) and does not close.
+  - _Close reasons:_ `built` (Franky's build session, after integrate);
+    `pivoted: <pivot ids>` (Franky's build session, when it raises its own pivot); the two pivot
+    obsoletions, `obsolete: Spec <old> superseded by <new> (pivot <p> confirmed)` and
+    `obsolete: Spec <old> escalated to Chart <new> (pivot <p> escalated)` (the human
+    confirming or escalating the pivot); `obsolete: container landed; carried by <signal>`
+    (the dispatch backstop, when its Checkpoint already landed and integrate is
+    refused); `withdrawn` (the human, `mugicrew withdraw <build>`);
+    `cancelled: <initiative>` (the human cancelling the Initiative sweeps
+    its member tree); and `obsolete: <id> of <parent> was retired` (a Draft whose
+    creating effort's bead was swept, closed by the dispatch tail).
   - _Notes:_ —
 - **Carry** — when a Signal, Chart or Spec closes in **succession**, the beads it
   _orders_ (blocks) become ordered by its successor, so a dependent waits for

@@ -872,6 +872,26 @@ func (f *Fake) Supersede(id, with string) error {
 	return nil
 }
 
+// Undefer opens each deferred id; an id not deferred is untouched, an unknown id fails.
+func (f *Fake) Undefer(ids []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("Undefer", ids...); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, ok := f.beads[id]; !ok {
+			return notFound(id)
+		}
+	}
+	for _, id := range ids {
+		if b := f.beads[id]; b.Status == "deferred" {
+			b.Status = "open"
+		}
+	}
+	return nil
+}
+
 // RemoveLabel drops label from every id; an id lacking it is untouched, an unknown id fails.
 func (f *Fake) RemoveLabel(ids []string, label string) error {
 	f.mu.Lock()
@@ -906,13 +926,34 @@ func (f *Fake) Unclaim(id string, g bd.IfAssignee) error {
 	case g == "":
 		return fmt.Errorf("bd unclaim %s: an empty --if-assignee guard", id)
 	case b.Status == "closed":
-		return fmt.Errorf("cannot unclaim closed issue %s", id)
+		return guardRefused(fmt.Errorf("cannot unclaim closed issue %s", id))
 	case b.Assignee != string(g):
-		return fmt.Errorf("assignee mismatch: %s is held by %q, expected %q", id, b.Assignee, g)
+		return guardRefused(fmt.Errorf("assignee mismatch: %s is held by %q, expected %q", id, b.Assignee, g))
 	case b.Status != "open" && b.Status != "in_progress":
-		return fmt.Errorf("failed to unclaim issue %s: no matching row", id)
+		return guardRefused(fmt.Errorf("failed to unclaim issue %s: no matching row", id))
 	}
 	b.Status, b.Assignee = "open", ""
+	return nil
+}
+
+// Reassign hands an in_progress claim from the guarded holder to Actor, as bd update
+// --if-assignee --if-status --assignee does; every refusal writes nothing.
+func (f *Fake) Reassign(id string, from bd.IfAssignee, g bd.IfStatus) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter("Reassign", id); err != nil {
+		return err
+	}
+	b, ok := f.beads[id]
+	switch {
+	case !ok:
+		return noIssueMatching(id)
+	case b.Assignee != string(from):
+		return guardRefused(fmt.Errorf("assignee mismatch: %s is held by %q, expected %q", id, b.Assignee, from))
+	case b.Status != string(g):
+		return guardRefused(fmt.Errorf("status mismatch: %s has status %q, expected %q", id, b.Status, g))
+	}
+	b.Assignee = Actor
 	return nil
 }
 
@@ -947,6 +988,13 @@ func (f *Fake) Batch(ops []bd.Op) error {
 			if o.Title != "" {
 				b.Title = o.Title
 			}
+		case "claim":
+			b, ok := f.beads[o.ID]
+			if !ok {
+				err = notFound(o.ID)
+				break
+			}
+			b.Status, b.Assignee = "in_progress", Actor
 		case "close":
 			err = f.closeIDs([]string{o.ID}, o.Why)
 		default:
@@ -1045,6 +1093,8 @@ func applyField(b *bd.Bead, fl bd.Field, v string) error {
 		b.Description = v
 	case bd.TitleField:
 		b.Title = v
+	case bd.Notes:
+		b.Notes = v
 	case bd.ParentField:
 		b.Parent = v
 	case bd.Priority:
@@ -1151,3 +1201,6 @@ func sortedKeys(m map[string]*bd.Bead) []string {
 	slices.Sort(ks)
 	return ks
 }
+
+// guardRefused wraps a refusal the way the real CLI's classifyGuard does.
+func guardRefused(err error) error { return fmt.Errorf("%w: %w", bd.ErrGuardRefused, err) }

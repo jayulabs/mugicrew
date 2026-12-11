@@ -231,9 +231,11 @@ func reconcileCheckpoint(cp bd.Bead) error {
 		if foreign := (*git.ForeignLanding)(nil); errors.As(err, &foreign) {
 			return bd.HoldForeign(cp, foreign) // the hold exists even with no Landing (ADR 0187 §3)
 		}
-		return err
+		return holdGraphUnread(writeUnclosedSharedMarker, cp, "checkpoint.graph_unread", err, nil)
 	} else if landed {
 		return closeLanded(cp, checkpointBranch(cp.ID), sha)
+	} else {
+		_ = holdGraphUnread(writeUnclosedSharedMarker, cp, "checkpoint.graph_unread", nil, nil) // the read succeeded: drop the line
 	}
 	approval, err := checkpointApproval(cp)
 	if err != nil {
@@ -411,6 +413,9 @@ func reconcileLanding(l bd.Bead) error {
 	if err, handled := holdNoAnswer(l, err, nested); handled {
 		return err
 	}
+	if herr := holdGraphUnread(writeUnclosedSharedMarker, l, "land.graph_unread", err, nested); herr == nil && errors.Is(err, git.ErrGraphRootUnread) {
+		return nil
+	}
 	return holdRateLimitedWith(writeUnclosedSharedMarker, l, "land.rate_limited", err, nested)
 }
 
@@ -494,6 +499,11 @@ func holdRateLimitedWith(write func(bd.Bead, func(string) string), b bd.Bead, ev
 	slog.Warn(event, append(attrs, nested...)...)
 	write(b, func(body string) string { return setBodyLine(body, rateLimitedPrefix, rateLimitedLine) })
 	return nil
+}
+
+// holdGraphUnread is bd.HoldGraphUnread on b's event attrs and the nested ones.
+func holdGraphUnread(write func(bd.Bead, func(string) string), b bd.Bead, event string, err error, nested []any) error {
+	return bd.HoldGraphUnread(write, b, event, err, append(eventlog.BeadAttrs(b), nested...))
 }
 
 // The dedup markers: body lines of the bead an event names, so "logged once" holds across
@@ -671,7 +681,7 @@ func reconcileLandingOnce(l bd.Bead) (nested []any, _ error) {
 		}
 		return nested, nil
 	}
-	if !errors.Is(err, forge.ErrRateLimited) { // held once by reconcileLanding, not an error per tick (FR 35)
+	if !errors.Is(err, forge.ErrRateLimited) && !errors.Is(err, git.ErrGraphRootUnread) { // held once by reconcileLanding, not an error per tick (FR 35)
 		eventlog.RecordLand(l, branch, sha, err, lg.attrs...)
 	}
 	return nested, landed(l, cp, sha, err, lg)
@@ -1566,7 +1576,9 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 		composed, base, composedPin, err := lg.compose(branch, trailer, packet, subject)
 		lastBase, lastComposed = base, composed
 		if err != nil {
-			eventlog.RecordLand(l, branch, "", err, lg.attrs...)
+			if !errors.Is(err, git.ErrGraphRootUnread) { // held once by reconcileLanding
+				eventlog.RecordLand(l, branch, "", err, lg.attrs...)
+			}
 			return landed(l, cp, "", err, lg)
 		}
 		if composedPin != pin { // the container advanced past what Review and Approval saw (FR6, FR9)
@@ -1628,7 +1640,9 @@ func gatedLand(l, cp bd.Bead, branch, trailer, pin, packet, subject string, lg l
 			eventlog.RecordLand(l, branch, "", err, lg.attrs...)
 			return holdPushRefused(l, cp, refused)
 		}
-		eventlog.RecordLand(l, branch, sha, err, lg.attrs...)
+		if !errors.Is(err, git.ErrGraphRootUnread) { // held once by reconcileLanding
+			eventlog.RecordLand(l, branch, sha, err, lg.attrs...)
+		}
 		return landed(l, cp, sha, err, lg)
 	}
 	eventlog.RecordGate("gate.pending", l, pin, lastBase, lastComposed, maxGateAttempts)
@@ -1903,6 +1917,9 @@ func reconcileRollback(rb bd.Bead) error {
 	var refused *git.PushRefused
 	if errors.As(err, &refused) {
 		return filePushRefusedHold(rb, "", claim, refused) // held, not failed: the Errand's close retries
+	}
+	if herr := holdGraphUnread(func(b bd.Bead, edit func(string) string) { writeMarker(b, claim, edit) }, rb, "revert.graph_unread", err, nested); herr == nil && errors.Is(err, git.ErrGraphRootUnread) {
+		return nil
 	}
 	return holdRateLimited(rb, bd.UnderClaim(rb.ID), "revert.rate_limited", err, nested)
 }
@@ -2434,7 +2451,7 @@ func handOff(rb, rolledBack bd.Bead, squash, revert string, conflict *git.Revert
 	if conflict != nil {
 		base, body = conflict.Base, fixForwardBody(rb.Description, squash, conflict.Paths)
 	}
-	if _, err := cutBranch(branch, base); err != nil {
+	if _, err := contexts.CutStamped(dec, cp, "", branch, base, cutBranch); err != nil {
 		return cp, err
 	}
 	if conflict == nil {

@@ -25,6 +25,7 @@ import (
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/looplock"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/selfexe"
 	"jayulabs.org/mugicrew/session"
 )
@@ -151,7 +152,7 @@ func (m Model) tabAt(i int) component {
 func (m Model) gateData() graphData {
 	return graphData{
 		beads: m.beads, idx: m.idx, live: m.live, orphans: m.orphans, sessions: m.sessions, sessErr: m.sessErr, efforts: m.efforts, cpTips: m.cpTips, frontier: m.frontier, landed: m.landed, blockLanded: m.blockLanded, contains: m.contains, strandCommits: m.strandCommits, ancestors: m.ancestors, behind: m.behind, prioFlash: m.prioFlash, landEv: m.landEv, launching: m.launching, launched: m.launched,
-		pending: m.pending, crew: m.crew, comments: m.comments, rollups: m.rollups, extRef: m.initiatives.ExternalRef, landName: m.landName, landErr: m.landErr, w: m.w, h: m.h - chromeH,
+		pending: m.pending, crew: m.crew, comments: m.comments, rollups: m.rollups, extRef: m.initiatives.ExternalRef, landName: m.landName, landErr: m.landErr, syncRemote: m.syncRemote, device: m.device, peers: m.peers, landHold: m.landHold, syncHold: m.syncStatus().HoldReason(), w: m.w, h: m.h - chromeH,
 	}
 }
 
@@ -249,11 +250,15 @@ type Model struct {
 	jiraSet    bool   // the [jira] site was set when the slow tier last loaded
 	landName   string // land_strategy as the slow tier last read it; landErr when it was unusable
 	landErr    error
-	surgerySet bool   // some Surgery target existed then
-	ref        bool   // the ? key reference is open
-	refOff     int    // its first visible line (Spec mc-bruk D7)
-	prefix2    string // the nested tmux prefix ? read on opening; "" shows no line
-	focus             // the Initiative focus drilldown over the active tab (ADR 0173); id "" is off
+	syncRemote bool                           // the graph has a sync remote, as the last load read it
+	device     string                         // this Device's name, read with it
+	peers      map[string]peerliveness.Record // the Liveness records, read with it
+	landHold   string                         // the land hold's reason, read with it
+	surgerySet bool                           // some Surgery target existed then
+	ref        bool                           // the ? key reference is open
+	refOff     int                            // its first visible line (Spec mc-bruk D7)
+	prefix2    string                         // the nested tmux prefix ? read on opening; "" shows no line
+	focus                                     // the Initiative focus drilldown over the active tab (ADR 0173); id "" is off
 	w, h       int
 	click      lastClick // the last left press a double-click pairs against
 	hover      hover     // what the pointer rests on (mouse mode)
@@ -275,10 +280,14 @@ type Model struct {
 	spinning    bool                     // a spinner frame chain is in flight; at most one runs
 	spinFrame   int                      // the loading indicator's current glyph
 	loading     bool                     // a tick's load is in flight; the next tick skips its load
+	tailAt      time.Time                // when the non-graph slow tail last ran
 	slowAt      time.Time                // when listAll last ran; zero until the first slow load
 	slowWant    bool                     // Graph entry landed on a load in flight: the next tick runs the slow tier
 	reqSeq      int                      // slowLoad requests made; a load clears a request's flags only if it began after the last
 	closed      []bd.Bead                // the last --all's closed lineage, the fast tier's cache (ADR 0197)
+	skel        *bd.Skeleton             // the last skeleton a slow read took: the age-out re-runs DefaultIDs over it (ADR 0497)
+	defSet      map[string]bool          // the default set as of the last load, the age-out's baseline
+	absent      map[string]bool          // claimed ids a by-id read did not find, not asked again until the slow read
 	demand      map[string]bool          // ids in closed that only a claim brought; evicted when unclaimed (ADR 0232)
 	logKindOf   map[string]contract.Kind // every bead's kind, read for the Logs f filter; nil until asked (ADR 0232)
 	logKindAt   time.Time                // when logKindOf was read: stale once a slow tier has loaded since
@@ -406,7 +415,7 @@ func (m *Model) rearmSpin() tea.Cmd {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.loadSlow(), m.loadLogs(), tick(), spinTick(), m.pollUsage(), m.checkRelease(), tmuxMouse(m.mouseOn))
+	return tea.Batch(m.loadSlow(), m.loadLogs(), tick(), spinTick(), m.pollUsage(), m.pollSync(), m.checkRelease(), tmuxMouse(m.mouseOn))
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

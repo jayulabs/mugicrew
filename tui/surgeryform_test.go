@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"slices"
@@ -249,6 +250,30 @@ func TestSurgeryFilesThroughTheTargetsSeam(t *testing.T) {
 	}
 }
 
+// A fresh filing whose publish fails is fully cleaned up: the form reopens with the error
+// and the typing kept, and nothing is left in the graph. A failing cleanup goes to the
+// status line naming the leftovers.
+func TestSurgeryFreshFailureRetriesOrNamesLeftovers(t *testing.T) {
+	m := fileModel(t, false)
+	graph(t).FailOn("Batch", "*", errors.New("boom"))
+	m = typeText(t, sgTo(t, m, "+"), "Fix")
+	m, cmd := send(t, m, enter())
+	m, _ = send(t, m, cmd())
+	if len(m.modals) != 1 || !strings.Contains(sgTop(m).sg.err, "boom") || sgTop(m).inputs[0].text != "Fix" || len(graph(t).CreatedByRun()) != 0 {
+		t.Errorf("modals %d, err %q, left %d; want the form back with the error and typing, nothing filed", len(m.modals), sgTop(m).sg.err, len(graph(t).CreatedByRun()))
+	}
+
+	m = fileModel(t, false)
+	graph(t).FailOn("Delete", "*", errors.New("no delete"))
+	m = typeText(t, sgTo(t, m, "+"), "Fix")
+	m, cmd = send(t, m, enter())
+	m, _ = send(t, m, cmd())
+	left := graph(t).CreatedByRun()
+	if s := statusOf(m); len(m.modals) != 0 || len(left) != 2 || !strings.Contains(s, "left behind") || !strings.Contains(s, left[0].ID) {
+		t.Errorf("status %q, modals %d, left %d", s, len(m.modals), len(left))
+	}
+}
+
 func TestSurgeryEnterRefusals(t *testing.T) {
 	m := fileModel(t, false)
 	m = typeText(t, sgTo(t, m, "land"), "Fix")
@@ -334,5 +359,91 @@ func TestSurgeryRefusesWhenListEmptiedUnderTheMenu(t *testing.T) {
 	}
 	if !strings.Contains(m.status, "no Surgery target") {
 		t.Errorf("status %q, want no Surgery target", m.status)
+	}
+}
+
+// ctxModel is fileModel over a Workspace that declares contexts.
+func ctxModel(t *testing.T, names ...string) Model {
+	t.Helper()
+	inMainlineRepo(t)
+	stubActions(t)
+	m := sgModel(t, false)
+	m.ctxNames = names
+	m = pressN(t, m, "u")
+	m.crew = map[string]contract.Crewmate{"franky": fakeCrew{}}
+	return m
+}
+
+func sgCtxRow(m Model) bool { return strings.Contains(ansi.Strip(m.View()), "context:") }
+
+func sgCtxHint(m Model) bool { return strings.Contains(ansi.Strip(m.View()), "context") && strings.Contains(ansi.Strip(m.View()), "←/→") }
+
+func TestSurgeryContextRowOnlyForFreshRowsWithDeclaredContexts(t *testing.T) {
+	if m := ctxModel(t); sgCtxRow(m) || sgCtxHint(m) {
+		t.Error("no declared contexts: the form shows a context row or hint")
+	}
+	m := ctxModel(t, "api", "web")
+	for _, at := range []struct {
+		id    string
+		shown bool
+	}{{"+", true}, {"free", false}, {"iniA", true}, {"a1", false}} { // the pick only moves down
+		if m = sgTo(t, m, at.id); sgCtxRow(m) != at.shown || sgCtxHint(m) != at.shown {
+			t.Errorf("row %s: context row/hint shown %v/%v, want %v", at.id, sgCtxRow(m), sgCtxHint(m), at.shown)
+		}
+	}
+}
+
+func TestSurgeryContextCyclesFromNone(t *testing.T) {
+	m := sgTo(t, ctxModel(t, "api", "web"), "+")
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	var seen []string
+	for range 4 {
+		seen = append(seen, sgTop(m).sg.pick())
+		m = press(t, m, tea.KeyMsg{Type: tea.KeyRight})
+	}
+	if want := []string{"", "api", "web", ""}; !slices.Equal(seen, want) {
+		t.Errorf("right cycles %q, want %q", seen, want)
+	}
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyLeft}) // from api to none
+	if m = press(t, m, tea.KeyMsg{Type: tea.KeyLeft}); sgTop(m).sg.pick() != "web" {
+		t.Errorf("left from none picked %q", sgTop(m).sg.pick())
+	}
+}
+
+func TestSurgerySubmitPassesTheContextPick(t *testing.T) {
+	for _, c := range []struct{ at, want string }{{"+", "context:web"}, {"free", ""}} {
+		m := sgTo(t, ctxModel(t, "api", "web"), "+")
+		m = press(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		m = press(t, press(t, m, tea.KeyMsg{Type: tea.KeyRight}), tea.KeyMsg{Type: tea.KeyRight})
+		m = press(t, sgTo(t, m, c.at), tea.KeyMsg{Type: tea.KeyTab})
+		m = typeText(t, m, "Fix") // a join row ignores the pick
+		m, cmd := send(t, m, enter())
+		m, _ = send(t, m, cmd())
+		sgs := filedOf(t, contract.KindSurgery)
+		if len(sgs) != 1 {
+			t.Fatalf("%s: filed %+v", c.at, sgs)
+		}
+		got := ""
+		for _, cp := range filedOf(t, contract.KindCheckpoint) {
+			if slices.Contains(cp.Labels, "context:web") {
+				got = "context:web"
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: Checkpoint carries %q, want %q", c.at, got, c.want)
+		}
+	}
+}
+
+func TestSurgeryFailureReopensWithTitleAndContext(t *testing.T) {
+	m := sgTo(t, ctxModel(t, "api", "web"), "+")
+	m = press(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	m = press(t, press(t, m, tea.KeyMsg{Type: tea.KeyRight}), tea.KeyMsg{Type: tea.KeyTab})
+	m = typeText(t, m, "Fix")
+	graph(t).FailOn("Batch", "*", errors.New("boom"))
+	m, cmd := send(t, m, enter())
+	m, _ = send(t, m, cmd())
+	if len(m.modals) != 1 || sgTop(m).inputs[0].text != "Fix" || sgTop(m).sg.pick() != "api" {
+		t.Errorf("modals %d, title %q, pick %q; want the form back with Fix and api", len(m.modals), sgTop(m).inputs[0].text, sgTop(m).sg.pick())
 	}
 }

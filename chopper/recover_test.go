@@ -861,7 +861,7 @@ func TestJudgeApprovalFollowsAutoApprove(t *testing.T) {
 	ap := bd.Bead{ID: "mc-a", Kind: contract.KindApproval, Parent: "mc-cp", Status: "in_progress", Labels: []string{"paused:abandoned"}}
 	marked := ap
 	marked.Labels = []string{"paused:abandoned", registry.AutoApproveFailedLabel}
-	registry.SetAutoApprove(true)
+	registry.SetApprovalModes(map[string]registry.Mode{ap.ID: registry.AFK})
 	t.Cleanup(registry.ResetModeSnapshots)
 
 	if _, err := Judge(Holder{Bead: ap, Placement: route.RepoRoot, Held: true}); err == nil || !strings.Contains(err.Error(), "held by its dispatcher") {
@@ -918,5 +918,51 @@ func TestRecoverDeletesDraftsOfAnUnclaimedAbandonedBead(t *testing.T) {
 	}
 	if b := w.now(); b.Status != "open" || len(bd.PausedCauses(b)) != 0 {
 		t.Errorf("bead %+v, want open and unpaused", b)
+	}
+}
+
+// A claim held by another bd actor is refused before any write, for an AFK and a HITL bead alike,
+// by Recover and by Assess (ADR 0240 §2, §4).
+func TestRecoverRefusesAnotherActorsClaim(t *testing.T) {
+	for name, mk := range map[string]func() bd.Bead{"afk": stranded, "hitl": hitl} {
+		t.Run(name, func(t *testing.T) {
+			evs := eventlogtest.Capture(t)
+			w := &world{bead: mk(), tree: "/tmp/mugicrew-wt-1/wt", drafts: []string{"mc-d1"}}
+			w.bead.Assignee = "other@elsewhere"
+			stub(t, w)
+			want := "mc-a is claimed by other@elsewhere — not yours to recover; bd unclaim mc-a --force once other@elsewhere is gone"
+			_, err := Recover("mc-a", Opts{})
+			var rf *Refused
+			if !errors.As(err, &rf) || rf.Reason != want || rf.Verdict != "" {
+				t.Errorf("Recover err = %v, want a Refused %q with no verdict", err, want)
+			}
+			if len(w.calls) != 0 || len(w.writes()) != 0 {
+				t.Errorf("calls %q writes %q, want none", w.calls, w.writes())
+			}
+			if names := eventlogtest.Names(*evs); !slices.Equal(names, []string{"recover.refused"}) {
+				t.Errorf("events = %v, want one recover.refused", names)
+			}
+			_, v, err := Assess("mc-a", Opts{})
+			if !errors.As(err, &rf) || rf.Reason != want || v != "" {
+				t.Errorf("Assess = %q, %v, want the same Refused", v, err)
+			}
+			if len(w.writes()) != 0 {
+				t.Errorf("Assess wrote %q", w.writes())
+			}
+		})
+	}
+}
+
+// With nothing to recover, another actor's assignee changes nothing: no refusal, no event.
+func TestRecoverForeignAssigneeNothingToRecover(t *testing.T) {
+	evs := eventlogtest.Capture(t)
+	w := &world{bead: bd.Bead{ID: "mc-a", Kind: contract.KindBuild, Parent: "mc-cp", Status: "open", Assignee: "other@elsewhere"}}
+	stub(t, w)
+	r, err := Recover("mc-a", Opts{})
+	if err != nil || r.Verdict != "" || len(w.writes()) != 0 || len(*evs) != 0 {
+		t.Errorf("Recover = %+v, %v; writes %q events %v, want nothing", r, err, w.writes(), *evs)
+	}
+	if _, v, err := Assess("mc-a", Opts{}); err != nil || v != "" {
+		t.Errorf("Assess = %q, %v, want nothing", v, err)
 	}
 }

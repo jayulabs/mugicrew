@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -21,6 +22,27 @@ import (
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/loop"
 )
+
+// Every Logs scan descends from stopScansCtx; stopScans cancels them and waits for
+// their goroutines, so none outlives its test to race a later one's global writes.
+var stopScansCtx, stopScansCancel = context.WithCancel(context.Background())
+
+func init() { scanParent = func() context.Context { return stopScansCtx } }
+
+func stopScans() {
+	stopScansCancel()
+	scans.Wait()
+	stopScansCtx, stopScansCancel = context.WithCancel(context.Background())
+}
+
+// pinLocal sets time.Local for the test with no scan goroutine alive to race the write.
+func pinLocal(t *testing.T, loc *time.Location) {
+	t.Helper()
+	stopScans()
+	prev := time.Local
+	time.Local = loc
+	t.Cleanup(func() { stopScans(); time.Local = prev })
+}
 
 func send(t *testing.T, m Model, msg tea.Msg) (Model, tea.Cmd) {
 	t.Helper()
@@ -59,6 +81,7 @@ func runeKey(k string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes:
 func sized(t *testing.T, w, h int) Model {
 	t.Helper()
 	t.Cleanup(loop.StubTrees(nil)) // Orphans reads no ambient repo
+	t.Cleanup(stopScans)
 	m, _ := send(t, New(nil, nil), tea.WindowSizeMsg{Width: w, Height: h})
 	m.loading = false // idle: Init's startup load has landed
 	return m
@@ -459,6 +482,33 @@ func TestViewRunsNoSubprocess(t *testing.T) {
 		if got, _ := os.ReadFile(log); len(got) > 0 {
 			t.Fatalf("View on %s started subprocesses:\n%s", tabNames[i], got)
 		}
+	}
+}
+
+// On a synced graph with a land hold View reads the snapshot only (ADR 0101 §1): the
+// sync-remote probe is a SQL read and must never run, and no subprocess starts, with the
+// run-now preview and the sync mark in the frame.
+func TestViewReadsSyncAndLandHoldFromTheSnapshot(t *testing.T) {
+	log := fakeTools(t)
+	m := sized(t, 160, 40)
+	const hold = "main lacks a land the graph records: git pull"
+	m, _ = send(t, m, loadedMsg{beads: stubBeads(), syncRemote: true, device: "here", landHold: hold})
+	m = foldBackup(t, m, syncFailed(1, "conflict", "edit", "a", 0, ""))
+	old := bd.SyncRemote
+	t.Cleanup(func() { bd.SyncRemote = old })
+	bd.SyncRemote = func() bool { t.Error("View probed the sync remote"); return true }
+	if got := m.gateData().branchInputs(loop.Inputs{}); got.LandHold != hold || got.SyncHold == "" || got.Device != "here" {
+		t.Errorf("inputs %+v", got)
+	}
+	for i := range tabNames {
+		m, _ = send(t, m, runeKey(tabDefs[i].key))
+		m.View()
+		for _, b := range m.beads {
+			m.gateData().branchWhy(&b)
+		}
+	}
+	if got, _ := os.ReadFile(log); len(got) > 0 {
+		t.Fatalf("View started subprocesses:\n%s", got)
 	}
 }
 

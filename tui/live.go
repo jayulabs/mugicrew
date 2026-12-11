@@ -6,13 +6,16 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -21,6 +24,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bddirect"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/contexts"
@@ -28,49 +32,61 @@ import (
 	"jayulabs.org/mugicrew/dispatch"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
 	"jayulabs.org/mugicrew/liveness"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/selfexe"
 	"jayulabs.org/mugicrew/session"
+	"jayulabs.org/mugicrew/worklog"
 )
 
 // refreshInterval is the periodic refresh cadence (3 s): light with bd shell-out.
 const refreshInterval = 3 * time.Second
 
-// slowInterval is the closed-lineage cadence (ADR 0197): `bd list --all` re-reads at
-// most this often by elapsed time, besides startup, the Graph tab, F5 and a drop-out.
+// slowInterval is the closed-lineage cadence of the bd fallback (ADR 0197): with the direct path
+// down or absent, `bd list --all` re-reads at most this often by elapsed time, besides startup,
+// the Graph tab, F5 and a drop-out. On the direct path it is no cadence at all: a slow read runs
+// after a probe change, at most once per bddirect.SlowSpacing (ADR 0497).
 const slowInterval = 30 * time.Second
 
 // The seams, vars so tests run without a live bd, tmux, git or loop.
 var (
 	execCommand   = exec.Command
-	stampModes    = loop.StampModeSnapshots
+	stampModes    = loop.StampModeSnapshots // takes the refreshed bead slice
 	readSessions  = session.Sessions
 	recordClient  = session.RecordClient
 	setBars       = session.SetBars
 	probeLiveness = liveness.Alive
 	readOrphans   = loop.Orphans
+	reads         = bd.BdReader() // every polling graph read: the seam, bd-backed (Spec mc-f1ym4 D4)
 	readRefs      = bd.RefsAcross
-	readLanded    = func(trailers []string) (map[string]string, error) {
+	// readLandHold is the land hold's reason; a test replaces it so none reads the machine's land-pending file.
+	readLandHold = graphsync.LandHold
+	readLanded   = func(trailers []string) (map[string]string, error) {
 		return git.LandedAcross(trailers, cfglayer.Repos("."))
 	}
-	readContains  = func(cp bd.Bead, tip, sha string) (bool, error) { return contexts.RepoOf(cp).Contains(tip, sha) }
-	switchSession = session.SwitchTo
-	watchRun      = session.Watch
-	newestLog     = eventlog.ReadNewest
-	olderLog      = eventlog.ReadOlder
-	tailLog       = eventlog.ReadFrom
-	startSession  = session.Start
-	resumeSession = session.Resume
-	dropSession   = session.Drop
-	dropDrafts    = session.DropDrafts
-	finishSession = session.Finish
-	dropOrphan    = session.DropOrphan
-	treeDirty     = git.Dirty
-	abortEffort   = dispatch.Abort
-	assessRecover = chopper.Assess
-	recoverBead   = chopper.Recover
+	readContains    = func(cp bd.Bead, tip, sha string) (bool, error) { return contexts.RepoOf(cp).Contains(tip, sha) }
+	switchSession   = session.SwitchTo
+	watchRun        = session.Watch
+	newestLog       = eventlog.ReadNewest
+	olderLog        = eventlog.ReadOlder
+	tailLog         = eventlog.ReadFrom
+	startSession    = session.Start
+	resumeSession   = session.Resume
+	dropSession     = session.Drop
+	dropDrafts      = session.DropDrafts
+	finishSession   = session.Finish
+	dropOrphan      = session.DropOrphan
+	treeDirty       = git.Dirty
+	abortEffort     = dispatch.Abort
+	assessRecover   = chopper.Assess
+	recoverBead     = chopper.Recover
+	assessRelease   = chopper.AssessRelease
+	releaseAssessed = chopper.ReleaseAssessed
+	handoverClaim   = chopper.HandoverClaim
+	readPeers       = peerliveness.Read
 	// run-now (enter): the same entry points the loop calls (FR59).
 	claimBead    = dispatch.Claim
 	newPressView = loop.NewLiveView // the press's live View, built once per press
@@ -112,10 +128,13 @@ type loadedMsg struct {
 	closed        []bd.Bead       // the closed lineage this load used: the next load's cache
 	demand        map[string]bool // the ids in closed that only a claim brought (ADR 0232)
 	gone          []string        // on-demand ids the by-id read did not return: bd deleted them
+	skel          *bd.Skeleton    // the skeleton this load read, nil when it read none (ADR 0497: age-out re-runs DefaultIDs over it)
+	def           map[string]bool // the default set as of this load's clock; the next load's age-out baseline
 	openIDs       map[string]bool
 	saves         int  // Model.recentSaves when the read began
 	req           int  // the model's slowLoad request count when this load began
 	listed        bool // the closed lineage was re-read (slow tier or a drop-out): ancestors is fresh
+	tail          bool // the non-graph slow tail ran (set with slowTier, or alone on its own 30 s cadence)
 	slowTier      bool // the slow tier ran: efforts, kinds, pool, auto-exit and commits are fresh
 	live          map[string]bool
 	sessions      map[string]session.Info
@@ -134,11 +153,18 @@ type loadedMsg struct {
 	pool          loop.Setting
 	autoExit      loop.AutoExit
 	initiatives   cfglayer.Initiatives
+	ctxNames      []string
 	approvals     loop.AutoApprove
+	approvalRules loop.ApprovalRules
 	mouse         loop.Mouse
+	worklog       worklog.Setting
 	theme         loop.Theme
 	landName      string // land_strategy, read with the slow tier
 	landErr       error
+	syncRemote    bool                           // bd.SyncRemote, read off the event loop: the probe is a SQL read
+	device        string                         // bd.DeviceName, read with it
+	peers         map[string]peerliveness.Record // peerliveness.Read, read with it; a failed read is none
+	landHold      string                         // graphsync.LandHold, read off the event loop: it runs git
 	kinds         kindProfiles
 	commits       []git.MainlineCommit // History's mainline read, newest first
 	histErr       error                // that read failed; the rest of the load stands
@@ -196,7 +222,7 @@ type writeDoneMsg struct {
 // digestNeedles prefilter the full-log scan: every digest event's raw line holds one
 // (slog JSON writes "msg":"…" with no spaces). A prefix needle ends before its tail.
 var digestNeedles = []string{`"msg":"session.ended"`, `"msg":"session.failed"`, `"msg":"hitl.exited"`, `"msg":"hitl.failed"`, `"msg":"hitl.continued"`, `"msg":"usage.read"`,
-	`"msg":"land.`, `"msg":"gate.`, `"msg":"effort.failed"`, `"msg":"effort.paused"`, `"msg":"backup.`}
+	`"msg":"land.`, `"msg":"gate.`, `"msg":"effort.failed"`, `"msg":"effort.paused"`, `"msg":"backup.`, `"msg":"sync.`}
 
 // inDigest reports whether ev is one the full-log readers (Stats, landEvents, the
 // finished-flash) need, so the shell holds only these in full (ADR 0231 §3).
@@ -205,7 +231,7 @@ func inDigest(ev eventlog.Event) bool {
 	case "session.ended", "session.failed", "hitl.exited", "hitl.failed", "hitl.continued", "usage.read", "effort.failed", "effort.paused":
 		return true
 	}
-	return strings.HasPrefix(ev.Msg, "land.") || strings.HasPrefix(ev.Msg, "gate.") || strings.HasPrefix(ev.Msg, "backup.")
+	return strings.HasPrefix(ev.Msg, "land.") || strings.HasPrefix(ev.Msg, "gate.") || strings.HasPrefix(ev.Msg, "backup.") || ev.Msg == "sync.done" || ev.Msg == "sync.failed"
 }
 
 // landEvents indexes the latest land.*, gate.*, effort.failed and effort.paused event
@@ -257,11 +283,112 @@ func (m *Model) slowLoad() tea.Cmd {
 	return m.loadSlow()
 }
 
-// slowDue reports whether the 30 s cadence has elapsed since the last slow load.
-func (m Model) slowDue() bool { return time.Since(m.slowAt) >= slowInterval }
+// slowDue reports whether a slow load is due: on the direct path (ADR 0497) when the probe
+// moved since the last slow read and 60 s have passed since it; in fallback, with no gate or an
+// embedded graph, when the 30 s bd cadence has elapsed since the last slow load.
+func (m Model) slowDue() bool {
+	if g := slowGate(); g != nil {
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		return g.SlowDue()
+	}
+	return time.Since(m.slowAt) >= slowInterval
+}
+
+// slowGate is the gate when the slow tier may read direct now, else nil: the bd path.
+func slowGate() *bddirect.Gate {
+	gateMu.Lock()
+	defer gateMu.Unlock()
+	if gate != nil && gate.Direct() {
+		return gate
+	}
+	return nil
+}
+
+// ageOut drops from closed the beads whose 24 h default window has passed since def was worked
+// out, on the TUI's own clock with no read (ADR 0497). A claimed bead stays. It returns the
+// kept beads and the default set as of now.
+func ageOut(closed []bd.Bead, sk *bd.Skeleton, def map[string]bool, claimed map[string]bool) ([]bd.Bead, map[string]bool) {
+	if sk == nil || len(def) == 0 {
+		return closed, def
+	}
+	cur := map[string]bool{}
+	for _, id := range bd.DefaultIDsAt(*sk, clock()) {
+		cur[id] = true
+	}
+	return slices.DeleteFunc(slices.Clone(closed), func(b bd.Bead) bool {
+		return def[b.ID] && !cur[b.ID] && !claimed[b.ID]
+	}), cur
+}
+
+// gate is the process's gated read cycle (Spec mc-f1ym4 D3), started on the first fast-tier
+// read; nil is today's ungated bd reads (a non-server graph, FR22). A var so a test installs one.
+var (
+	gate     *bddirect.Gate
+	gateOnce sync.Once
+	gateMu   sync.Mutex // loads run in command goroutines; a Gate has one driver at a time
+	// startGate is the path choice; a var so the suite, which fences bd, runs ungated.
+	startGate = func() *bddirect.Gate {
+		return bddirect.Start(os.Getenv("BEADS_DIR"), reads, bd.VersionOutput)
+	}
+)
+
+// readFast is the fast tier's graph read: OpenSet, and with a gate Ready worked out of the same
+// step 1 in memory (FR8), reading only when the probe moved or the 30 s floor is due. The TUI
+// never wakes defers (FR13): its gated path never runs bd ready. gated is false when the caller
+// must read Ready itself.
+func readFast() (open, ready []bd.Bead, gated bool, err error) {
+	gateMu.Lock()
+	gateOnce.Do(func() {
+		if gate == nil {
+			gate = startGate()
+		}
+	})
+	if gate == nil {
+		gateMu.Unlock()
+		open, err = reads.OpenSet()
+		return open, nil, false, err
+	}
+	defer gateMu.Unlock()
+	res, err := gate.Read(context.Background(), bddirect.OpenReady)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return res.Rows[bddirect.OpenSet], res.Rows[bddirect.Ready], true, nil
+}
+
+// gateSlow is the direct slow read (ADR 0497); ok is false when the bd path must read.
+func gateSlow(pick func(bd.Skeleton) []string) (bddirect.SlowCycle, bool) {
+	gateMu.Lock()
+	defer gateMu.Unlock()
+	if gate == nil {
+		return bddirect.SlowCycle{}, false
+	}
+	return gate.Slow(context.Background(), pick)
+}
+
+// listByID hydrates ids direct when the gate is direct, else through bd list --id.
+func listByID(ids []string) ([]bd.Bead, error) {
+	if got, ok := gateByIDs(ids); ok {
+		return got, nil
+	}
+	return reads.ListByID(ids)
+}
+
+// gateByIDs is the direct by-id hydrate; ok is false when the bd path must read.
+func gateByIDs(ids []string) ([]bd.Bead, bool) {
+	gateMu.Lock()
+	defer gateMu.Unlock()
+	if gate == nil {
+		return nil, false
+	}
+	return gate.ByIDs(context.Background(), ids)
+}
 
 func (m Model) loadTier(slow bool) tea.Cmd {
 	prev, cached, demand, req, saves := m.openIDs, m.closed, m.demand, m.reqSeq, m.recentSaves
+	skel, defSet, absent := m.skel, m.defSet, m.absent
+	tailAt := m.tailAt
 	claimsAll, held := m.claimsAllClosed(), m.demandClaims()
 	var watch []string // open matches of the active query: if one closes, the drop-out read fetches it for keepClosers
 	if w := m.searched.words; w != "" && m.tab == tabGraph {
@@ -273,64 +400,145 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 	}
 	return func() tea.Msg {
 		started := time.Now()
-		stampModes() // every refresh: isHITL reads only this snapshot (Spec D4)
-		open, err := bd.OpenSet()
+		open, ready, gated, err := readFast()
 		if err != nil {
 			return errMsg{err}
 		}
+		stampModes(open) // every refresh: isHITL reads only this snapshot (Spec D4)
 		openIDs := make(map[string]bool, len(open))
 		for _, b := range open {
 			openIDs[b.ID] = true
 		}
-		listed := slow         // listAll runs on the slow tier or a drop-out; only the slow tier reads the rest
-		for id := range prev { // a drop-out (closed or deleted) reads closed lineage now
-			listed = listed || !openIDs[id]
+		var dropped []string // open beads that left OpenSet: closed or deleted
+		for id := range prev {
+			if !openIDs[id] {
+				dropped = append(dropped, id)
+			}
 		}
-		recordClient()                      // refresh F6's client → TUI map; a failure only costs F6 its way back
-		sessions, sessErr := readSessions() // a failed read is an empty table, flagged by sessErr
+		slices.Sort(dropped)
+		tail := slow || time.Since(tailAt) >= slowInterval // the git and settings reads keep their own 30 s cadence, probe or no probe (FR30)
+		listed := slow || len(dropped) > 0                 // closed lineage is re-read on the slow tier or a drop-out; only the slow tier reads the rest
+		recordClient()                                     // refresh F6's client → TUI map; a failure only costs F6 its way back
+		sessions, sessErr := readSessions()                // a failed read is an empty table, flagged by sessErr
 		recents := loadRecents(recentsPath())
 		claimed := claimedIDs(recents, sessions)
 		maps.Copy(claimed, held)
+		if !claimsAll { // s any / s closed holds every closed bead, not a window (ADR 0232); defSet is kept for the way back
+			cached, defSet = ageOut(cached, skel, defSet, claimed)
+		}
 		src := cached
-		var extra []string // claimed beads neither open nor default, read by id
-		if listed {
+		direct := slowGate() != nil // the gate reads the slow tier direct this load (ADR 0497)
+		var extra []string          // claimed beads neither open nor default, read by id
+		var skRead *bd.Skeleton     // the skeleton this load read, for the age-out
+		var def map[string]bool     // the default set it worked out
+		localRead := false          // a direct by-id read stood in for the full one (FR16)
+		if direct && !slow {
+			// A bead a session or recent claims that the TUI does not hold, or an open bead that
+			// dropped out of OpenSet, is read at once by its id (ADR 0497): no wait for the slow read.
+			have := make(map[string]bool, len(cached))
+			for _, b := range cached {
+				have[b.ID] = true
+			}
+			var unheld []string
+			for id := range claimed {
+				if !openIDs[id] && !have[id] && !absent[id] && !slices.Contains(dropped, id) {
+					unheld = append(unheld, id)
+				}
+			}
+			slices.Sort(unheld)
+			if want := append(slices.Clone(dropped), unheld...); len(want) > 0 {
+				if got, ok := gateByIDs(want); ok {
+					localRead, listed, extra = true, true, unheld
+					fresh := map[string]bool{}
+					for _, b := range got {
+						fresh[b.ID] = true
+					}
+					src = append(slices.DeleteFunc(slices.Clone(cached), func(b bd.Bead) bool { return fresh[b.ID] }), got...)
+					demand = maps.Clone(demand)
+					if demand == nil {
+						demand = map[string]bool{}
+					}
+					for _, id := range unheld {
+						demand[id] = true
+					}
+				}
+			}
+		}
+		if listed && !localRead {
 			var need []string // ids to fetch: the default set plus claimed beads neither open nor default
-			def := map[string]bool{}
-			if claimsAll { // s any / s closed with no words: the one view that needs every closed bead
-				all, err := bd.ListAll()
-				if err != nil {
-					return errMsg{err}
-				}
-				src = all
-				for _, b := range all {
-					def[b.ID] = true
-				}
-			} else {
-				ids, err := bd.DefaultIDs()
-				if err != nil {
-					return errMsg{err}
-				}
-				need = slices.Clone(ids)
-				for _, id := range ids {
+			// choose adds to the default set's ids the claimed beads neither open nor default, and
+			// the open matches of the query that are neither.
+			choose := func(defIDs []string, fetchDef bool) []string {
+				def = make(map[string]bool, len(defIDs))
+				for _, id := range defIDs {
 					def[id] = true
 				}
-			}
-			for id := range claimed {
-				if !openIDs[id] && !def[id] {
-					extra = append(extra, id)
+				extra = nil
+				for id := range claimed {
+					if !openIDs[id] && !def[id] {
+						extra = append(extra, id)
+					}
 				}
-			}
-			slices.Sort(extra)
-			need = append(need, extra...)
-			for _, id := range watch {
-				if !openIDs[id] && !def[id] && !claimed[id] {
-					need = append(need, id)
+				slices.Sort(extra)
+				need = nil
+				if fetchDef {
+					need = slices.Clone(defIDs)
 				}
+				need = append(need, extra...)
+				for _, id := range watch {
+					if !openIDs[id] && !def[id] && !claimed[id] {
+						need = append(need, id)
+					}
+				}
+				return need
 			}
 			var got []bd.Bead
-			if len(need) > 0 {
+			read := false
+			if claimsAll { // s any / s closed with no words: the one view that needs every closed bead
+				// Direct, every bead the skeleton holds that is not open, in one snapshot: the gate
+				// stamps its slow state, so SlowDue spaces this read like any other (FR14).
+				everything := func(sk bd.Skeleton) []string {
+					var all []string
+					for _, b := range sk.Beads {
+						if !openIDs[b.ID] {
+							all = append(all, b.ID)
+						}
+					}
+					return append(all, choose(all, false)...)
+				}
+				if res, ok := gateSlow(everything); ok {
+					// defSet stays put: def here is every closed bead, not the default set the age-out
+					// compares against.
+					src, got, read = nil, res.Beads, true // wholesale: a delete drops out
+				} else {
+					all, err := reads.ListAll()
+					if err != nil {
+						return errMsg{err}
+					}
+					src = all
+					allIDs := make([]string, len(all))
+					for i, b := range all {
+						allIDs[i] = b.ID
+					}
+					choose(allIDs, false)
+				}
+			} else {
+				plan := func(sk bd.Skeleton) []string { return choose(bd.DefaultIDsAt(sk, clock()), true) }
+				if res, ok := gateSlow(plan); ok { // the skeleton and the beads, direct in one snapshot
+					got, read, skRead = res.Beads, true, &res.Skeleton
+				} else {
+					sk, err := reads.Skeleton()
+					if err != nil {
+						return errMsg{err}
+					}
+					plan(sk)
+					skRead = &sk
+				}
+				defSet = def
+			}
+			if !read && len(need) > 0 {
 				var err error
-				if got, err = bd.ListByID(need); err != nil {
+				if got, err = reads.ListByID(need); err != nil {
 					return errMsg{err}
 				}
 			}
@@ -380,9 +588,11 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 		if err != nil {
 			lp = looplock.Status{State: looplock.Off} // ponytail: an unreadable lock shows off; o's CLI error says why
 		}
-		var frontier []bd.Bead
-		if frontier, err = bd.Ready(); err != nil {
-			return errMsg{err}
+		frontier := ready
+		if !gated { // the gated cycle worked Ready out of OpenSet in memory: no second read
+			if frontier, err = reads.Ready(); err != nil {
+				return errMsg{err}
+			}
 		}
 		var inProgress []bd.Bead
 		for _, b := range beads {
@@ -398,8 +608,13 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 		for _, id := range ids { // the live dot reads the same /proc pass as the orphan reading, not a second argv scan
 			live[id] = !orphans[id]
 		}
-		msg := loadedMsg{orphans: orphans, beads: beads, closed: closed, demand: demand, gone: gone, openIDs: openIDs, slowTier: slow, listed: listed, frontier: frontier, req: req, live: live, sessions: sessions, sessErr: sessErr, recents: recents, saves: saves, loop: lp, started: started}
-		if slow { // the slow tier (ADR 0197): the rest of the reads ride with the closed lineage
+		msg := loadedMsg{skel: skRead, def: defSet, orphans: orphans, beads: beads, closed: closed, demand: demand, gone: gone, openIDs: openIDs, slowTier: slow, tail: tail, listed: listed, frontier: frontier, req: req, live: live, sessions: sessions, sessErr: sessErr, recents: recents, saves: saves, loop: lp, started: started}
+		msg.syncRemote, msg.landHold = bd.SyncRemote(), readLandHold() // every load: a hold lifts within one refresh
+		if msg.syncRemote {
+			msg.device = bd.DeviceName()
+			msg.peers, _ = peerliveness.Read() // one SELECT per load; a failed read reads every claim "liveness unknown, no record"
+		}
+		if tail { // the slow tail (ADR 0197): the non-graph reads ride with the closed lineage, or alone every 30 s
 			msg.efforts, msg.cpTips, _ = readRefs() // a failed read is empty: no tip is known, so nothing is approved
 			msg.landed = readLandedMap(beads)       // a failed read is empty: no landing is known
 			msg.behind = readBehindBeads(beads)
@@ -409,7 +624,8 @@ func (m Model) loadTier(slow bool) tea.Cmd {
 			msg.kinds.reasons = profileReasons(m.ctx, msg.kinds)
 			msg.commits, msg.histErr = readMainline()
 			msg.landName, msg.landErr = readLandStrategy()
-			msg.pool, msg.autoExit, msg.initiatives, msg.approvals, msg.mouse, msg.theme, msg.jiraSet = readPool(), readAutoExit(), readInitiatives(), loop.ReadAutoApprove(), loop.ReadMouse(), loop.ReadTheme(), jiraSiteSet()
+			msg.ctxNames = readContextNames()
+			msg.pool, msg.autoExit, msg.initiatives, msg.approvals, msg.approvalRules, msg.mouse, msg.theme, msg.worklog, msg.jiraSet = readPool(), readAutoExit(), readInitiatives(), loop.ReadAutoApprove(), loop.ReadApprovalRules(), loop.ReadMouse(), loop.ReadTheme(), readWorklog(), jiraSiteSet()
 		}
 		if listed { // a drop-out can leave a hop missing too
 			if msg.ancestors, err = readAncestors(beads); err != nil {
@@ -533,7 +749,7 @@ func readBehindBeads(beads []bd.Bead) map[string]bd.Bead {
 		if len(ids) == 0 {
 			return true
 		}
-		got, err := bd.ListByID(ids)
+		got, err := listByID(ids)
 		if err != nil {
 			return false
 		}
@@ -586,7 +802,7 @@ func readAncestors(beads []bd.Bead) (map[string]bd.Bead, error) {
 	if len(need) == 0 {
 		return nil, nil
 	}
-	got, err := bd.ListByID(need)
+	got, err := listByID(need)
 	if err != nil {
 		return nil, err
 	}
@@ -834,6 +1050,22 @@ func (m Model) fold(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		m.waitSince = waits
 		m.closed, m.demand, m.openIDs = msg.closed, msg.demand, msg.openIDs
+		if msg.skel != nil {
+			m.skel = msg.skel
+		}
+		m.defSet = msg.def
+		if msg.slowTier {
+			m.absent = nil
+		}
+		if len(msg.gone) > 0 { // a by-id read that found nothing is not repeated until the slow read
+			m.absent = maps.Clone(m.absent)
+			if m.absent == nil {
+				m.absent = map[string]bool{}
+			}
+			for _, id := range msg.gone {
+				m.absent[id] = true
+			}
+		}
 		if len(msg.gone) > 0 { // the by-id read is the source of truth for on-demand beads too
 			m.extra = maps.Clone(m.extra)
 			for _, id := range msg.gone {
@@ -846,12 +1078,15 @@ func (m Model) fold(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 			m.slowWant = m.slowWant && !fresh
 		}
 		m.frontier = msg.frontier
+		m.syncRemote, m.device, m.peers, m.landHold = msg.syncRemote, msg.device, msg.peers, msg.landHold
 		if msg.listed {
 			m.ancestors = msg.ancestors
 		}
 		m.live, m.sessions, m.sessErr, m.loop = msg.live, msg.sessions, msg.sessErr, msg.loop
-		if msg.slowTier { // a fast load keeps the slow tier's last values
-			m.efforts, m.cpTips, m.pool, m.exit, m.kinds, m.initiatives, m.approvals, m.mouse, m.theme, m.jiraSet = msg.efforts, msg.cpTips, msg.pool, msg.autoExit, msg.kinds, msg.initiatives, msg.approvals, msg.mouse, msg.theme, msg.jiraSet
+		if msg.tail || msg.slowTier { // a load without the tail keeps its last values
+			m.tailAt = cmp.Or(msg.started, time.Now())
+			m.ctxNames = msg.ctxNames
+			m.efforts, m.cpTips, m.pool, m.exit, m.kinds, m.initiatives, m.approvals, m.approvalRules, m.mouse, m.theme, m.worklog, m.jiraSet = msg.efforts, msg.cpTips, msg.pool, msg.autoExit, msg.kinds, msg.initiatives, msg.approvals, msg.approvalRules, msg.mouse, msg.theme, msg.worklog, msg.jiraSet
 			if m.painted != "" { // a Model that never painted (a one-shot pane) leaves the installed palette alone
 				m.syncTheme() // a changed resolved preset repaints while nothing is staged
 			}
@@ -1001,6 +1236,11 @@ func (m Model) fold(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 	case usageTickMsg:
 		return m, m.pollUsage(), true
+	case syncTickMsg:
+		if m.syncRun == nil {
+			return m, nil, true
+		}
+		return m, tea.Batch(syncTick(), m.syncNow()), true
 	case usageMsg:
 		m.foldUsage(msg)
 	case releaseMsg:
@@ -1337,7 +1577,7 @@ func (m Model) headerRightSpans(w int) (string, []headerSpan) {
 	hitl, afk, paused, waiting := m.crewCounts(func(string) bool { return true }, m.retrying())
 	render := func(counts bool) (string, []headerSpan) {
 		var spans []headerSpan
-		prefix := m.backupMark()
+		prefix := m.syncMark() + m.backupMark()
 		if m.focus.id != "" {
 			// counts are the back bar's here; only the loop segment and usage warning stay
 			x := lipgloss.Width(prefix)

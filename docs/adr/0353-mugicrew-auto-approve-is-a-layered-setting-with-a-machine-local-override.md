@@ -1,6 +1,6 @@
 # ADR 0353: mugicrew auto-approve is a layered setting with a machine-local override
 
-Status: Accepted
+Status: Accepted (§1 amended by ADR 0475 (an-approval-s-mode-is-decided-by-ordered-rules…))
 Date: 2026-10-22
 
 Amends: ADR 0346 (mugicrew-an-approval-is-afk-while-workspace-auto-approve-is-on)

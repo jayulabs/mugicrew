@@ -15,6 +15,9 @@ func TestIsWithdrawable(t *testing.T) {
 		{id: "draft", kind: "errand", status: "deferred", draft: true},
 		{id: "sig", kind: "signal", status: "open"},
 		{id: "build", kind: "build", status: "open"},
+		{id: "buildclaimed", kind: "build", status: "in_progress"},
+		{id: "builddone", kind: "build", status: "closed"},
+		{id: "builddraft", kind: "build", status: "deferred", draft: true},
 		{id: "latch", kind: "latch", status: "open"},
 		{id: "latchdone", kind: "latch", status: "closed"},
 		{id: "latchdraft", kind: "latch", status: "deferred", draft: true},
@@ -26,7 +29,7 @@ func TestIsWithdrawable(t *testing.T) {
 	}
 	all, _ := heads(t, g)
 	by := func(id string) Bead { return all[slices.IndexFunc(all, func(b Bead) bool { return b.ID == id })] }
-	for id, want := range map[string]bool{"errand": true, "claimed": true, "done": false, "draft": false, "sig": true, "build": false, "latch": true, "latchdone": false, "latchdraft": false, "gr": true, "rs": true, "pt": true, "grdone": false, "grdraft": false} {
+	for id, want := range map[string]bool{"errand": true, "claimed": true, "done": false, "draft": false, "sig": true, "build": true, "buildclaimed": true, "builddone": false, "builddraft": false, "latch": true, "latchdone": false, "latchdraft": false, "gr": true, "rs": true, "pt": true, "grdone": false, "grdraft": false} {
 		if got := IsWithdrawable(by(id), all); got != want {
 			t.Errorf("IsWithdrawable(%s) = %v, want %v", id, got, want)
 		}

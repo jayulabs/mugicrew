@@ -6,8 +6,8 @@ which publishes the five `@jayulabs` packages: the four platform packages
 (`mugicrew-linux-x64`, `mugicrew-linux-arm64`, `mugicrew-darwin-arm64`,
 `mugicrew-darwin-x64`) and the launcher (`mugicrew`).
 
-A publish that changes only `site/**` runs the tests and smoke jobs, publishes nothing
-to npm, and Pages deploys it.
+A publish that changes only `site/**` has the tests and smoke jobs run on the
+candidate's run, publishes nothing to npm, and Pages deploys it.
 
 ## Procedure
 
@@ -29,8 +29,10 @@ to npm, and Pages deploys it.
 4. Make all the changes together, in one change on `stock/mugicrew`.
 5. Run `lineage publish mugicrew`. It pushes the candidate branch.
 6. Wait for the candidate's run of the publish workflow to go green, then run
-   `lineage publish mugicrew` again. It pushes `main`, which reruns the suite
-   and then publishes. The publish job runs last, after the tests and smoke jobs.
+   `lineage publish mugicrew` again. It pushes `main`, which builds and then
+   publishes. The publish job waits only on build there, because the candidate's
+   run already passed the checks the ruleset requires of that SHA. The tests and
+   smoke jobs don't run on the `main` push.
 
 ## Lineage does not bump the version
 
@@ -59,10 +61,17 @@ bump for you. Choosing the version is your decision, made in steps 1 and 2.
 
 - **The push to `main` is refused** (relayed by `lineage publish`). The public
   repo's ruleset refuses a push until its SHA carries every required check from a
-  push run. Three cases:
+  push run. That ruleset is the only gate between an untested SHA and npm, since the
+  `main` push publishes after build alone (see
+  `docs/adr/0474-mugicrew-a-main-push-publishes-after-build-alone-trusting-the-candidate-s-checks.md`),
+  so never drop a required check. Four cases:
   - *Pending.* The candidate's run hasn't finished. Wait for it, then publish again.
   - *Flake.* A check failed for a reason unrelated to the change. Re-run the
     failed jobs on the candidate's run, then publish again.
+  - *Capacity cancel.* The candidate's darwin jobs were cancelled with "not
+    acquired by Runner … capacity constraints". Run
+    `gh run rerun --failed <candidate run>`, then `lineage publish mugicrew`
+    again. A re-run keeps the push event, so its checks satisfy the ruleset.
   - *Real failure.* A check failed because of the change. Fix it on
     `stock/mugicrew` and publish again, which pushes a new candidate.
   A renamed job or matrix cell leaves a required check that nothing reports, so
@@ -71,7 +80,7 @@ bump for you. Choosing the version is your decision, made in steps 1 and 2.
 ## Recovery
 
 - **Re-run a publish by hand.** Start the publish workflow with
-  `workflow_dispatch` on `main`. It runs the same jobs and publishes whatever is
+  `workflow_dispatch` on `main`. It runs every job, including test and smoke, and publishes whatever is
   missing at the current version. If every package is already published it
   stays green and warns `Nothing was published: every @jayulabs/mugicrew*
   package at <version> is already published.`

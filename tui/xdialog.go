@@ -45,6 +45,7 @@ const (
 	xDrop                    // an unclosed Remnant's drop dialog
 	xCancel                  // an open Initiative's cancel
 	xWithdraw                // a chain head's withdraw dialog
+	xBuild                   // a Build's drop form and plan preview
 )
 
 // xTargetOf is the one X decision: X's hint, its availability and its press all
@@ -60,6 +61,8 @@ func (g graphData) xTargetOf(b *bd.Bead) xTarget {
 		return xNone
 	case isOpenInitiative(b):
 		return xCancel
+	case g.isBuildTarget(b):
+		return xBuild
 	case g.isHead(b):
 		return xWithdraw
 	}
@@ -73,7 +76,7 @@ func xBinding(t xTarget) key.Binding {
 		return keyDropRemnant
 	case xCancel:
 		return keyCancelKey
-	case xWithdraw:
+	case xWithdraw, xBuild:
 		return keyWithdrawKey
 	}
 	return key.Binding{}
@@ -138,11 +141,15 @@ type xState struct {
 	barred bool // opened on a refusal: y and D inert, enter jumps to the first blocker
 	warn   string
 	cancel *cancelState // an Initiative cancel: the per-chain choices (ADR 0313 §3–§4)
+	build  *buildState  // a Build's drop form and plan preview (Spec mc-3cnhf.86 FR 27)
 }
 
 // isHead reports whether withdraw takes b in the TUI's own snapshot: a chain head or
-// an unclosed Errand or Latch (Spec mc-xw3ez D1, mc-3cnhf.16 D6).
-func (g graphData) isHead(b *bd.Bead) bool { return b != nil && bd.IsWithdrawable(*b, g.beads) }
+// an unclosed Errand or Latch (Spec mc-xw3ez D1, mc-3cnhf.16 D6). A Build is not a head: it
+// takes the drop form (isBuildTarget).
+func (g graphData) isHead(b *bd.Bead) bool {
+	return b != nil && b.Kind != contract.KindBuild && bd.IsWithdrawable(*b, g.beads)
+}
 
 // isOpenInitiative is X's cancel target: an Initiative that is not closed.
 func isOpenInitiative(b *bd.Bead) bool {
@@ -161,13 +168,15 @@ func (m Model) xPress(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 		return m.cancelOpen(b)
 	case xDrop:
 		return m.dropRemnantKey(g, b)
+	case xBuild:
+		return m.buildOpen(b)
 	case xWithdraw:
 		id := b.ID
 		return m.openPlan(id, "withdraw", planWithdraw, func(p withdraw.Plan) dialog {
 			return m.xDialog(id, p, len(p.Refusals) > 0, "")
 		})
 	}
-	m.setStatus(b.ID + ": X withdraws a chain head or cancels an Initiative — select a Signal, Chart, Spec, Checkpoint, Rollback, Errand or Latch, or an Initiative")
+	m.setStatus(b.ID + ": X withdraws a chain head or a Build, or cancels an Initiative — select a Signal, Chart, Spec, Checkpoint, Rollback, Build, Errand or Latch, or an Initiative")
 	return m, nil
 }
 
@@ -183,6 +192,9 @@ func (m Model) xDialog(head string, p withdraw.Plan, barred bool, warn string) d
 func (m Model) xKey(d dialog, k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if d.xs.cancel != nil {
 		return m.cancelKey(d, k)
+	}
+	if d.xs.build != nil {
+		return m.buildKey(d, k)
 	}
 	n := len(xPlanTree(d.xs.plan)) // one tree row per bead
 	loses := d.xs.plan.Inventory.Loses()
@@ -667,6 +679,9 @@ func (d dialog) xBindings() []key.Binding {
 	if d.xs.cancel != nil {
 		return d.cancelBindings()
 	}
+	if d.xs.build != nil {
+		return d.buildBindings()
+	}
 	switch {
 	case d.xs.barred:
 		return []key.Binding{keyBlocker, keyDown, keyUp, keyCloseDialog}
@@ -696,6 +711,9 @@ func (m Model) xBox(d dialog) (string, []formField) {
 	if d.xs.cancel != nil {
 		box, hits := m.cancelBox(d)
 		return box, hits.fs
+	}
+	if d.xs.build != nil {
+		return m.buildBox(d)
 	}
 	styleW := m.xWidth() - 2
 	inner := styleW - 2

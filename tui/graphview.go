@@ -16,11 +16,13 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/loop"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/session"
 )
@@ -302,6 +304,34 @@ func (g graphData) sessionLine(b *bd.Bead) (string, bool) {
 // to the human (Spec D7, ADR 0341); it reads the marker label, there is no state.
 const autoApproveFailedWord = "auto-approve failed"
 
+// rowQualifierMax cuts a rule's label on a row; the drawer keeps it whole.
+const rowQualifierMax = 24
+
+// approvalDecision is b's stamped Decision when b is an Approval with one.
+func approvalDecision(b *bd.Bead) (approvalmode.Decision, bool) {
+	if b.Kind != contract.KindApproval {
+		return approvalmode.Decision{}, false
+	}
+	return approvalmode.DecisionOf(b.ID)
+}
+
+// approvalQualifier is the styled "HITL · rule 2 local (…)" text for an Approval whose mode
+// a rule or a forced HITL decided; "" for a fallthrough or failed one (max cuts the label).
+func approvalQualifier(b *bd.Bead, max int) string {
+	d, ok := approvalDecision(b)
+	if !ok {
+		return ""
+	}
+	text, warn := d.Qualifier(max)
+	switch {
+	case text == "":
+		return ""
+	case warn:
+		return warnSt.Render(text)
+	}
+	return softSt.Render(text)
+}
+
 // rowSuffix is a row's trailing chrome: its age, then the in-flight markers of
 // ADR 0107 (launching…, a pending write's verb), closing… (ADR 0108 §3), the
 // armed auto-exit, done — /exit (ADR 0067 §2) or the waiting word (ADR 0099): all
@@ -328,13 +358,54 @@ func (g graphData) rowSuffix(b *bd.Bead) string {
 	if word, dead := g.actDead(b); dead {
 		return ageSuffix(b) + "  " + deadSty.Render(word)
 	}
+	if dev := g.idleOn(b); dev != "" {
+		return ageSuffix(b) + "  " + dimSt.Render("idle on "+dev+" — enter to take over")
+	}
 	if _, ok := g.lookOf(b); !ok && restsClaimed(b.Kind) && b.Status == "in_progress" {
 		return "  " + dimSt.Render("idle — enter to resume")
 	}
 	if b.Kind == contract.KindApproval && bd.IsCarriedApproval(b.Description) {
 		return "  " + dimSt.Render("carried") // Go wrote this stamp, not the human
 	}
-	return ageSuffix(b)
+	return ageSuffix(b) + g.peerHint(b)
+}
+
+// peerReading is the Liveness reading of another Device's claim on b, in words; "" when b is
+// not an in_progress claim held elsewhere on a graph with a sync remote. Render runs no SQL
+// (ADR 0101): the records were read with the load.
+func (g graphData) peerReading(b *bd.Bead) string {
+	if !g.syncRemote || b.Status != "in_progress" || !bd.ClaimedElsewhere(b.Assignee) {
+		return ""
+	}
+	res := peerliveness.Reading(*b, g.peers, time.Now())
+	return res.Text() + g.releaseIn(b, res)
+}
+
+// releaseIn is, for a Latch another Device holds that reads no session, how long until the
+// loop releases it (FR 36): ReleaseAfter less its dead since on the holder's clock, as of the
+// record. A claim the record has no dead since for yet is "not yet"; one due reads "due".
+func (g graphData) releaseIn(b *bd.Bead, res peerliveness.Result) string {
+	if b.Kind != contract.KindLatch || res.State != peerliveness.NoSession {
+		return ""
+	}
+	rec := g.peers[res.Device]
+	since, ok := rec.DeadSince[b.ID]
+	if !ok {
+		return " — the loop releases it once it has had no session for " + peerliveness.Age(peerliveness.ReleaseAfter)
+	}
+	left := peerliveness.ReleaseAfter - rec.WrittenAt.Sub(since)
+	if left <= 0 {
+		return " — the loop releases it on its next tick"
+	}
+	return " — the loop releases it in " + peerliveness.Age(left)
+}
+
+// peerHint is the dim claim hint on a Graph row held by another Device: its reading.
+func (g graphData) peerHint(b *bd.Bead) string {
+	if r := g.peerReading(b); r != "" {
+		return "  " + dimSt.Render("("+r+")")
+	}
+	return ""
 }
 
 // ageSuffix is the dim trailing age-since-claim on in_progress rows, HITL included.
@@ -706,15 +777,29 @@ func (g graphTab) detailBody() string {
 	if isHITL(b) {
 		mode = "HITL"
 	}
+	modeText := softSt.Render(mode)
+	if q := approvalQualifier(b, 0); q != "" {
+		modeText = q // already styled: warn for unusable rules
+	}
 	var h strings.Builder
-	fmt.Fprintf(&h, "%s\n\n", g.withInherit(b, g.sbrn(b, b.Title, !g.noDot, 0)+"  "+softSt.Render(mode)))
+	fmt.Fprintf(&h, "%s\n\n", g.withInherit(b, g.sbrn(b, b.Title, !g.noDot, 0)+"  "+modeText))
 	field := func(k, v string) { h.WriteString(labelField(k, v) + "\n") }
 	field("owner", owner)
-	if b.HasLabel(registry.AutoApproveFailedLabel) {
-		field("approval", warnSt.Render(autoApproveFailedWord))
+	if d, ok := approvalDecision(b); ok {
+		by := d.ModeBy()
+		if d.Reason == approvalmode.Failed || d.Reason == approvalmode.Unusable {
+			by = warnSt.Render(by)
+		}
+		field("mode by", by)
+	} else if b.HasLabel(registry.AutoApproveFailedLabel) {
+		field("mode by", warnSt.Render(autoApproveFailedWord))
 	}
 	if b.Assignee != "" {
-		field("claimed by", b.Assignee)
+		if r := g.peerReading(b); r != "" {
+			field("claimed by", b.Assignee+" ("+r+")")
+		} else {
+			field("claimed by", b.Assignee)
+		}
 	}
 	if b.Kind == contract.KindInitiative {
 		landed, chains, live := g.initiativeProgress(b.ID)
@@ -900,8 +985,11 @@ func (g graphTab) launchPreview(b *bd.Bead) string {
 	case orphan:
 		return softSt.Render(string(b.Kind) + "'s claim is orphaned: no live host holds it. x recovers it.")
 	}
+	if why := g.branchWhy(b); why != "" { // enter refuses (launchWhy): the preview agrees
+		return softSt.Render(why)
+	}
 	if strandable(b) { // enter refuses (launchWhy): the preview agrees
-		return softSt.Render(claimLine(b))
+		return softSt.Render(g.claimLine(b))
 	}
 	if b.Status == "in_progress" && isHITL(b) {
 		return softSt.Render(string(b.Kind)+" is idle — ") + selMarker.Render("enter") + softSt.Render(" resumes it against its claim.")
@@ -998,7 +1086,7 @@ func (g graphData) confirmed(b *bd.Bead) loop.Verdict {
 	if v.Cause != loop.CauseBlocked && v.Cause != loop.CauseBehindMainline {
 		return v
 	}
-	forced, _ := loop.Judge(*b, loop.ModeRunNow, g.widened(), loop.Inputs{Force: true}, snapView{g})
+	forced, _ := loop.Judge(*b, loop.ModeRunNow, g.widened(), g.branchInputs(loop.Inputs{Force: true}), snapView{g})
 	return forced
 }
 

@@ -156,7 +156,11 @@ func (d dialog) bindings() []key.Binding {
 	case loopMenu:
 		return []key.Binding{keyCancel} // the options come from loopOpts (modalView's hint)
 	case surgery:
-		return []key.Binding{keySgFile, keyCancel, keyField, keySgMove, keySgJK}
+		bs := []key.Binding{keySgFile, keyCancel, keyField, keySgMove, keySgJK}
+		if len(d.sg.rows) > 0 && d.sg.shown() { // the keys do nothing without the context row
+			bs = append(bs, keySgCtx)
+		}
+		return bs
 	case form:
 		return []key.Binding{keyFormSave, keyFormEdit, keyFormField, keyCancel}
 	}

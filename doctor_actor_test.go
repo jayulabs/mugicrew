@@ -123,3 +123,43 @@ func TestDoctorBdActorEmptyUserPartSuggestsPlaceholder(t *testing.T) {
 		t.Errorf("empty user part gave a malformed line:\n%s", out)
 	}
 }
+
+func TestDoctorWorklogWarnsOnWithoutDevice(t *testing.T) {
+	doctorWS(t)
+	old := doctorWorklogOn
+	t.Cleanup(func() { doctorWorklogOn = old })
+	doctorWorklogOn = func(string) bool { return true }
+	doctorActor = func() (string, bool) { return "alice", false }
+	out, code := doctorRun(t)
+	if code != 0 {
+		t.Errorf("a warn exited %d", code)
+	}
+	for _, w := range []string{"warn  Work log", "actor: alice@<device>"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q in %q", w, out)
+		}
+	}
+}
+
+func TestDoctorWorklogOKWithDevice(t *testing.T) {
+	doctorWS(t)
+	old := doctorWorklogOn
+	t.Cleanup(func() { doctorWorklogOn = old })
+	doctorWorklogOn = func(string) bool { return true }
+	out, _ := doctorRun(t)
+	if !strings.Contains(out, "ok  Work log") || !strings.Contains(out, "laptop") {
+		t.Errorf("out %q", out)
+	}
+}
+
+func TestDoctorWorklogSkipsWhenOff(t *testing.T) {
+	doctorWS(t)
+	old := doctorWorklogOn
+	t.Cleanup(func() { doctorWorklogOn = old })
+	doctorWorklogOn = func(string) bool { return false }
+	doctorActor = func() (string, bool) { return "alice", false }
+	out, _ := doctorRun(t)
+	if !strings.Contains(out, "skip  Work log") || strings.Contains(out, "warn  Work log") {
+		t.Errorf("out %q", out)
+	}
+}

@@ -21,6 +21,13 @@ FR is settled: build, review and resolve it as amended. Code matching an amended
 FR is conformant; never file or re-raise the stale FR's wording against it. A
 Critique that copies an amended FR already carries the decision: build that.
 
+A withdrawn Build's drop form is another Amendment:
+
+    AMENDMENT (<build>): FR <n> — dropped: <why>
+
+A dropped FR is settled and not required: never file or re-raise it as missing,
+never flag code built for it as scope creep. Code already built for it stays.
+
 ## Filing a Critique
 
 A Critique is a defect on the Checkpoint's code, fixed test-first by Franky. It
@@ -72,6 +79,12 @@ open, and is never closed `pivoted:`. It holds the Checkpoint's land, and its
 step still has to happen. Its pivot is `discovered-from` the Errand, and the pivot
 is paired with a Critique carrying the Ask, which is the refile that an effort
 raiser's unfinished FR would otherwise get.
+
+On a pivot's confirm or escalate, Zoro also puts to the human each open Errand
+blocked by one of the Checkpoint's Builds (an `after: build` Errand), beside the
+Errands that hold the Checkpoint's land. An adopted one is re-declared in the
+corrected Spec with an `after: build <work>` line. The sweep releases it until the
+corrected slice re-adds its edges.
 
 A Signal reroute raises a pivot too, but Go closes the Signal `rerouted: <ids>`
 in the publish (not `pivoted:`), and the pivot is caused-by the Signal. The

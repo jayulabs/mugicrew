@@ -15,6 +15,8 @@ import (
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/registry"
+	"jayulabs.org/mugicrew/worklog"
 )
 
 // writeConfig writes body as root's .mugicrew/config.toml.
@@ -520,6 +522,7 @@ func TestLandStrategyNameRefusesUnusable(t *testing.T) {
 // injection): a config-declared Flyway clash is refused as the typed clash, an
 // unusable rule as a plain error naming the rule and the file.
 func TestLandEnforcesConfiguredSequences(t *testing.T) {
+	defer git.SetGraphID("g00")() // Compose reads the Graph id before the clash check
 	g := func(args ...string) {
 		t.Helper()
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
@@ -773,5 +776,85 @@ func TestLandStrategySettingAcceptsPush(t *testing.T) {
 	os.WriteFile(filepath.Join(cfg, "config.toml"), []byte("land_strategy = \"svn\"\n"), 0o644)
 	if s := LandStrategySetting(root); s.Name != "local" || s.Unusable != "config.toml" {
 		t.Errorf("setting = %+v, want the default with an unusable shared value", s)
+	}
+}
+
+func TestApprovalRulesSetting(t *testing.T) {
+	valid := "[[approvals.rule]]\npaths = [\"**/*.rs\"]\nmode = \"hitl\"\n\n[[approvals.rule]]\ncontext = [\"mugicrew\"]\npriority = [\"P0\", \"P1\"]\ncontainer = [\"checkpoint\"]\nmode = \"afk\"\n"
+	one := "[[approvals.rule]]\ncontext = [\"x\"]\nmode = \"afk\"\n"
+	t.Run("valid in both layers, local first, bool independent", func(t *testing.T) {
+		root := gitRepo(t)
+		writeLocal(t, root, valid+"[approvals]\nauto_approve = true\n")
+		writeConfig(t, root, one)
+		got := ApprovalRulesSetting(root)
+		if len(got.Local) != 2 || len(got.Shared) != 1 || got.Unusable != "" {
+			t.Fatalf("rules = %+v", got)
+		}
+		if g := got.Local[0]; g.Mode != registry.HITL || len(g.Paths) != 1 || g.Paths[0] != "**/*.rs" {
+			t.Errorf("local[0] = %+v", g)
+		}
+		if g := got.Local[1]; g.Mode != registry.AFK || g.Container[0] != "checkpoint" || g.Priority[1] != "P1" || g.Context[0] != "mugicrew" {
+			t.Errorf("local[1] = %+v", g)
+		}
+		if a := AutoApproveSetting(root); !a.On || a.Source != "local" {
+			t.Errorf("bool = %+v", a)
+		}
+	})
+	t.Run("no rules", func(t *testing.T) {
+		root := gitRepo(t)
+		writeConfig(t, root, "[approvals]\nauto_approve = true\n")
+		if got := ApprovalRulesSetting(root); len(got.Local)+len(got.Shared) != 0 || got.Unusable != "" {
+			t.Errorf("rules = %+v", got)
+		}
+	})
+	for _, tc := range []struct{ name, body, want string }{
+		{"decode error", "[[approvals.rule\n", ""},
+		{"unknown key", "[[approvals.rule]]\ncontext = [\"x\"]\nmode = \"afk\"\nlabels = [\"x\"]\n", "unknown key"},
+		{"bad glob", "[[approvals.rule]]\npaths = [\"[a\"]\nmode = \"afk\"\n", "bad glob"},
+		{"missing mode", "[[approvals.rule]]\ncontext = [\"x\"]\n", "mode"},
+		{"bad mode", "[[approvals.rule]]\ncontext = [\"x\"]\nmode = \"maybe\"\n", "mode"},
+		{"bad priority", "[[approvals.rule]]\npriority = [\"P9\"]\nmode = \"afk\"\n", "bad priority"},
+		{"bad container", "[[approvals.rule]]\ncontainer = [\"build\"]\nmode = \"afk\"\n", "bad container"},
+		{"no match fields", "[[approvals.rule]]\nmode = \"afk\"\n", "rule 1 has no match fields"},
+		{"empty lists count as absent", "[[approvals.rule]]\ncontext = []\nmode = \"afk\"\n", "no match fields"},
+		{"mistyped field", "[[approvals.rule]]\ncontext = \"x\"\nmode = \"afk\"\n", ""},
+	} {
+		for _, layer := range []string{"local", "shared"} {
+			t.Run(tc.name+" in "+layer, func(t *testing.T) {
+				root := gitRepo(t)
+				if layer == "local" {
+					writeLocal(t, root, tc.body)
+				} else {
+					writeLocal(t, root, one)
+					writeConfig(t, root, tc.body)
+				}
+				got := ApprovalRulesSetting(root)
+				if got.Unusable == "" || !strings.Contains(got.Unusable, "config.toml") || !strings.Contains(got.Unusable, tc.want) {
+					t.Errorf("Unusable = %q, want file and %q", got.Unusable, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestSetLocalWorklog(t *testing.T) {
+	root := gitRepo(t)
+	writeLocal(t, root, "concurrency = 2\n[worklog]\nidle_gap = \"20m\"\n")
+	yes := true
+	if err := SetLocalWorklog(root, &yes); err != nil {
+		t.Fatal(err)
+	}
+	if got := worklog.EnabledSetting(root); !got.On || got.Source != "local" {
+		t.Errorf("after on: %+v", got)
+	}
+	if err := SetLocalWorklog(root, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := worklog.EnabledSetting(root); got.On || got.Source != "default" {
+		t.Errorf("after unset: %+v", got)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, ".git", "mugicrew", "config.toml"))
+	if !strings.Contains(string(b), "idle_gap") || !strings.Contains(string(b), "concurrency") {
+		t.Errorf("rest lost: %q", b)
 	}
 }

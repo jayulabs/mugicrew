@@ -750,13 +750,13 @@ func TestDefogSaveKeepsFoldedActionable(t *testing.T) {
 // a plain AFK one is the loop's. The un-draft waiter
 // reads the awaiting-un-draft state though its session exited.
 func TestDefogChartApprovals(t *testing.T) {
-	autoApproveOn(t)
 	g := graphData{beads: []bd.Bead{
 		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
 		dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
 		dbead("wt", contract.KindApproval, "open", "ch", 2, func(b *bd.Bead) { b.Description = undraftBody }),
 		dbead("af", contract.KindApproval, "open", "ch", 3),
 	}, sessions: map[string]session.Info{"wt": {State: session.Exited}}}
+	autoApproveOn(t, g.beads...)
 	var ids []string
 	for _, r := range g.defogAct() {
 		ids = append(ids, r.b.ID)
@@ -796,11 +796,11 @@ func TestApprovalHomeTabFollowsContainer(t *testing.T) {
 // Spec mc-f84vv FR 5, 7 as amended: an un-draft waiter is in the frontier band, where band() puts
 // every one, and the Defog badge does not count it.
 func TestDefogUndraftWaiterIsFrontierAndUnbadged(t *testing.T) {
-	autoApproveOn(t)
 	g := graphData{beads: []bd.Bead{
 		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
 		dbead("wt", contract.KindApproval, "open", "ch", 1, func(b *bd.Bead) { b.Description = undraftBody }),
 	}, sessions: map[string]session.Info{"wt": {State: session.Exited}}}
+	autoApproveOn(t, g.beads...)
 	wait, _, front, _ := g.defogBands()
 	if len(wait) != 0 || len(front) != 1 || front[0].b.ID != "wt" {
 		t.Errorf("wait = %d rows, front = %d rows; want the un-draft waiter in front only", len(wait), len(front))
@@ -814,11 +814,11 @@ func TestDefogUndraftWaiterIsFrontierAndUnbadged(t *testing.T) {
 func TestDefogChartApprovalWaitingSessionCounts(t *testing.T) {
 	for name, w := range map[string]session.Waiting{"turn": session.WaitTurn, "ask": session.WaitAsk} {
 		t.Run(name, func(t *testing.T) {
-			autoApproveOn(t)
 			g := graphData{beads: []bd.Bead{
 				dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
 				dbead("hi", contract.KindApproval, "open", "ch", 1, labeled(registry.AutoApproveFailedLabel)),
 			}, sessions: map[string]session.Info{"hi": {State: session.Alive, Waiting: w}}}
+			autoApproveOn(t, g.beads...)
 			wait, _, front, _ := g.defogBands()
 			if len(wait) != 1 || wait[0].b.ID != "hi" || len(front) != 0 {
 				t.Errorf("wait = %d rows, front = %d rows; want the Approval in wait", len(wait), len(front))
@@ -833,7 +833,6 @@ func TestDefogChartApprovalWaitingSessionCounts(t *testing.T) {
 // Spec mc-f84vv FR 10: on the Defog row of an un-draft-waiting Chart Approval, w opens its MR link,
 // its detail shows the wait, and enter offers no session.
 func TestDefogUndraftChartApprovalKeys(t *testing.T) {
-	autoApproveOn(t)
 	ran := stubLaunch(t, nil)
 	t.Setenv("BROWSER", "x")
 	stubCommonDir(t, t.TempDir())
@@ -844,6 +843,7 @@ func TestDefogUndraftChartApprovalKeys(t *testing.T) {
 		dbead("ch", contract.KindChart, "open", "", 1, isContainer, labeled("chart:defogged")),
 		dbead("wt", contract.KindApproval, "open", "ch", 1, func(b *bd.Bead) { b.Description = undraftBody }),
 	}
+	autoApproveOn(t, beads...)
 	m, _ = send(t, m, loadedMsg{beads: beads, live: map[string]bool{}, sessions: map[string]session.Info{"wt": {State: session.Exited}}})
 	m = defogAt(t, press(t, m, runeKey("2")), "act:wt")
 	tab := m.tabAt(tabDefog).(defogTab)

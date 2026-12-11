@@ -143,7 +143,9 @@ func Escalate(pivotID, evidence string, carries []string) error {
 			_, err = repoCut(r, chartBranch, r.Mainline())
 		}
 	} else {
-		_, err = cutBranch(chartBranch, git.Mainline())
+		if err = stampCut(head, newChart, "", chartBranch); err == nil {
+			_, err = cutBranch(chartBranch, git.Mainline())
+		}
 	}
 	if err != nil {
 		return err

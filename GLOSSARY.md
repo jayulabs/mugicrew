@@ -92,6 +92,13 @@ guards against a moved `repo =`: a mismatch holds the container as
 `paused:context`. It is never used as an address (ADR 0167).
 _Avoid_: repo pin
 
+**Gate** (polling reads):
+The change probe in front of the polling reads (ADR 0494 (mugicrew-gated-polling-reads-go-direct)):
+a tick whose probe hash is unchanged serves the stored rows and skips the read. Not bd's `gate`
+issue type. The **Floor** is the 30 s span after which a read runs whatever the probe says; the
+**slow tier** is the TUI's closed-bead read, direct and spaced apart. Not bdtest's floor.
+_Avoid_: cache, throttle
+
 **Bead Graph**:
 The bd issue database one loop reads and writes, as bd resolves it from the
 Workspace. It may live inside the Workspace or elsewhere (a planning repo);
@@ -103,15 +110,105 @@ One machine a user runs mugicrew on, named by a stable **Device name** that the
 user chooses, not the raw hostname.
 _Avoid_: host, machine, box
 
+**Work log**:
+The opt-in, append-only record in the Bead Graph of when the human worked a
+Workspace through mugicrew: one entry per HITL or AFK session, naming its span,
+its Active spans and its Device. Distinct from the event log, which is local
+history and rotates.
+_Avoid_: timesheet (the log read back), time tracking, event log
+
+**Active span**:
+A stretch inside a HITL session's span when the human was working, cut on
+gaps between the human's own messages; idle time falls outside every Active
+span. Distinct from Agent time, which includes idle time.
+_Avoid_: active time (for one stretch), busy period
+
 **Bead actor**:
 The name bd writes as "you" on a claim, `<user>@<device>`: the person and the
 Device they hold the claim from (ADR 0376).
 _Avoid_: whoami, claimer, bare user name
 
+**Device stamp**:
+A `device:<name>` label on a container, set at its first branch cut and naming
+the Device that holds its branch. Another Device refuses to work that container.
+_Avoid_: host stamp, owner, lock
+
+**Sync remote**:
+The Dolt remote with the fixed name `sync` through which a person's Devices
+keep their clones of one Bead Graph current by pull and push. Distinct from the
+backup remote, which is a disaster copy.
+_Avoid_: backup, shared server, central server
+
+**Location record**:
+A small file, `mugicrew-location.json`, in a Bead Graph's Dolt database's own
+`.dolt/` dir, naming that dir's real path and the Device that owns the graph's
+backup and sync remotes. Copies of the database carry it; sanctioned clones do
+not, so a clone has none until a human owns it (ADR 0500).
+_Avoid_: lock file, owner stamp, remote guard
+
+**Own** (a graph's remotes):
+The human's y/N act, `mugicrew remotes own`, that writes the Location record
+for the current path and Device. Never done silently by a push, doctor or Bounding.
+_Avoid_: claim, adopt, bless
+
+**Refereed claim**:
+A claim taken by one sync cycle (pull, bd's status CAS, push) and won only by
+its push; a lost one puts its row back (ADR 0484, ADR 0486).
+_Avoid_: remote lock, lease
+
+**Liveness record**:
+One Device's synced statement of which of its claims read live locally, with
+the time it was written; only that Device writes it. Another Device reads a
+claim as _live on_ it, _no session on_ it (a fresh record that is newer than
+the claim leaves it out), or _liveness unknown_ (a stale or missing record, or
+one older than the claim) (ADR 0485). It also carries each not-live claim's
+_dead since_, on the holder's clock, so another Device can tell how long a claim
+has had no session without trusting its own clock; a missing entry reads "not
+yet" (ADR 0492).
+_Avoid_: heartbeat, lease, presence
+
+**Release** (of another Device's claim):
+Freeing another Device's claim on a Signal, Initiative or Latch with no branch,
+refereed by the sync remote and allowed only on a fresh _no session_ reading. A
+Latch is released by another Device's loop once it has had no session for 15
+minutes; a Signal or Initiative after a human's y/N (`x` on the Graph,
+`mugicrew recover`). Once the push wins, its Drafts are deleted and its pauses
+lifted (ADR 0492).
+_Avoid_: expiry, steal, force-unclaim
+
+**Handover**:
+Taking over another Device's idle Errand, Discussion or Checkup claim on a fresh
+_no session_ reading, after a y/N, by a refereed take that keeps the bead
+in_progress and drops no Drafts (ADR 0492).
+_Avoid_: reassign, steal
+
+**History window**:
+How far back a Device's copies of a Bead Graph keep its history, 30 days unless
+the Workspace says otherwise; older history lives on the backup remote and the
+sync database, which keep all of it. **Bounding** brings a copy back within its
+window once it holds twice the window (ADR 0482).
+_Avoid_: re-cut (a Respin's word), squash, compaction, retention, pruning
+
+**Sync hold**:
+Dispatch stopped on one Device because its latest sync halted on a bead that it
+and another Device both edited (ADR 0446), or on an **id collision**
+(ADR 0451), on the two Devices' schemas, or because this Device's bd and the
+pulled schema are different versions (ADR 0468). Local to that Device.
+_Avoid_: conflict hold, pause, Held
+
+**Id collision**:
+One child id naming two different beads, because two Devices each created a
+child under the same parent between syncs. The Device that meets it renames its
+own child (ADR 0451).
+_Avoid_: duplicate bead, id conflict
+
 **Graph id**:
 A Bead Graph's identity: its Dolt root commit hash, 32 lowercase base32
 characters. Two graphs that share an `issue_prefix` still differ by it
-(ADR 0187).
+(ADR 0187). It is read from the single committed row of `mugicrew_graph`, which
+every clone, sync, backup and restore carries, so the read works on a copy that
+no longer holds the root commit; the root is scanned only to seed the row
+(ADR 0480).
 _Avoid_: graph name (for the id)
 
 **Graph name**:
@@ -422,6 +519,10 @@ keeps for other senders).
 - **doctor fix** — `mugicrew doctor fix`: applies every safe fix without asking, lists the
   manual ones it left, re-checks, and exits 1 if any FAIL remains. It changes only this
   machine or clone, never the bead graph. See ADR 0302.
+- **holder** — the dolt sql-server process that owns a Workspace's bd database lock
+  (the FLOCK WRITE owner of `<dolt dir>/<database>/.dolt/noms/LOCK`). **doctor**'s
+  `bd sql-server` row finds it from `/proc` without calling bd and compares it with what
+  bd's `dolt-server.pid` and `dolt-server.port` say. See ADR 0473.
 - **safe fix** / **manual fix** — a doctor row's fix class. A safe fix changes only this
   machine or clone, needs no prompt, credential or sudo, is idempotent, and takes only
   values doctor can derive. Every other fix is manual.
@@ -433,16 +534,23 @@ keeps for other senders).
   install.md's Backup section. See ADR 0367, ADR 0368, ADR 0369, ADR 0370, ADR 0384, ADR 0455.
   _Avoid:_ bd backup (a different, local copy), sync.
 - **backup remote** — the Dolt remote with the fixed name `backup` on the graph's database,
-  added once per clone; its absence means no off-machine backup is configured. See ADR 0367.
+  added once per clone and owned once per clone (a copied graph's pushes are refused until a
+  human runs `mugicrew remotes own`); its absence means no off-machine backup is configured. See ADR 0367.
 - **mugicrew backup push** — the verb that performs one push of the graph's `main` to the
   backup remote, authenticating with the credential `backup.env` holds at that moment.
   Forces only when a human passes `--force`, never starts the sql-server, lock-guarded, a
-  no-op with nothing unpushed; records `backup.pushed` or `backup.failed`. The loop runs
+  no-op with nothing unpushed; records `backup.pushed`, `backup.failed`, or `backup.refused` (Warn, before the relay is
+  touched) when the graph does not own its remotes. The loop runs
   it hourly. See ADR 0370, ADR 0455.
 - **backup relay** — the per-clone local copy of the graph's `main` that every backup push
   passes through, so the push authenticates outside the sql-server. The verb builds it and
   rebuilds it when missing; deleting it loses nothing. See ADR 0455.
   _Avoid:_ "mirror", "cache", "staging".
+- **sync relay** — the backup relay's counterpart for the sync remote: a bare store and a CLI
+  clone under the git common dir's `mugicrew/sync-relay/`, through which a sync fetches the
+  remote's `main` (as the branch `remote`) and pushes its own, so the dial authenticates
+  outside the sql-server. The verb builds and rebuilds it; deleting it loses nothing. See
+  ADR 0471.
 
 ## Bead kinds
 
@@ -488,7 +596,7 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     the open Initiatives that have a Done when and may **adopt** the Signal into one
     on the human's explicit yes, after REROUTE and INITIATIVE are settled; it then
     runs `mugicrew triage member` to place the Signal in the Phases or park it, as
-    member triage does (ADR 0431, amending ADR 0255).
+    member triage does (ADR 0431, ADR 0255).
     Adoption at triage on every path (Loose Signal, Require Initiatives, the
     Adoption offer of an offshoot, and a move out of an Initiative) is followed by
     `mugicrew triage member`.
@@ -509,14 +617,26 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   or finishes it in place (ADR 0129, ADR 0140, ADR 0357).
   - _Owner:_ Nami (steward; also handler once drained)
   - _Structure:_ container (parents its Survey and its defog beads)
-  - _Operations:_ closes ("is defogged") when all defog beads resolve and is stamped as defogged
-    (by promote-or-stamp, or by its Survey's `mugicrew chart finish` when it had no fog) → **authors and spawns**
-    **exactly one Spec** in succession (a speccing session writes the Spec body
-    by synthesizing the Chart + its closed defog beads and closed Survey — charting's terminal act;
-    see the Spec entry). Lands via a **Landing** (Jinbe's, spawned by Nami once
-    the Chart is drained and stamped) by **rebase + squash** onto
-    mainline (the local land strategy, as for a Checkpoint), so its **landed base**
-    is one squash commit (on the OE, a Checkpoint; never a Stock).
+  - _Operations:_ drained when all defog beads resolve, then stamped as defogged
+    (by promote-or-stamp, or by its Survey's `mugicrew chart finish` when it had no fog) →
+    lands via a **Landing** (Jinbe's, spawned by Nami once the Chart is drained and
+    stamped) by **rebase + squash** onto mainline (the local land strategy, as for a
+    Checkpoint), so its **landed base** is one squash commit (on the OE, a
+    Checkpoint; never a Stock) → **spawns exactly one Spec** in
+    succession (a speccing session then authors the Spec body by synthesizing the Chart +
+    its closed defog beads and closed Survey — charting's terminal act; see the Spec
+    entry) → closes `specced: <spec id>`, made visible in the same publish as the
+    Spec, so no reader sees a closed Chart without its Spec.
+  - _Close reasons:_ `specced: <spec id>` (the normal path, written by Nami's
+    reconcile once the Spec is authored); `handed back: <why>`
+    (the charting session, after filing an offshoot Signal with its case);
+    `rejected: <why>` (the charting session, on the human's explicit assent);
+    `duplicate: <original id>` (the charting session's duplicate verb, on the human's
+    assent); `superseded: <new id>` (a pivot escalation retires the old Chart for the
+    fresh one); `withdrawn` (the human's Withdraw); `cancelled: <initiative>` (the
+    human cancelling the Initiative sweeps its member tree); and
+    `obsolete: <id> of <parent> was retired` (a Draft whose creating effort's bead
+    was swept, closed by the dispatch tail).
   - _Notes:_ Charting and its knowledge-bearing defog sessions (grilling →
     ADRs/CONTEXT, research → `docs/research/*`), plus prototype and chart-conflict
     sessions, **operate in a worktree of `chart/<id>`** (ADR 0071), so their artifacts (ADRs, CONTEXT edits, research docs) accrue
@@ -608,8 +728,8 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   becomes when Jinbe lands it. When the Workspace is the OE, that state is the
   OE's next **Checkpoint** (root glossary); on a foreign Workspace it is just a
   landed change (ADR 0089). Concretely the **build** branch (`checkpoint/<id>`), cut from its Spec's
-  base: the Chart's **landed base**, or — for a direct Spec — the Spec's
-  the Spec's **anchor** (ADR 0287). A **successor Checkpoint** is the one a
+  base: the Chart's **landed base**, or — for a direct Spec — the
+  Spec's **anchor** (ADR 0287). A **successor Checkpoint** is the one a
   Rollback produces: same Spec, caused by the Rollback, cut at the revert commit
   (ADR 0048), or at main HEAD when the Rollback fixes forward (ADR 0049). A
   **surgery Checkpoint** is the one a fresh-Checkpoint target of the New Surgery form opens for a human's Surgery: no Spec and
@@ -617,7 +737,9 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   as its first member (ADR 0091). It takes further Surgeries like any open
   Checkpoint (ADR 0163).
   - _Owner:_ Zoro (steward, creates it); Jinbe (handler, lands it via a Landing; steward of a
-    successor Checkpoint); Franky creates a surgery Checkpoint (ADR 0092)
+    successor Checkpoint); the human files a surgery Checkpoint through New Surgery
+    (the `mugicrew surgery new` verb or the TUI form) (ADR 0091 (mugicrew-surgery-entry-and-spine-placement)) and it is created on Franky's behalf
+    as the Surgery's owner (ADR 0092 (mugicrew-surgery-owned-by-franky))
   - _Structure:_ container (parents the Build/Review/Critique/Approval/Landing beads)
   - _Operations:_ lifecycle **is** the branch lifecycle
     (`cut → in-review → approved → merged`), derived from its children. Once
@@ -630,8 +752,19 @@ Each kind records a short **description** (top line), then as sub-bullets: its
   inside a Checkpoint.
   - _Owner:_ Franky
   - _Structure:_ leaf
-  - _Operations:_ Franky executes → close. May raise a `critique` (offshoot
-    defect) or a `pivot` (Spec proven wrong).
+  - _Operations:_ Franky executes → close `built`. May raise a `critique` (offshoot
+    defect) or a `pivot` (Spec proven wrong). A Build Franky cannot build stays open
+    and paused (`paused:not-built` or `paused:behind-mainline`) and does not close.
+  - _Close reasons:_ `built` (Franky's build session, after integrate);
+    `pivoted: <pivot ids>` (Franky's build session, when it raises its own pivot); the two pivot
+    obsoletions, `obsolete: Spec <old> superseded by <new> (pivot <p> confirmed)` and
+    `obsolete: Spec <old> escalated to Chart <new> (pivot <p> escalated)` (the human
+    confirming or escalating the pivot); `obsolete: container landed; carried by <signal>`
+    (the dispatch backstop, when its Checkpoint already landed and integrate is
+    refused); `withdrawn` (the human, `mugicrew withdraw <build>`);
+    `cancelled: <initiative>` (the human cancelling the Initiative sweeps
+    its member tree); and `obsolete: <id> of <parent> was retired` (a Draft whose
+    creating effort's bead was swept, closed by the dispatch tail).
   - _Notes:_ —
 - **Review** — one review pass over the Checkpoint, **pinned to the commit hash
   it reviewed**.
@@ -658,7 +791,8 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     rebases onto that base before fixing, so he fixes the tree that failed.
   - _Close reasons:_ `completed` (fixed with no `Rationale:` comment),
     `accepted: <rationale>`, `rejected: …`, `deferred: …`, `pivoted: <pivot ids>`,
-    `dismissed: <pivot id>` (an Ask Critique dropped by pivot triage) and
+    `dismissed: <pivot id>` (an Ask Critique dropped by pivot triage),
+    `withdrawn` (swept by a Build withdraw that drops its FR) and
     `obsolete: …`. Critiques closed before this naming keep plain `Closed`.
   - _Notes:_ See ADR 0152. A Critique is born discovered-from the bead that
     raised it, with the pivot (a refiled FR, discovered-from the pivot) and the
@@ -721,31 +855,42 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     advances past it, it is **obsoleted and respawned** off the new clean Review. A Chart's
     Approval is spawned by Nami once the Chart is drained and stamped, with no Review to succeed (parent edge only), and respawned at the new
     head when the branch advances; a Chart with nothing ahead of mainline gets none.
-  - _Auto-approve:_ while the `[approvals] auto_approve` setting is on (layered: the
-    machine-local override, then the shared config, then off), an unmarked
-    Approval is AFK: the loop dispatches it and an AFK Luffy session writes the
-    Decision Packet, ending its Approval History with the line for the layer in force
-    at run start: `auto-approved (AFK, Workspace auto-approve on)` (checked-in
-    config), `auto-approved (AFK, machine-local auto-approve on)` (machine-local),
-    or `auto-approved (AFK, auto-approve off at run start)` (flipped off after
-    dispatch); Go closes it `approved`. Off, or marked, it is HITL.
+  - _Auto-approve:_ an Approval's mode is live, decided by the `auto-approve:failed`
+    marker (HITL), then the **Approval rules** (first match), then the `[approvals]
+    auto_approve` setting (layered: the machine-local override, then the shared config,
+    then off) as the fallthrough. AFK Approvals are dispatched by the loop and an AFK
+    Luffy session writes the Decision Packet, ending its Approval History with the line
+    for the decision at run start: `auto-approved (AFK, Workspace auto-approve on)`
+    (checked-in config), `auto-approved (AFK, machine-local auto-approve on)`
+    (machine-local), `auto-approved (AFK, auto-approve off at run start)` (flipped off
+    after dispatch), or, rule-decided, `auto-approved (AFK, rule 3 local (**/*.rs))`;
+    Go closes it `approved`. HITL otherwise.
     A third consecutive failed AFK session adds the sticky `auto-approve:failed`
     **fallback marker**, which makes it an ordinary HITL Approval until it closes or
-    a human removes the label (ADR 0341, ADR 0346, ADR 0353).
-  - _Under gitlab:_ the Approval is AFK unless marked `auto-approve:failed`. Its session
-    writes the Decision Packet; Go then opens the Checkpoint's MR as a GitLab Draft (or
-    reuses the open one) with the Packet and the Landing's trailer block as its
-    description, records `MR:` and `MR link:`, and leaves the Approval open, awaiting
-    un-draft. The human's un-draft approves: the MR Watch closes it `approved`
-    (`approved (un-drafted on GitLab)`). Under auto-approve the MR opens not as a
-    GitLab Draft and Go closes the Approval. A re-approval closes at once when the MR is
-    still un-drafted and no pivot amended the Spec since the last approved Approval;
-    otherwise Go re-drafts the MR and it waits (ADR 0382).
+    a human removes the label (ADR 0341, ADR 0346, ADR 0353, ADR 0475).
+  - _Approval rule:_ a `[[approvals.rule]]` entry in either config layer: `mode`
+    (`hitl` | `afk`) plus ANDed match fields `paths`, `context`, `priority`,
+    `container`, each a list matching on any element. Local rules are checked before
+    shared ones, in file order; the first match decides. An Approval no rule matches
+    **falls through** to the Auto-approve setting. Any unusable rule makes every
+    Approval HITL (`rules unusable`); an unreadable changed-path set makes that
+    Approval HITL (`paths unreadable`). The TUI qualifies a rule-decided mode, e.g.
+    `HITL · rule 2 local (**/*.rs)`, numbered within its layer; the Graph drawer's
+    **mode by** field gives the full reason (ADR 0475).
+  - _Under gitlab:_ the Approval is dispatched AFK unless marked `auto-approve:failed`.
+    Its session writes the Decision Packet; Go then opens the Checkpoint's MR (or reuses
+    the open one) with the Packet and the Landing's trailer block as its description,
+    records `MR:` and `MR link:`. When its decided mode is HITL the MR is a GitLab Draft
+    and the Approval stays open, awaiting un-draft; the human's un-draft approves: the MR
+    Watch closes it `approved` (`approved (un-drafted on GitLab)`). When its decided mode
+    is AFK the MR opens ready and Go closes the Approval. A re-approval closes at once
+    when the MR is still un-drafted and no pivot amended the Spec since the last approved
+    Approval; otherwise Go re-drafts the MR and it waits (ADR 0382, ADR 0475).
   - _Carried:_ a **carried Approval** is one Go writes, closed approved at birth, when the
     head differs from the last approved one only by a renumber of the branch's own numbered
     files. It succeeds the Approval it carries, and its authority is that of its **origin**,
-    the first Approval up that chain that was not carried (ADR 0397, ADR 0398; ADR 0436
-    for a number one file leaves and another keeps).
+    the first Approval up that chain that was not carried (ADR 0397, ADR 0398, ADR 0436
+    (for a number one file leaves and another keeps)).
     _Avoid:_ auto-approved (that names an AFK session's stamp), skipped Approval.
 - **Decision Packet** — the written case for approving a Checkpoint, kept on its
   Approval and carried into its land commit (and, for a remote-truth Workspace,
@@ -889,7 +1034,9 @@ Each kind records a short **description** (top line), then as sub-bullets: its
     Checkpoint's is unparented and `related` to the landed Checkpoint. A Chart's is
     a child of the landed Chart, which stays open and unspecced while it is open.
   - _Notes:_ Drop and offshoot release a landed Chart to spec without the stranded
-    work; respin closes it `respun: <respin Chart>`. See ADR 0402, ADR 0407,
+    work; respin closes it `respun: <respin Chart>`. A stranded Build's after-build
+    Errand is held on the Remnant and carried or released by its exit (ADR 0499).
+    See ADR 0402, ADR 0407,
     ADR 0409, ADR 0434.
   _Avoid:_ Split, Recovery.
 - **Respin** — the Remnant exit that cuts a new container from fresh mainline,
@@ -986,15 +1133,19 @@ when the URL is unknown).
     An **idle** surgery is open and in progress, with no session running;
     `enter` on its row resumes it. Never "paused": that word is the loop's
     (Paused). See ADR 0091, ADR 0092, ADR 0093, ADR 0094, ADR 0095, ADR 0160, ADR 0162, ADR 0163.
-- **Amendment** — a decision appended to a Spec that replaces one FR's
-  mechanism while keeping its intent. It comes from an amended Pivot.
-  - _Owner:_ Zoro (writes it at triage)
+- **Amendment** — a decision appended to a Spec that overrides one FR: it
+  either replaces the FR's mechanism while keeping its intent (from an amended
+  Pivot) or drops the FR (from a Build's withdraw).
+  - _Owner:_ Zoro (writes it at triage); the human's withdraw writes a drop
   - _Structure:_ not a bead; a marked comment on the Spec
-  - _Operations:_ written by `mugicrew pivot amend`; read alongside the Spec
-    body; the latest Amendment for an FR overrides it.
+  - _Operations:_ written by `mugicrew pivot amend` or by `mugicrew withdraw
+    <build> --fr <n>` (one `AMENDMENT (<build>): FR <n> — dropped: <why>` per
+    dropped FR); read alongside the Spec body; the latest Amendment for an FR
+    overrides it. A dropped FR is neither required nor scope creep, and code
+    already on the branch for it stays.
   - _Notes:_ A Spec's effective content is its body plus its Amendments in
     order, so the Spec stays append-only. A superseding Spec folds them into
-    its body. See ADR 0044, ADR 0045.
+    its body. See ADR 0044, ADR 0045, ADR 0483.
 - **Errand** — a HITL walk-through of steps that change the external world
   (outside the bead graph and the code), such as creating a repo or minting a
   token.
@@ -1007,7 +1158,8 @@ when the URL is unknown).
     value-free `passed` per step, `amended` for an approved rewrite, one
     `stuck` on a stuck exit.
     Ordered only by `blocks` edges: after a land (blocked by the Checkpoint),
-    before a land (the Checkpoint blocked by it), or after another Errand.
+    before a land (the Checkpoint blocked by it), after another Errand, or
+    after a Build's work (blocked by each Build that delivers it).
     A Spec's `## Errands` entry may adopt an existing open Errand by id (`errand:
     <id>`): slicing files no duplicate and only adds its ordering edges.
   - _Operations:_ only a human launches or resumes it (`enter`/`b`); the loop never
@@ -1358,7 +1510,7 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   `mugicrew abort` or TUI `x`: its bead is paused _manual_ first, then its
   processes are terminated, and a live host cleans up as for a failure (ADR 0083).
   _Avoid:_ calling it abandoned, which leaves its claim and tree behind.
-- **Withdraw** — the human dropping one unfinished chain, one Errand, one Latch or one defog leaf, inside an
+- **Withdraw** — the human dropping one unfinished chain, one Errand, one Latch, one defog leaf or one Build, inside an
   Initiative or not: for a chain or an Errand, its unclosed head and every
   unclosed bead under it close with reason `withdrawn` and no successor, and
   their effort worktrees and branches go with them. A chain's withdraw also
@@ -1370,7 +1522,11 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   beads it blocked stay open and are released, and its `blocks` edges stay
   (ADR 0389). A withdrawn defog leaf (grilling, research or prototype) likewise
   closes alone with `withdrawn`, sweeping nothing, and is refused for an
-  escalation grilling while its chart-conflict is open (ADR 0417).
+  escalation grilling while its chart-conflict is open (ADR 0417). A withdrawn
+  Build closes alone with `withdrawn`: the Builds ordered after it stay open and
+  are **released**, and the open Critiques whose `FR:` line names an FR the
+  withdraw drops are **swept**, closing `withdrawn`; each dropped FR becomes an
+  Amendment on the Spec (ADR 0483).
   _Avoid:_ "abandon" (an abandoned effort), "cancel" for one chain, "reject"
   (a triage verdict on a Signal), "swept" for a before-closed Errand (swept is the
   Errands after).

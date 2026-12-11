@@ -1,0 +1,216 @@
+---
+id: troubleshooting
+title: Troubleshooting
+---
+
+{/* Draft from the grilling 'Final prose of the troubleshooting reference page'.
+    The Spec's Build moves it to site/learn/troubleshooting.mdx and points the
+    TUTORIAL-* links at the tutorial sections' real paths. */}
+
+# Troubleshooting
+
+This page is for when something is actually broken: nothing is moving, a bead is
+stuck, or a check fails. Find what you see, check that it is the right entry, then
+follow the fix. Expected detours, such as a Critique, are part of the flow and
+are taught in the [tutorial](/learn).
+
+## Before you start: what is it doing?
+
+Most questions are answered by these reads in the TUI:
+
+- **The header** shows the loop's state: `loop on`, `loop off`, `loop draining`, or `loop stopped`.
+- **A `●` on a row** means an effort is running on that bead right now.
+- **`d`** opens the bead's detail drawer. It shows the bead's labels, including any `paused` cause, its effort branch, and who claimed it.
+- **`t`** opens the transcript of the bead's latest session.
+- **`S`** lists the sessions running now, and **`#`** opens the Stats tab.
+
+From a shell: `mugicrew loop status`, `mugicrew ps`, `mugicrew transcript <bead>`.
+
+## A dead or stopped loop
+
+**What you see.** Nothing is being picked up. The header reads `loop off` or
+`loop stopped`.
+
+**Check.** `loop off` means no loop is running. That can be because you stopped it
+or because it crashed, and the TUI shows both the same way. `loop stopped`, in the
+warning colour, means the loop stopped itself after an automatic upgrade whose
+doctor check failed. The status line and the Loop menu give the reason.
+
+**Fix.**
+
+1. If it says `loop stopped`, first fix what [doctor](#doctor-failing) reports.
+2. Press `o` to open the Loop menu, then `s` to start the loop.
+3. If it goes off again soon after, read what it printed before it died, in
+   `.git/mugicrew/loop.out` (under the git common directory). That file is
+   cleared each time the loop starts, so read it before you start the loop again.
+
+From a shell: `mugicrew loop status`, then `mugicrew loop start`.
+
+## doctor failing
+
+**What you see.** `mugicrew doctor` prints a FAIL or warn row, or the loop
+stopped and told you to run doctor.
+
+**Check.** doctor checks that this machine and this Workspace are ready to run
+mugicrew: tools, the git repo, the bead graph, Agent Profiles, sync and backup. It
+only reads; it changes nothing. The TUI has no doctor view, so run it in a shell.
+
+**Fix.**
+
+1. Run `mugicrew doctor fix`. It applies every _safe_ fix, meaning ones that
+   change only this machine or clone and need no credentials. It then lists the
+   _manual_ fixes it left for you under "Left for you (manual)" and checks again.
+2. Do the manual fixes, then run `mugicrew doctor` again. It exits 0 when no
+   FAIL is left.
+3. If the loop had stopped, start it again (`o`, then `s`).
+
+doctor never changes the bead graph.
+
+## A stranded bead
+
+**What you see.** A bead is claimed (in progress), but its row has no `●`, it is
+not in the sessions list (`S`), and the loop leaves it alone.
+
+**Check.** Its effort died: a crash, a closed laptop, a killed process. It left
+its claim, and often its worktree and effort branch, behind. Press `d`. If the
+drawer says the bead is **claimed by** someone else, with a reading such as
+"no session on laptop-b", follow
+[claimed on another Device](#claimed-on-another-device) instead.
+
+**Fix.** Recover. Only you can start it.
+
+1. Press `x` on the row. The first press only reads what was left behind.
+2. A **Recover?** dialog names the leftovers it will clear. Press `y`.
+3. If the worktree holds changed files, a **Discard changes?** dialog asks to
+   drop them along with the tree. Press `y`, or `esc` to keep them and rescue
+   them yourself first.
+4. The status line reports what was recovered and any pause that is still left
+   (see [a paused bead](#a-paused-bead-or-latch)).
+
+If the TUI won't tell whether a process is still running, it opens no dialog,
+because it never forces. Check with `pgrep -a claude` and your own shells, then
+run `mugicrew recover --force <bead>`. If recover fails partway, the bead stays
+paused as _recovering_; run recover again.
+
+From a shell: `mugicrew recover` lists stranded beads;
+`mugicrew recover <bead> [--discard]`.
+
+### Claimed on another Device
+
+When two Devices share a Workspace, a bead claimed on the other one shows a dim
+reading after its row and in its drawer: "live on laptop-b", "no session on
+laptop-b, record 2h old", or "liveness unknown". If that Device really is gone
+(switched off, wiped, or its session long dead), release the claim from here:
+
+```bash
+bd unclaim <bead> --force
+```
+
+Don't use recover for these: it only repairs claims made on this Device.
+`mugicrew doctor` also warns when another Device's record is stale while it
+still holds claims.
+
+## A paused bead or Latch
+
+**What you see.** The row sits in the paused band, and the loop won't dispatch
+it.
+
+**Check.** Press `d`. The `paused` field names the cause:
+
+| Cause | What it means | What lifts it |
+| --- | --- | --- |
+| manual | You paused it, or you aborted its effort. | You: `p` |
+| abandoned | A force stop or quit left its effort behind. | Recover |
+| failing | Three runs in a row failed. | A clean run you start (`enter`), after you fix the cause |
+| integrate-conflict | Its work couldn't integrate onto its container's branch. | A later effort that integrates; `enter` retries it |
+| not-built | Its session ended without integrating any work. | A later effort that integrates; `enter` retries it |
+| behind-mainline | A Build is behind mainline and waits for a rebase. | A rebase you request (`n`, then `r`) |
+| unmet | A Latch's merge request was closed unmerged or is missing, or its environment is gone. | Itself, if the merge request is open again; or `enter` |
+| foreign-hold | Another Device holds its branch. | Itself |
+| profile, context | Its Agent Profile or context label can't be resolved. | Itself, once the config or label is fixed |
+| checkup | A Checkup is open on it. | The Checkup's end |
+| recovering | A recover failed partway. | Running recover again |
+
+**Fix.** Fix what the cause names, then lift the pause the way its row says.
+`p` lifts only a _manual_ pause (the key reads _unpause_); `enter` runs the bead
+now, which retries _failing_, _integrate-conflict_, _not-built_, _unmet_,
+_profile_ and _foreign-hold_. The CLI has no unpause verb; from a shell,
+`bd label remove <bead> paused:<cause>`.
+
+**A Latch.** A Latch pauses as _unmet_ when its merge request is closed unmerged
+or missing. A Jira ticket that can't be read pauses it as _failing_ after three
+tries. If the ticket or merge request is gone for good, press `X` on the Latch
+to withdraw it, and confirm (`mugicrew withdraw <latch>`). To hold the work
+again on one that exists, see `latch` on [CLI verbs](/learn/cli-verbs).
+
+## An effort to abort
+
+**What you see.** An effort is running (`●`), but it is on the wrong track or
+taking too long.
+
+**Check.** Press `t` to read its transcript and make sure it is the one.
+
+**Fix.**
+
+1. Press `x` on the row. The **Abort effort?** dialog says it pauses the bead
+   (_manual_) and stops its running effort.
+2. Press `y`. The status line names the processes it stopped.
+3. When you want it to run again, press `p` to lift the pause.
+
+Abort only pauses and stops. It doesn't unclaim the bead or delete its
+worktree. From a shell: `mugicrew abort <bead>`.
+
+## A land conflict
+
+**What you see.** A Checkpoint's row reads `conflict`, and under it is a row
+_Checkpoint … conflicts with main_. For a Chart, the row is a chart-conflict.
+
+**Check.** Main moved after the branch was cut, and the land couldn't rebase the
+branch onto it cleanly: someone changed, on main, the same lines the branch
+changed. The Landing stopped without landing anything and filed the conflict.
+This is the crew's to fix, not yours. Franky rebases the branch onto main and
+resolves the conflict. Because the branch has changed, a fresh Review runs and a
+fresh Approval comes back to you under **Actionable**: what you approve is
+always the exact code that lands. It is broken only if the conflict row pauses
+or keeps failing; then see [A paused bead or Latch](#a-paused-bead-or-latch).
+
+**Fix.**
+
+1. Usually nothing: wait for Franky and the fresh Review.
+2. When the Approval is back under Actionable, press `enter` and approve again.
+   Its Execution Notes say how the conflict was resolved, and its Approval
+   History shows your earlier approval, undone by the conflict.
+
+**Head one off.** If you know main has moved since a Chart or Checkpoint was cut,
+ask the crew to rebase it before you approve: put the cursor on it, press `n`,
+then `r`. That files the same kind of row as a land conflict, and Franky handles
+it before the land instead of during it. From a shell: `mugicrew rebase <id>`.
+
+## A broken bead
+
+**What you see.** A bead is just wrong: a malformed field, a missing edge, or a
+state the loop can't make sense of. It sits still with no pause you can explain.
+
+**Check.** Press `d` and `t` to see what it holds and what its last session
+said. If its effort died instead, it is [stranded](#a-stranded-bead).
+
+**Fix.** A Checkup: Chopper diagnoses the bead with you and repairs it.
+
+1. Select the bead on any tab that lists beads (Ideate, Defog, Execute, Graph,
+   Initiatives) and press `c`.
+2. Describe what looks wrong in one line, or leave it blank. Chopper's session
+   opens in a pane; work through it together.
+3. While the [Checkup](/learn/bead-glossary#checkup) is open, the bead is paused
+   as _checkup_. The pause lifts when the session ends, either as repaired or as
+   not a fault in the bead.
+
+From a shell:
+`mugicrew checkup <bead> --problem "the Build shows closed but its branch was never integrated"`.
+
+## Covered elsewhere
+
+- **A Pivot** freezes a Checkpoint until you decide it. See the aside in
+  [tutorial section 6](TUTORIAL-6).
+- **Installation problems:** [the install guide](/try/install).
+
+Every command on this page is on [CLI verbs](/learn/cli-verbs).

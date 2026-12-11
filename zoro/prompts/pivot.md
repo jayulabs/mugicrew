@@ -43,11 +43,15 @@ never send the human to a bead id or to `bd show` in place of its content.
   pivot, as for a Signal.
 
 - The Checkpoint's held Errands, raising or not: the open `kind:errand` rows from
-  the same `bd dep list %[2]s --direction=down -t blocks --json` read. A
-  confirm or escalate must account for each.
+  the same `bd dep list %[2]s --direction=down -t blocks --json` read, and the
+  open `kind:errand` rows blocked by any of the Checkpoint's Builds (the
+  `kind:build` children of `bd dep list %[2]s --direction=up -t parent-child --json`;
+  read each with `bd dep list <buildID> --direction=up -t blocks --json`). Each
+  Errand appears once even when it is in both sets. A confirm or escalate must
+  account for each.
 
 - The Checkpoint's open filed Critiques: the open `kind:critique` children of
-  `bd dep list %[2]s --direction=down -t parent-child --json` whose body or notes
+  `bd dep list %[2]s --direction=up -t parent-child --json` whose body or notes
   carry a `Source:` line (a reviewer's Merge Request comment). `bd show` each. A
   confirm or escalate sweeps them closed, so each needs a fold or leave-out
   decision.
@@ -145,15 +149,23 @@ Errand, naming which Critique to wait for.
 
 ### Held Errands on confirm and escalate
 
-An Errand holds the Checkpoint's land and the sweep neither closes nor carries it,
-so the corrected Spec must re-hold it. In step 1 of Confirm, list the held Errands
-(the open `kind:errand` rows from step 2, raising or not) and put each to the
-human: adopt it or leave it out. Write each adopted Errand into the corrected
-Spec's `## Errands` as `### <Errand title>`, `errand: <id>`, `before: land`, with no
-Steps body. An Errand left out stays open for the human to abandon.
+An Errand holds the Checkpoint's land, or waits on one of its Builds
+(`after: build`), and the sweep neither closes nor carries it, so the corrected
+Spec must re-declare it. In step 1 of Confirm, list the held Errands (the open
+`kind:errand` rows from step 2, raising or not, from both sources) and put each
+to the human: adopt it or leave it out. Write each adopted Errand into the
+corrected Spec's `## Errands` as `### <Errand title>`, `errand: <id>`, then
+`after: build <work>` naming the corrected Spec's Implementation Decision that
+now delivers the work (for an Errand blocked by a Build), then `before: land` if
+the Errand also blocked the old Checkpoint, with no Steps body. An Errand left
+out stays open for the human to abandon.
 
 On escalate, the evidence must name each held Errand and whether the human wants it
 adopted; the new Chart's Spec carries the entry.
+
+The sweep is unchanged: an Errand blocked only by a Build is released until the
+corrected slice re-adds its edges. Nothing holds it in the gap, since only a
+human launches an Errand and the human has just decided on it.
 
 ### Dismiss
 
@@ -196,7 +208,9 @@ confirmed, write no dismiss or amend.
 
 1. Write the corrected Spec with the human: the old body with every
    `AMENDMENT` folded into the FR it names (latest wins), so it
-   starts with no Amendments; the confirmed FR, fixed; every unfinished FR
+   starts with no Amendments; each dropped FR
+   (`AMENDMENT (<build>): FR <n> — dropped: <why>`) removed from its FR list with
+   the drop noted; the confirmed FR, fixed; every unfinished FR
    carried by the sibling pivots and by the raising beads. Agree a title (what is built, no
    kind prefix; default the old Spec's).
 

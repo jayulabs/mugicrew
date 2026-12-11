@@ -336,7 +336,9 @@ func reconcileSpec(ctx contract.Ctx, spec bd.Bead) error {
 			_, err = repoCut(r, checkpointBranch(checkpointID), base)
 		}
 	} else {
-		_, err = cutBranch(checkpointBranch(checkpointID), base)
+		if err = stampCut(spec, checkpointID, "", checkpointBranch(checkpointID)); err == nil {
+			_, err = cutBranch(checkpointBranch(checkpointID), base)
+		}
 	}
 	if err != nil {
 		return err

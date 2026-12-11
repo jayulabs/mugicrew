@@ -131,9 +131,9 @@ func TestModeOfApprovalFollowsAutoApproveSnapshot(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			SetAutoApprove(tc.on)
+			SetApprovalModes(map[string]Mode{"b1": decided(tc.on)})
 			t.Cleanup(ResetModeSnapshots)
-			if got := ModeOf(tc.kind, tc.labels); got != tc.want {
+			if got := ModeOf("b1", tc.kind, tc.labels); got != tc.want {
 				t.Errorf("ModeOf(%s, %v) = %s, want %s", tc.kind, tc.labels, got, tc.want)
 			}
 		})
@@ -141,15 +141,15 @@ func TestModeOfApprovalFollowsAutoApproveSnapshot(t *testing.T) {
 }
 
 func TestModeOfUnknownKindIsHITL(t *testing.T) {
-	SetAutoApprove(true)
+	SetApprovalModes(map[string]Mode{"b1": AFK})
 	t.Cleanup(ResetModeSnapshots)
-	if got := ModeOf("nope", nil); got != HITL {
+	if got := ModeOf("b1", "nope", nil); got != HITL {
 		t.Errorf("ModeOf(unknown) = %s, want hitl", got)
 	}
 }
 
 func TestLookupStaysStaticWhileAutoApproveIsOn(t *testing.T) {
-	SetAutoApprove(true)
+	SetApprovalModes(map[string]Mode{"b1": AFK})
 	t.Cleanup(ResetModeSnapshots)
 	e, err := Lookup(contract.KindApproval)
 	if err != nil || e.Mode != HITL {
@@ -158,10 +158,10 @@ func TestLookupStaysStaticWhileAutoApproveIsOn(t *testing.T) {
 }
 
 func TestIsModeUnknownKindIsInNoMode(t *testing.T) {
-	if IsMode("nope", nil, HITL) || IsMode("nope", nil, AFK) {
+	if IsMode("b1", "nope", nil, HITL) || IsMode("b1", "nope", nil, AFK) {
 		t.Error("IsMode(unknown) true, want false for both modes")
 	}
-	if !IsMode(contract.KindResearch, nil, AFK) || IsMode(contract.KindResearch, nil, HITL) {
+	if !IsMode("b1", contract.KindResearch, nil, AFK) || IsMode("b1", contract.KindResearch, nil, HITL) {
 		t.Error("IsMode(research) should be AFK only")
 	}
 }
@@ -185,10 +185,10 @@ func TestModeOfApprovalUnderGitlabIsAFKUnlessMarked(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			SetAutoApprove(tc.auto)
+			SetApprovalModes(map[string]Mode{"b1": decided(tc.auto)})
 			SetGitlab(tc.gitlab)
 			t.Cleanup(ResetModeSnapshots)
-			if got := ModeOf(contract.KindApproval, tc.labels); got != tc.want {
+			if got := ModeOf("b1", contract.KindApproval, tc.labels); got != tc.want {
 				t.Errorf("ModeOf = %s, want %s", got, tc.want)
 			}
 		})
@@ -203,5 +203,47 @@ func TestRemnantOwnerFollowsTheLandedContainer(t *testing.T) {
 		if got := RemnantOwner(k); got != "zoro" {
 			t.Errorf("%q Remnant owner = %q, want zoro", k, got)
 		}
+	}
+}
+
+func TestBranchRuleCoversEveryKind(t *testing.T) {
+	for k := range table {
+		if _, ok := branchRules[k]; !ok {
+			t.Errorf("kind %s has no branch rule", k)
+		}
+	}
+	for _, k := range []contract.Kind{contract.KindSurvey, contract.KindBuild, contract.KindApproval, contract.KindLanding, contract.KindMRWatch} {
+		if BranchOf(k) != BranchParent {
+			t.Errorf("%s: %q, want parent", k, BranchOf(k))
+		}
+	}
+	for _, k := range []contract.Kind{contract.KindInitiative, contract.KindErrand, contract.KindLatch, contract.KindDiscussion, contract.KindCheckup, contract.KindSpec, contract.KindRollback, contract.KindSignal} {
+		if BranchOf(k) != BranchNone {
+			t.Errorf("%s: %q, want none", k, BranchOf(k))
+		}
+	}
+}
+
+// decided is the Decision mode a fallthrough gives with the bool on or off.
+func decided(on bool) Mode {
+	if on {
+		return AFK
+	}
+	return HITL
+}
+
+// An Approval whose ID is not in the snapshot reads HITL, whatever other IDs hold.
+func TestModeOfApprovalAbsentFromSnapshotIsHITL(t *testing.T) {
+	SetApprovalModes(map[string]Mode{"other": AFK})
+	t.Cleanup(ResetModeSnapshots)
+	if got := ModeOf("b1", contract.KindApproval, nil); got != HITL {
+		t.Errorf("absent ID = %s, want hitl", got)
+	}
+	if got := ModeOf("other", contract.KindApproval, nil); got != AFK {
+		t.Errorf("present ID = %s, want afk", got)
+	}
+	ResetModeSnapshots()
+	if got := ModeOf("other", contract.KindApproval, nil); got != HITL {
+		t.Errorf("after reset = %s, want hitl", got)
 	}
 }

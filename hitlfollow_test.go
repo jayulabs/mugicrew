@@ -110,3 +110,38 @@ func TestHitlFollow(t *testing.T) {
 
 func ftoa(f float64) string { b, _ := json.Marshal(f); return string(b) }
 func itoa(i int) string     { b, _ := json.Marshal(i); return string(b) }
+
+// A failed afk-tail write is recorded in the event log the follower names on argv, next to
+// hitl.continued (FR 26): the follower's default logger is stderr's, which nobody reads.
+func TestHitlFollowWorklogFailureInEventLog(t *testing.T) {
+	stubCommonDir(t) // the follower's marker write goes to a temp common dir, not the checkout's
+	exited := time.Now().UTC()
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	os.MkdirAll(filepath.Join(cfg, "projects", "p"), 0o755)
+	os.WriteFile(filepath.Join(cfg, "projects", "p", "d1.jsonl"),
+		[]byte(`{"type":"assistant","timestamp":"`+exited.Add(10*time.Second).Format(time.RFC3339Nano)+"\"}\n"), 0o644)
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, ".mugicrew"), 0o755)
+	os.WriteFile(filepath.Join(root, ".mugicrew", "config.toml"), []byte("[worklog]\nenabled = true\n"), 0o644)
+	log := filepath.Join(t.TempDir(), "events.jsonl")
+	var out bytes.Buffer
+	err := runHitlFollow([]string{"--bead=mc-x", "--session=src", "--crewmate=nami", "--continued_in=d1",
+		"--exited_at=" + exited.Format(time.RFC3339Nano), "--events=" + log, "--baseline={}",
+		"--worklog_session=key", "--worklog_root=" + root, "--worklog_beads=" + filepath.Join(t.TempDir(), "no-graph")},
+		claudecode.FollowWait{Idle: 50 * time.Millisecond, Ceiling: time.Hour, Poll: 5 * time.Millisecond}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs, _, _ := eventlog.Read(log)
+	var got []string
+	for _, e := range evs {
+		got = append(got, e.Msg)
+		if e.Msg == "worklog.failed" && e.Raw["kind"] != "afk-tail" {
+			t.Errorf("worklog.failed = %v", e.Raw)
+		}
+	}
+	if len(got) != 2 || got[0] != "worklog.failed" || got[1] != "hitl.continued" {
+		t.Errorf("events = %v", got)
+	}
+}

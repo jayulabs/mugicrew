@@ -352,6 +352,23 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 	})
 
+	t.Run("SetField Notes writes the whole notes, replacing any, and Show reads it back", func(t *testing.T) {
+		id := create(t, bd.CreateSpec{Title: "notes"})
+		holder := create(t, bd.CreateSpec{Title: "holder"})
+		if err := c.Claim(holder, "open"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.AppendNotes(id, "old line"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetField(id, bd.Notes, "new notes\nline two", bd.UnderClaim(holder)); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := c.Show(id); err != nil || strings.TrimSpace(b.Notes) != "new notes\nline two" {
+			t.Fatalf("Show notes = %q, %v; want the whole new notes", b.Notes, err)
+		}
+	})
+
 	t.Run("SetField Parent re-parents a bead and an empty value clears its parent, and Show reads both back", func(t *testing.T) {
 		p1 := create(t, bd.CreateSpec{Type: "epic", Title: "parent one"})
 		p2 := create(t, bd.CreateSpec{Type: "epic", Title: "parent two"})
@@ -483,8 +500,8 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 	t.Run("unclaim refuses an in_progress bead held by someone else", func(t *testing.T) {
 		id := held(t)
 		err := c.Unclaim(id, "someone-else")
-		if err == nil || !strings.Contains(err.Error(), "assignee mismatch") {
-			t.Fatalf("Unclaim(mismatch) = %v, want an assignee mismatch", err)
+		if !errors.Is(err, bd.ErrGuardRefused) || !strings.Contains(err.Error(), "assignee mismatch") {
+			t.Fatalf("Unclaim(mismatch) = %v, want an ErrGuardRefused assignee mismatch", err)
 		}
 		if b := show(t, id); b.Status != "in_progress" || b.Assignee != string(bd.Mine()) {
 			t.Fatalf("refusal wrote: %s held by %q", b.Status, b.Assignee)
@@ -498,8 +515,8 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 				t.Fatal(err)
 			}
 			err := c.Unclaim(id, guard)
-			if err == nil || !strings.Contains(err.Error(), "cannot unclaim closed issue") {
-				t.Fatalf("Unclaim(closed, guard %q) = %v, want cannot unclaim closed issue", guard, err)
+			if !errors.Is(err, bd.ErrGuardRefused) || !strings.Contains(err.Error(), "cannot unclaim closed issue") {
+				t.Fatalf("Unclaim(closed, guard %q) = %v, want an ErrGuardRefused cannot unclaim closed issue", guard, err)
 			}
 			if b := show(t, id); b.Status != "closed" || b.Assignee != string(bd.Mine()) {
 				t.Fatalf("refusal wrote: %s held by %q", b.Status, b.Assignee)
@@ -522,8 +539,8 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		id := held(t)
 		set(t, id, "blocked", string(bd.Mine()))
 		err := c.Unclaim(id, bd.Mine())
-		if err == nil || !strings.Contains(err.Error(), "failed to unclaim issue "+id+": no matching row") {
-			t.Fatalf("Unclaim(blocked) = %v, want no matching row", err)
+		if !errors.Is(err, bd.ErrGuardRefused) || !strings.Contains(err.Error(), "failed to unclaim issue "+id+": no matching row") {
+			t.Fatalf("Unclaim(blocked) = %v, want an ErrGuardRefused no matching row", err)
 		}
 		if b := show(t, id); b.Status != "blocked" || b.Assignee != string(bd.Mine()) {
 			t.Fatalf("refusal wrote: %s held by %q", b.Status, b.Assignee)
@@ -537,11 +554,33 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 		set(t, id, "closed", "someone-else")
 		err := c.Unclaim(id, bd.Mine())
-		if err == nil || !strings.Contains(err.Error(), "cannot unclaim closed issue") {
-			t.Fatalf("Unclaim(closed, held by another) = %v, want cannot unclaim closed issue", err)
+		if !errors.Is(err, bd.ErrGuardRefused) || !strings.Contains(err.Error(), "cannot unclaim closed issue") {
+			t.Fatalf("Unclaim(closed, held by another) = %v, want an ErrGuardRefused cannot unclaim closed issue", err)
 		}
 		if b := show(t, id); b.Status != "closed" || b.Assignee != "someone-else" {
 			t.Fatalf("refusal wrote: %s held by %q", b.Status, b.Assignee)
+		}
+	})
+
+	t.Run("reassign refuses a holder that changed, a blocked bead and a closed bead", func(t *testing.T) {
+		type row struct {
+			name, status, holder string
+			from                 bd.IfAssignee
+		}
+		for _, r := range []row{
+			{"holder changed", "in_progress", "someone-else", bd.Mine()},
+			{"blocked", "blocked", "someone-else", "someone-else"},
+			{"closed", "closed", "someone-else", "someone-else"},
+		} {
+			id := held(t)
+			set(t, id, r.status, r.holder)
+			err := c.Reassign(id, r.from, "in_progress")
+			if !errors.Is(err, bd.ErrGuardRefused) {
+				t.Fatalf("Reassign(%s) = %v, want ErrGuardRefused", r.name, err)
+			}
+			if b := show(t, id); b.Status != r.status || b.Assignee != r.holder {
+				t.Fatalf("Reassign(%s) refusal wrote: %s held by %q", r.name, b.Status, b.Assignee)
+			}
 		}
 	})
 
@@ -929,6 +968,72 @@ func Contract(t *testing.T, mk func(t *testing.T) bd.Core, set func(t *testing.T
 		}
 		if b := show(t, old); b.Status != "closed" {
 			t.Fatalf("superseded blocked bead = %s", b.Status)
+		}
+	})
+
+	// A Chart respin publishes through PublishAll, one atomic Batch: it closes a child, then its
+	// parent whose last open child that was, and closes a bead that still has an open blocker.
+	t.Run("a batch closes a child and then its open parent, and closes a bead that has an open blocker", func(t *testing.T) {
+		parent := create(t, bd.CreateSpec{Title: "parent"})
+		kid := create(t, bd.CreateSpec{Title: "kid", Parent: parent})
+		blocked := create(t, bd.CreateSpec{Title: "blocked"})
+		blocker := create(t, bd.CreateSpec{Title: "blocker"})
+		if err := c.AddEdge(blocked, blocker, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Batch([]bd.Op{bd.CloseOp(kid, "done"), bd.CloseOp(parent, "done"), bd.CloseOp(blocked, "done")}); err != nil {
+			t.Fatalf("Batch(close child, close parent, close blocked) = %v", err)
+		}
+		for _, id := range []string{kid, parent, blocked} {
+			if b := show(t, id); b.Status != "closed" {
+				t.Fatalf("%s = %s after the batch; want closed", id, b.Status)
+			}
+		}
+		if b := show(t, blocker); b.Status == "closed" {
+			t.Fatal("the blocker closed with the batch")
+		}
+	})
+
+	t.Run("an edge row carries the far bead's kind, status and title as Show reads them", func(t *testing.T) {
+		far := create(t, bd.CreateSpec{Title: "far title", Labels: []string{"kind:pivot"}})
+		near := create(t, bd.CreateSpec{Title: "near"})
+		if err := c.AddEdge(near, far, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		want := show(t, far)
+		rows, err := c.Edges(near, bd.Down, "blocks")
+		if err != nil || len(rows) != 1 || rows[0].ID != far {
+			t.Fatalf("Edges(near, down, blocks) = %+v, %v; want far", rows, err)
+		}
+		if r := rows[0]; r.Kind != want.Kind || r.Status != want.Status || r.Title != want.Title || want.Kind == "" || want.Title != "far title" {
+			t.Fatalf("edge row = kind %q status %q title %q; Show reads kind %q status %q title %q", r.Kind, r.Status, r.Title, want.Kind, want.Status, want.Title)
+		}
+		up, err := c.Edges(far, bd.Up, "blocks")
+		if err != nil || len(up) != 1 || up[0].Status != "open" || up[0].Title != "near" {
+			t.Fatalf("Edges(far, up, blocks) = %+v, %v; want near, open", up, err)
+		}
+	})
+
+	t.Run("Edges(child, Down, parent-child) reads back its parent", func(t *testing.T) {
+		parent := create(t, bd.CreateSpec{Title: "the parent"})
+		kid := create(t, bd.CreateSpec{Title: "the kid", Parent: parent})
+		rows, err := c.Edges(kid, bd.Down, "parent-child")
+		if err != nil || len(rows) != 1 || rows[0].ID != parent || rows[0].Type != "parent-child" || rows[0].Title != "the parent" {
+			t.Fatalf("Edges(kid, down, parent-child) = %+v, %v; want the parent", rows, err)
+		}
+	})
+
+	t.Run("a create's priority reads back through Show, and an unset one is P2", func(t *testing.T) {
+		p0, p4 := 0, 4
+		for _, tc := range []struct {
+			name string
+			p    *int
+			want int
+		}{{"unset", nil, 2}, {"P0", &p0, 0}, {"P4", &p4, 4}} {
+			id := create(t, bd.CreateSpec{Title: "prio " + tc.name, Priority: tc.p})
+			if b := show(t, id); b.Priority != tc.want {
+				t.Fatalf("%s: Show priority = %d, want %d", tc.name, b.Priority, tc.want)
+			}
 		}
 	})
 

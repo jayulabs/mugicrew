@@ -3,6 +3,7 @@ package luffy
 import (
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/approvalmode"
 	"os"
 	"os/exec"
 	"slices"
@@ -183,7 +184,7 @@ type afkRun struct {
 func stubAFK(t *testing.T, r *afkRun) {
 	t.Helper()
 	r.f = stubGraph(t, "ws-spec", nil)
-	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{On: true, Source: "config.toml"} })
+	swap(t, &ResolveApproval, fakeDecision(AutoApprove{On: true, Source: "config.toml"}))
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyLocal, nil })
 	r.f.Mutate("ws-appr", func(b *bd.Bead) {
 		b.Description = git.CommitPin(afkPin)
@@ -642,17 +643,45 @@ func TestApprovalPromptAFKHasNoHumanReferenceAndJoinsWithBlankLine(t *testing.T)
 	}
 }
 
-// The closing line is picked by the layer in force, not by what was shadowed.
+// AutoApprove is a faked auto-approve read for fakeDecision.
+type AutoApprove struct {
+	On     bool
+	Source string
+}
+
+// fakeDecision is a fallthrough Decision for an auto-approve read.
+func fakeDecision(a AutoApprove) func(bd.Bead, bd.Bead) approvalmode.Decision {
+	return func(bd.Bead, bd.Bead) approvalmode.Decision {
+		m := registry.HITL
+		if a.On {
+			m = registry.AFK
+		}
+		return approvalmode.Decision{Mode: m, Reason: approvalmode.Fallthrough, Source: a.Source}
+	}
+}
+
+// ruleDecision is a rule-decided Decision.
+func ruleDecision(m registry.Mode) approvalmode.Decision {
+	return approvalmode.Decision{Mode: m, Reason: approvalmode.Rule, Index: 3, Layer: "local", Label: "**/*.rs"}
+}
+
+// The closing line is a function of the run-start Decision (FR 21–23); the three
+// fallthrough lines are today's, byte for byte.
 func TestAFKHistoryLine(t *testing.T) {
+	hitlRule := approvalmode.Decision{Mode: registry.HITL, Reason: approvalmode.Rule, Index: 2, Layer: "config.toml", Label: "**/*.rs"}
 	for name, c := range map[string]struct {
-		in   AutoApprove
+		in   approvalmode.Decision
 		want string
 	}{
-		"local on":                  {AutoApprove{On: true, Source: "local"}, localHistoryLine},
-		"shared on":                 {AutoApprove{On: true, Source: "config.toml"}, workspaceHistoryLine},
-		"local off over shared on":  {AutoApprove{On: false, Source: "local"}, offHistoryLine},
-		"unusable local, shared on": {AutoApprove{On: true, Source: "config.toml"}, workspaceHistoryLine},
-		"off":                       {AutoApprove{Source: "default"}, offHistoryLine},
+		"local on":                 {fakeDecision(AutoApprove{On: true, Source: "local"})(bd.Bead{}, bd.Bead{}), "auto-approved (AFK, machine-local auto-approve on)"},
+		"shared on":                {fakeDecision(AutoApprove{On: true, Source: "config.toml"})(bd.Bead{}, bd.Bead{}), "auto-approved (AFK, Workspace auto-approve on)"},
+		"off":                      {fakeDecision(AutoApprove{Source: "default"})(bd.Bead{}, bd.Bead{}), "auto-approved (AFK, auto-approve off at run start)"},
+		"local off over shared on": {fakeDecision(AutoApprove{Source: "local"})(bd.Bead{}, bd.Bead{}), "auto-approved (AFK, auto-approve off at run start)"},
+		"rule afk":                 {ruleDecision(registry.AFK), "auto-approved (AFK, rule 3 local (**/*.rs))"},
+		"rule says hitl":           {hitlRule, "auto-approved (AFK, rule 2 config.toml (**/*.rs) says HITL at run start)"},
+		"rules unusable":           {approvalmode.Decision{Mode: registry.HITL, Reason: approvalmode.Unusable}, "auto-approved (AFK, rules unusable at run start)"},
+		"paths unreadable":         {approvalmode.Decision{Mode: registry.HITL, Reason: approvalmode.PathsUnreadable}, "auto-approved (AFK, paths unreadable at run start)"},
+		"long label whole":         {approvalmode.Decision{Mode: registry.AFK, Reason: approvalmode.Rule, Index: 1, Layer: "local", Label: "context mugicrew · priority P0,P1"}, "auto-approved (AFK, rule 1 local (context mugicrew · priority P0,P1))"},
 	} {
 		if got := afkHistoryLine(c.in); got != c.want {
 			t.Errorf("%s: line = %q, want %q", name, got, c.want)
@@ -666,9 +695,9 @@ func TestRunApprovalLineFollowsSource(t *testing.T) {
 	r := &afkRun{body: afkPacket(afkPin, localHistoryLine), out: "Approved: x"}
 	stubAFK(t, r)
 	reads := 0
-	swap(t, &ReadAutoApprove, func() AutoApprove {
+	swap(t, &ResolveApproval, func(bd.Bead, bd.Bead) approvalmode.Decision {
 		reads++
-		return AutoApprove{On: true, Source: "local"}
+		return fakeDecision(AutoApprove{On: true, Source: "local"})(bd.Bead{}, bd.Bead{})
 	})
 	if err := runAFK(r); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -681,7 +710,7 @@ func TestRunApprovalLineFollowsSource(t *testing.T) {
 	}
 	w := &afkRun{body: afkPacket(afkPin, workspaceHistoryLine), out: "Approved: x"}
 	stubAFK(t, w)
-	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{On: true, Source: "local"} })
+	swap(t, &ResolveApproval, fakeDecision(AutoApprove{On: true, Source: "local"}))
 	err := runAFK(w)
 	if err == nil || !strings.Contains(err.Error(), localHistoryLine) || len(w.closes) != 0 {
 		t.Errorf("Workspace line under a local run: err %v, closes %v; want a refusal naming %q", err, w.closes, localHistoryLine)
@@ -737,7 +766,7 @@ func TestRunApprovalGitlabAutoApproveOffOpensDraftMRAndWaits(t *testing.T) {
 	r := &afkRun{body: afkPacket(afkPin, ""), out: "Approved: x"}
 	stubAFK(t, r)
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
+	swap(t, &ResolveApproval, fakeDecision(AutoApprove{Source: "default"}))
 	var opened []string
 	swap(t, &ApprovalMR.Open, func(c, a bd.Bead, draft bool) error {
 		opened = append(opened, fmt.Sprintf("%s %s draft=%v", c.ID, a.ID, draft))
@@ -757,6 +786,34 @@ func TestRunApprovalGitlabAutoApproveOffOpensDraftMRAndWaits(t *testing.T) {
 	}
 }
 
+// Under gitlab a rule-HITL Decision opens a Draft MR and waits; a rule-AFK Decision
+// opens a ready MR and the Approval closes, whatever the bool says.
+func TestRunApprovalGitlabRuleDecisionChoosesDraftOrReady(t *testing.T) {
+	for name, c := range map[string]struct {
+		d     approvalmode.Decision
+		body  string
+		draft bool
+	}{
+		"rule hitl": {ruleDecision(registry.HITL), afkPacket(afkPin, ""), true},
+		"rule afk":  {ruleDecision(registry.AFK), afkPacket(afkPin, "auto-approved (AFK, rule 3 local (**/*.rs))"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &afkRun{body: c.body, out: "Approved: x"}
+			stubAFK(t, r)
+			swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
+			swap(t, &ResolveApproval, func(bd.Bead, bd.Bead) approvalmode.Decision { return c.d })
+			var drafts []bool
+			swap(t, &ApprovalMR.Open, func(_, _ bd.Bead, draft bool) error { drafts = append(drafts, draft); return nil })
+			if err := runAFK(r); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if !slices.Equal(drafts, []bool{c.draft}) {
+				t.Errorf("draft opens = %v, want [%v]", drafts, c.draft)
+			}
+		})
+	}
+}
+
 // The wait variant refuses an auto-approved ending (only auto-approve may write it) and
 // an unwritten Packet.
 func TestRunApprovalGitlabWaitVariantChecksPacket(t *testing.T) {
@@ -769,7 +826,7 @@ func TestRunApprovalGitlabWaitVariantChecksPacket(t *testing.T) {
 			r := &afkRun{body: body, out: "Approved: x"}
 			stubAFK(t, r)
 			swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-			swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
+			swap(t, &ResolveApproval, fakeDecision(AutoApprove{Source: "default"}))
 			swap(t, &ApprovalMR.Open, func(bd.Bead, bd.Bead, bool) error { t.Error("MR opened"); return nil })
 			if err := runAFK(r); err == nil || len(r.closes) != 0 {
 				t.Errorf("err %v closes %v, want an error and no close", err, r.closes)
@@ -788,7 +845,7 @@ func reapprovalRun(t *testing.T, draft bool, approvals, pivots []bd.Bead) (r *af
 	r = &afkRun{body: afkPacket(afkPin, ""), out: "Approved: x"}
 	stubAFK(t, r)
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
-	swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
+	swap(t, &ResolveApproval, fakeDecision(AutoApprove{Source: "default"}))
 	swap(t, &ApprovalMR.Draft, func(bd.Bead) (bool, bool, error) { return true, draft, nil })
 	for _, a := range approvals {
 		a.Parent = "ws-cp"
@@ -1009,7 +1066,7 @@ func stubChartAFK(t *testing.T, r *afkRun, auto bool) {
 	chartParent(t, r.f)
 	swap(t, &git.LandStrategyName, func() (string, error) { return git.LandStrategyGitlab, nil })
 	if !auto {
-		swap(t, &ReadAutoApprove, func() AutoApprove { return AutoApprove{Source: "default"} })
+		swap(t, &ResolveApproval, fakeDecision(AutoApprove{Source: "default"}))
 	}
 }
 

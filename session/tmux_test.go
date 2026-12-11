@@ -19,6 +19,7 @@ import (
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/claudecode"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/luffy"
@@ -265,6 +266,49 @@ func TestHitlRunPublishesDrafts(t *testing.T) {
 			}
 			if a := evs[1].Attrs; len(evs) == 3 && (a["creator"] != "grl.1" || a["bead"] != "grl.1" || a["session"] != "s") {
 				t.Errorf("%s attrs = %v, want creator and the session's attrs", evs[1].Name, a)
+			}
+		})
+	}
+}
+
+// A clean exit syncs once with trigger publish right after its Drafts publish; a failed
+// publish, a non-zero exit and a drop sync nothing.
+func TestHitlRunSyncsAfterPublish(t *testing.T) {
+	origRun, origRemove, origSync := runAgent, removeWorktree, syncPublished
+	defer func() { runAgent, removeWorktree, syncPublished = origRun, origRemove, origSync }()
+	for _, tc := range []struct {
+		name   string
+		agent  func([]string, <-chan struct{}) error
+		pubErr error
+		want   int
+	}{
+		{"clean", func([]string, <-chan struct{}) error { return nil }, nil, 1},
+		{"non-zero", func([]string, <-chan struct{}) error { return exec.Command("sh", "-c", "exit 3").Run() }, nil, 0},
+		{"failed publish", func([]string, <-chan struct{}) error { return nil }, errors.New("bd batch: locked"), 0},
+		{"drop", func([]string, <-chan struct{}) error { return syscall.Kill(os.Getpid(), syscall.SIGHUP) }, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eventlogtest.Capture(t)
+			steps, g := stubDrafts(t, tc.pubErr, "grl.1")
+			g.Seed(bdtest.Draft("grl.1", bd.Bead{ID: "d1", Kind: contract.KindResearch}))
+			t.Setenv("TMUX", "/s,1,2")
+			t.Setenv("TMUX_PANE", "%7")
+			runAgent = tc.agent
+			removeWorktree = func(string) error { return nil }
+			calls := 0
+			syncPublished = func(trigger string) {
+				calls++
+				if trigger != eventlog.SyncPublish {
+					t.Errorf("trigger = %q", trigger)
+				}
+				if g.Bead("d1").Status != "open" {
+					t.Error("synced before the Drafts were published")
+				}
+			}
+			HitlRun([]string{"--bead=grl.1", "--session=s", "--worktree=/tmp/mugicrew-wt-x/wt", argvArg(t, "claude")}, meter(t))
+			_ = steps
+			if calls != tc.want {
+				t.Errorf("syncs = %d, want %d", calls, tc.want)
 			}
 		})
 	}
@@ -690,7 +734,7 @@ func TestHitlRunRealAgent(t *testing.T) {
 }
 
 // The tmux argv the session package builds (ADR 0036–0038): server setup before
-// new-session so a fast-dying pane is still kept, the exact-match target, the
+// new-session, the agent pane's remain-on-exit failed pane option in the same list, the exact-match target, the
 // three @ tags, the HITL bar and key table, and the wrapper by its
 // absolute path. A trailing ; in an argv word is escaped so tmux doesn't split.
 func TestStartArgs(t *testing.T) {
@@ -699,7 +743,7 @@ func TestStartArgs(t *testing.T) {
 	joined := strings.Join(args, " ")
 	assertEnvArg(t, args)
 	// The tags follow new-session in the same tmux command.
-	if want := strings.Join(preamble(), " ") + " ; new-session -d -s mc-a_2 -c /wt -- /abs/mugicrew hitl-run --bead=mc-a.2 --parent=mc-a --crewmate=nami --kind=grilling --session=s1 --worktree=/wt --profile=deepseek --argv-file=/run/argv\\; --env-file=/run/env\\; ; set-option -t =mc-a_2: @bead mc-a.2"; !strings.HasPrefix(joined, want) {
+	if want := strings.Join(preamble(), " ") + " ; new-session -d -s mc-a_2 -c /wt -- /abs/mugicrew hitl-run --bead=mc-a.2 --parent=mc-a --crewmate=nami --kind=grilling --session=s1 --worktree=/wt --profile=deepseek --argv-file=/run/argv\\; --env-file=/run/env\\; ; set-option -p -t =mc-a_2: remain-on-exit failed ; set-option -t =mc-a_2: @bead mc-a.2"; !strings.HasPrefix(joined, want) {
 		t.Errorf("launch argv =\n%s\nwant prefix\n%s", joined, want)
 	}
 
@@ -729,8 +773,8 @@ func TestStartArgs(t *testing.T) {
 // runs mugicrew with stderr on tui.out and the env handoff for that process only.
 func TestTUIArgs(t *testing.T) {
 	pre := strings.Join(preamble(), " ")
-	if !strings.HasPrefix(pre, "start-server ; set-option -gw remain-on-exit failed ; ") {
-		t.Errorf("preamble = %q, want server start and remain-on-exit failed", pre)
+	if !strings.HasPrefix(pre, "start-server ; set-option -gw remain-on-exit off ; ") {
+		t.Errorf("preamble = %q, want server start and the global remain-on-exit off", pre)
 	}
 	// F6 is bound only in the HITL key table, never in root (ADR 0065 §5); F12 is no longer bound.
 	if strings.Contains(pre, "-n F6") || strings.Contains(pre, "bind-key -T root") || !strings.Contains(pre, "bind-key -T mchitl F6 ") {
@@ -1361,7 +1405,7 @@ func TestResume(t *testing.T) {
 	args := respawnArgs(tmuxName("mc-a.2"), "/wt", pane, bd.Bead{ID: "mc-a.2", Title: "Grill #1"})
 	assertEnvArg(t, args)
 	got := strings.Join(args, " ")
-	if want := "respawn-pane -t =mc-a_2: -c /wt -- /abs/mugicrew hitl-run --resume --bead=g --parent= --crewmate= --kind= --session=s1 --worktree=/wt --argv-file=/run/argv --env-file=/run/env ; "; !strings.HasPrefix(got, want) {
+	if want := "set-option -p -t =mc-a_2: remain-on-exit failed ; respawn-pane -t =mc-a_2: -c /wt -- /abs/mugicrew hitl-run --resume --bead=g --parent= --crewmate= --kind= --session=s1 --worktree=/wt --argv-file=/run/argv --env-file=/run/env ; "; !strings.HasPrefix(got, want) {
 		t.Errorf("respawn argv =\n%s\nwant prefix\n%s", got, want)
 	}
 	// A resumed session gets the same bar and key table as a launch (ADR 0066 §3).

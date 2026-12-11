@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/git/gittest"
@@ -393,66 +394,6 @@ func TestClosedChildWithEffortRefUndrains(t *testing.T) {
 	}
 }
 
-// The §3.1 footgun: every runtime create MUST carry --no-inherit-labels and the
-// kind:signal routing label, and a Signal is a chain head with no --parent.
-// These are the ticket's acceptance criteria, checked without a DB.
-func TestNewSignalArgsEncapsulateFootgun(t *testing.T) {
-	args := newSignalArgs("a title", "a body")
-
-	has := func(flag string) bool {
-		for _, a := range args {
-			if a == flag {
-				return true
-			}
-		}
-		return false
-	}
-
-	if !has("--no-inherit-labels") {
-		t.Error("signal create must pass --no-inherit-labels (§3.1 footgun)")
-	}
-	if !has("--labels") || !has("kind:signal") {
-		t.Error("signal create must label the bead kind:signal")
-	}
-	if has("--parent") {
-		t.Error("a Signal is a chain head — it must have no --parent")
-	}
-	if !has("a title") || !has("a body") {
-		t.Error("title and description must reach the create")
-	}
-	if got := titleArg(newSignalArgs("Signal: a title", "b")); got != "a title" {
-		t.Errorf("prefixed signal --title = %q, want stripped", got)
-	}
-}
-
-// titleArg is the argv element after --title (Spec D3).
-func titleArg(args []string) string {
-	if i := slices.Index(args, "--title"); i >= 0 && i+1 < len(args) {
-		return args[i+1]
-	}
-	return ""
-}
-
-// bd.Update strips both --title forms and passes every other arg through
-// untouched (Spec D4).
-func TestUpdateStripsTitle(t *testing.T) {
-	var got []string
-	orun := run
-	t.Cleanup(func() { run = orun })
-	run = func(args ...string) (string, error) { got = args; return "", nil }
-
-	if err := Update("mc-1", []string{"--title", "Spec: x", "--priority", "1", "--title=Spec: x", "--notes", "Spec: keep"}); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"update", "mc-1", "--title", "x", "--priority", "1", "--title=x", "--notes", "Spec: keep"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("argv = %v\nwant %v", got, want)
-	}
-	if err := Update("mc-1", []string{"--title"}); err != nil || !reflect.DeepEqual(got, []string{"update", "mc-1", "--title"}) {
-		t.Errorf("dangling --title: argv = %v, %v", got, err)
-	}
-}
-
 // NewRollback (ADR 0047 §3): one unparented kind:rollback create carrying the
 // related edge to the target Checkpoint (--deps), and no dep add.
 func TestNewRollbackArgs(t *testing.T) {
@@ -512,26 +453,45 @@ func TestNewRollbackFailedCreate(t *testing.T) {
 }
 
 // surgeryHarness fakes NewSurgery's bd and git legs: each create returns the next
-// id, failAt names the first argv word (or "cut") that errors.
+// id, failAt names the step that errors: "cp-create", "label", "sg-create", "cut",
+// "publish" or "delete" (the cleanup).
 func surgeryHarness(t *testing.T, failAt string) (calls *[][]string, cuts *[][2]string) {
 	t.Helper()
-	orun, ocut, ohead, oactor := run, cutBranch, git.Head, actor
-	t.Cleanup(func() { run, cutBranch, git.Head, actor = orun, ocut, ohead, oactor })
+	orun, ocut, ohead, oactor, obatch := run, cutBranch, git.Head, actor, runBatch
+	t.Cleanup(func() { run, cutBranch, git.Head, actor, runBatch = orun, ocut, ohead, oactor, obatch })
 	actor = func() string { return "alice" }
 	git.Head = func(string) (string, error) { return "abc123", nil }
 	calls, cuts = &[][]string{}, &[][2]string{}
 	ids := []string{"ws-cp", "ws-sg"}
+	nth := 0
 	run = func(args ...string) (string, error) {
 		*calls = append(*calls, args)
-		if args[0] == failAt {
-			return "", errors.New("boom")
-		}
-		if args[0] == "create" {
+		switch args[0] {
+		case "create":
+			nth++
+			if failAt == []string{"", "cp-create", "sg-create"}[min(nth, 2)] && failAt != "" {
+				return "", errors.New("boom")
+			}
 			id := ids[0]
 			ids = ids[1:]
 			return id, nil
+		case "update":
+			if failAt == "label" {
+				return "", errors.New("boom")
+			}
+		case "delete":
+			if failAt == "delete" {
+				return "", errors.New("boom")
+			}
 		}
 		return "[]", nil
+	}
+	runBatch = func(script string) error {
+		*calls = append(*calls, []string{"batch", script})
+		if failAt == "publish" {
+			return errors.New("boom")
+		}
+		return nil
 	}
 	cutBranch = func(name, base string) (bool, error) {
 		*cuts = append(*cuts, [2]string{name, base})
@@ -543,8 +503,9 @@ func surgeryHarness(t *testing.T, failAt string) (calls *[][]string, cuts *[][2]
 	return calls, cuts
 }
 
-// NewSurgery (Spec D2): an unparented Checkpoint with no caused-by edge, its
-// branch cut at main HEAD's SHA, a kind:surgery child carrying the problem, claimed.
+// NewSurgery (Spec D3): both beads are Drafts labelled drafted-by:<cp>, the branch is cut
+// at main HEAD's SHA with no caused-by edge, and one id-list batch opens the Checkpoint
+// and claims the Surgery.
 func TestNewSurgery(t *testing.T) {
 	calls, cuts := surgeryHarness(t, "")
 	sg, cp, err := NewSurgery("Surgery: Tweak colour", "rows too dim", "", false)
@@ -552,14 +513,19 @@ func TestNewSurgery(t *testing.T) {
 		t.Fatalf("NewSurgery = %q, %q, %v", sg, cp, err)
 	}
 	want := [][]string{
-		{"create", "--type", "epic", "--labels", "kind:checkpoint", "--no-inherit-labels",
+		{"create", "--type", "epic", "--labels", "kind:checkpoint", "-s", "deferred", "--no-inherit-labels",
 			"--title", "Tweak colour", "--description", "", "--silent"},
-		{"create", "--type", "task", "--labels", "kind:surgery", "--no-inherit-labels",
+		{"update", "ws-cp", "--add-label", "drafted-by:ws-cp"},
+		{"create", "--type", "task", "--labels", "kind:surgery,drafted-by:ws-cp", "-s", "deferred", "--no-inherit-labels",
 			"--parent", "ws-cp", "--title", "Tweak colour", "--description", "rows too dim", "--silent"},
-		{"update", "ws-sg", "--if-status", "open", "--status", "in_progress", "--assignee", "alice"},
 	}
-	if !reflect.DeepEqual(*calls, want) {
-		t.Errorf("argv = %v\nwant %v", *calls, want)
+	if len(*calls) < len(want)+1 || !reflect.DeepEqual((*calls)[:len(want)], want) {
+		t.Fatalf("argv = %v\nwant prefix %v", *calls, want)
+	}
+	batch := (*calls)[len(want)]
+	if batch[0] != "batch" || !strings.Contains(batch[1], "update ws-cp status=open") || !strings.Contains(batch[1], "update ws-sg status=open") ||
+		!strings.Contains(batch[1], "update ws-sg status=in_progress assignee=\"alice\"") {
+		t.Errorf("publish = %v, want one batch opening both and claiming the Surgery", batch)
 	}
 	if wantCut := [][2]string{{"checkpoint/ws-cp", "abc123"}}; !reflect.DeepEqual(*cuts, wantCut) {
 		t.Errorf("cuts = %v, want %v", *cuts, wantCut)
@@ -584,7 +550,7 @@ func TestNewSurgeryInitiative(t *testing.T) {
 	if _, _, err := NewSurgery("T", "", "ini", true); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"create", "--type", "epic", "--labels", "kind:checkpoint", "--no-inherit-labels",
+	want := []string{"create", "--type", "epic", "--labels", "kind:checkpoint", "-s", "deferred", "--no-inherit-labels",
 		"--parent", "ini", "--title", "T", "--description", "", "--silent"}
 	if got := (*calls)[0]; !reflect.DeepEqual(got, want) {
 		t.Errorf("argv = %v\nwant %v", got, want)
@@ -605,17 +571,40 @@ func TestNewSurgeryInitiative(t *testing.T) {
 	}
 }
 
-// A mid-sequence failure returns the ids already created, so the caller can name
-// the orphan (mirrors NewRollback).
-func TestNewSurgeryOrphanIDs(t *testing.T) {
-	for failAt, want := range map[string][2]string{
-		"cut":    {"", "ws-cp"},
-		"update": {"ws-sg", "ws-cp"},
+// A failure at each step from the Checkpoint create onward deletes what was made: no ids
+// come back and the error says nothing was filed. A failing delete returns the leftovers.
+func TestNewSurgeryFailureLeavesNothing(t *testing.T) {
+	for failAt, deleted := range map[string]string{
+		"cp-create": "", "label": "ws-cp", "sg-create": "ws-cp", "cut": "ws-cp ws-sg", "publish": "ws-cp ws-sg",
 	} {
+		calls, _ := surgeryHarness(t, failAt)
+		sg, cp, err := NewSurgeryUnder("T", "", "", false, AcceptedRace("test", "0: x"))
+		if err == nil || sg != "" || cp != "" || !strings.Contains(err.Error(), "nothing filed") {
+			t.Errorf("fail at %s: = %q, %q, %v; want nothing filed", failAt, sg, cp, err)
+		}
+		got := ""
+		for _, c := range *calls {
+			if c[0] == "delete" {
+				got = strings.Join(c[1:len(c)-1], " ")
+			}
+		}
+		if got != deleted {
+			t.Errorf("fail at %s: deleted %q, want %q", failAt, got, deleted)
+		}
+	}
+	// the cleanup delete failing too: the ids that remain come back
+	for _, failAt := range []string{"delete"} {
 		surgeryHarness(t, failAt)
-		sg, cp, err := NewSurgery("T", "", "", false)
-		if err == nil || sg != want[0] || cp != want[1] {
-			t.Errorf("fail at %s: NewSurgery = %q, %q, %v; want %q, %q, error", failAt, sg, cp, err, want[0], want[1])
+		run0 := run
+		run = func(args ...string) (string, error) {
+			if args[0] == "update" && len(args) > 2 && args[2] == "--add-label" {
+				return "", errors.New("boom") // force a failure at the label step
+			}
+			return run0(args...)
+		}
+		sg, cp, err := NewSurgeryUnder("T", "", "", false, AcceptedRace("test", "0: x"))
+		if err == nil || cp != "ws-cp" || sg != "" || !strings.Contains(err.Error(), "cleanup failed") {
+			t.Errorf("failing delete: = %q, %q, %v; want the leftover Checkpoint", sg, cp, err)
 		}
 	}
 }
@@ -757,27 +746,71 @@ func TestNewSurgeryOn(t *testing.T) {
 	}
 
 	// Not refusing: a Base-only Critique, a closed Surgery, an open Build.
-	calls := joinFake(t, cp("checkpoint", "open"), "["+baseOnly+","+closedSurgery+`,{"id":"ws-b","status":"open","labels":["kind:build"]}]`, "[]")
+	batches := &[]string{}
+	defer swapBatch(func(sc string) error { *batches = append(*batches, sc); return nil })()
+	calls := joinFake(t, cp("checkpoint", "open"), "["+baseOnly+","+closedSurgery+`,{"id":"ws-b","status":"open","labels":["kind:build"]},{"id":"ws-other","status":"deferred","labels":["kind:build","drafted-by:ws-cp"]}]`, "[]")
 	id, err := NewSurgeryOn("ws-cp", "Tweak", "dim")
 	if err != nil || id != "ws-sg" {
 		t.Fatalf("NewSurgeryOn = %q, %v", id, err)
 	}
-	var creates, claims int
+	var creates int
 	for _, c := range *calls {
 		switch {
-		case c[0] == "create" && slices.Contains(c, "--parent") && slices.Contains(c, "kind:surgery"):
+		case c[0] == "create" && slices.Contains(c, "--parent") && slices.Contains(c, "kind:surgery,drafted-by:ws-cp") && slices.Contains(c, "deferred"):
 			creates++
 		case c[0] == "create":
 			t.Errorf("unexpected create %v", c)
 		case c[0] == "update" && c[1] == "ws-sg":
-			claims++
+			t.Errorf("separate claim %v: the batch claims", c)
+		case c[0] == "delete":
+			t.Errorf("unexpected delete %v", c)
 		}
 	}
-	if creates != 1 || claims != 1 {
-		t.Errorf("creates=%d claims=%d, want 1 and 1 (calls %v)", creates, claims, *calls)
+	if b := (*batches)[0]; strings.Contains(b, "ws-other") {
+		t.Errorf("batch %q names the sibling Draft", b)
+	}
+	if creates != 1 {
+		t.Errorf("creates=%d, want 1 Draft (calls %v)", creates, *calls)
+	}
+	if len(*batches) != 1 || !strings.Contains((*batches)[0], "update ws-sg status=open") || !strings.Contains((*batches)[0], "update ws-sg status=in_progress assignee=\"alice\"") {
+		t.Errorf("batches = %q, want one opening and claiming ws-sg", *batches)
 	}
 }
 
+// A failed publish deletes only the join's own Draft: a sibling Draft of the same
+// Checkpoint is never named, and a failed delete names the leftover id.
+func TestNewSurgeryOnFailedPublish(t *testing.T) {
+	cpJSON := `[{"id":"ws-cp","status":"open","labels":["kind:checkpoint"]}]`
+	sibling := `[{"id":"ws-other","status":"deferred","labels":["kind:build","drafted-by:ws-cp"]}]`
+	for _, delErr := range []bool{false, true} {
+		calls := joinFake(t, cpJSON, sibling, "[]")
+		defer swapBatch(func(string) error { return errors.New("boom") })()
+		inner := run
+		run = func(args ...string) (string, error) {
+			if args[0] == "delete" && delErr {
+				*calls = append(*calls, args)
+				return "", errors.New("no delete")
+			}
+			return inner(args...)
+		}
+		id, err := NewSurgeryOn("ws-cp", "T", "")
+		if err == nil {
+			t.Fatalf("delErr=%v: want an error", delErr)
+		}
+		if (id != "") != delErr {
+			t.Errorf("delErr=%v: id = %q; want the leftover id only when the delete failed", delErr, id)
+		}
+		var dels []string
+		for _, c := range *calls {
+			if c[0] == "delete" {
+				dels = append(dels, strings.Join(c, " "))
+			}
+		}
+		if len(dels) != 1 || !strings.Contains(dels[0], "ws-sg") || strings.Contains(dels[0], "ws-other") {
+			t.Errorf("deletes = %q, want exactly ws-sg", dels)
+		}
+	}
+}
 // A nested leaf's closed-but-unintegrated effort lives in its child repo: the
 // union EffortRefsAcross reads holds the container from draining (Spec FR 45).
 func TestNestedClosedEffortHoldsTheContainer(t *testing.T) {
@@ -880,7 +913,7 @@ func TestNewInitiativeArgs(t *testing.T) {
 	if !slices.Contains(got, "--no-inherit-labels") || titleArg(got) != "seed" || !slices.Contains(got, "the body") {
 		t.Errorf("argv %v", got)
 	}
-	for _, a := range [][]string{newSignalArgs("t", "b"), unparentedArgs(Successor{Kind: contract.KindRollback}, "t", "b")} {
+	for _, a := range [][]string{successorCreateArgs("", Successor{Kind: contract.KindRollback, Title: "t", Description: "b"})} {
 		if i := slices.Index(a, "--type"); a[i+1] != "task" {
 			t.Errorf("want --type task: %v", a)
 		}
@@ -1406,5 +1439,161 @@ func TestNewSurgeryFetchesBeforeTheCut(t *testing.T) {
 	fetchBeforeCut = func() error { fetched = len(*cuts) == 0; return nil }
 	if _, _, err := NewSurgery("Tweak", "p", "", false); err != nil || !fetched || len(*cuts) != 1 {
 		t.Errorf("err = %v, fetched before cut = %v, cuts = %v", err, fetched, *cuts)
+	}
+}
+
+// A Surgery join on a Checkpoint another Device stamped refuses with the one line before
+// anything is created or claimed; this Device's stamp, none and no sync remote join.
+func TestNewSurgeryOnForeignDeviceStamp(t *testing.T) {
+	t.Cleanup(PinActor("me@here"))
+	for _, c := range []struct {
+		name, stamp string
+		sync, deny  bool
+	}{{"other", "other", true, true}, {"mine", "here", true, false}, {"unstamped", "", true, false}, {"no remote", "other", false, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Cleanup(PinSyncRemote(c.sync))
+			labels := `"kind:checkpoint"`
+			if c.stamp != "" {
+				labels += `,"device:` + c.stamp + `"`
+			}
+			t.Cleanup(swapBatch(func(string) error { return nil }))
+			calls := joinFake(t, `[{"id":"ws-cp","status":"open","labels":[`+labels+`]}]`, "[]", "[]")
+			id, err := NewSurgeryOn("ws-cp", "T", "")
+			var writes int
+			for _, call := range *calls {
+				if call[0] == "create" || call[0] == "update" {
+					writes++
+				}
+			}
+			if c.deny {
+				var r JoinRefusal
+				if !errors.As(err, &r) || string(r) != "branch on Device other" || id != "" || writes != 0 {
+					t.Errorf("got %q, %v, %d writes; want the refusal and none", id, err, writes)
+				}
+			} else if err != nil || id == "" {
+				t.Errorf("got %q, %v; want a join", id, err)
+			}
+		})
+	}
+}
+
+// titleArg is the argv element after --title (Spec D3).
+func titleArg(args []string) string {
+	if i := slices.Index(args, "--title"); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	return ""
+}
+
+// Spec D5, D6: a repo = context stamps context: and repo: on the Checkpoint create, fetches
+// in the child, reads the child's head and cuts there; the root repo is never fetched or cut.
+func TestNewSurgeryInRepoContext(t *testing.T) {
+	calls, cuts := surgeryHarness(t, "")
+	ofetch, ochild, ofc := fetchBeforeCut, childRepoFor, fetchChildBeforeCut
+	t.Cleanup(func() { fetchBeforeCut, childRepoFor, fetchChildBeforeCut = ofetch, ochild, ofc })
+	fetchBeforeCut = func() error { t.Error("root fetch for a repo = context"); return nil }
+	childRepoFor = func(dir string) (git.Repo, error) { return git.Repo("/ws/" + dir), nil }
+	var fetched []git.Repo
+	fetchChildBeforeCut = func(r git.Repo) error { fetched = append(fetched, r); return errors.New("main is ahead") }
+	if _, _, err := NewSurgeryIn("T", "", "", "app", "apps/app", false, nil); err == nil || len(*calls) != 0 {
+		t.Fatalf("refused child fetch: err = %v, calls = %v; want the error and no write", err, *calls)
+	}
+	fetchChildBeforeCut = func(r git.Repo) error { fetched = append(fetched, r); return nil }
+	// /ws/apps/app is no real repo, so the child head read fails after the Drafts exist:
+	// the failure path must clean up and never touch the root repo.
+	if _, _, err := NewSurgeryIn("T", "", "", "app", "apps/app", false, nil); err == nil {
+		t.Fatal("want the child head read to fail")
+	}
+	if got := (*calls)[0]; !slices.Contains(got, "kind:checkpoint,context:app,repo:apps/app") {
+		t.Errorf("checkpoint create = %v, want context: and repo: labels", got)
+	}
+	if len(fetched) != 2 || fetched[1] != "/ws/apps/app" || len(*cuts) != 0 {
+		t.Errorf("fetched = %v, root cuts = %v", fetched, *cuts)
+	}
+	last := (*calls)[len(*calls)-1]
+	if last[0] != "delete" {
+		t.Errorf("last call = %v, want the Drafts deleted after the failed child cut", last)
+	}
+}
+
+// realChild points the harness's git legs at a real nested Workspace: the child repo is
+// read, fetched and cut for real (git.Head and cutBranch stay stubs, so a root read or cut
+// would show), and `bd show` of the Checkpoint Draft returns its context: label as bd would.
+func realChild(t *testing.T, failAt string) (calls *[][]string, ws, kid string) {
+	t.Helper()
+	calls, _ = surgeryHarness(t, failAt)
+	ws, kid = contextstest.Workspace(t)
+	cutBranch = func(string, string) (bool, error) { t.Error("root cut for a repo = context"); return false, nil }
+	git.Head = func(string) (string, error) { t.Error("root head read for a repo = context"); return "", nil }
+	inner := run
+	run = func(args ...string) (string, error) {
+		if args[0] == "show" && args[1] == "ws-cp" {
+			return `[{"id":"ws-cp","status":"open","labels":["kind:checkpoint","context:kid","repo:kid"]}]`, nil
+		}
+		return inner(args...)
+	}
+	return calls, ws, kid
+}
+
+// Spec FR 9, FR 10: a repo = context's Checkpoint is created with context: and repo:, its
+// branch is cut in the child at the child's mainline head (none in the root), and one
+// publish opens the Checkpoint and claims the Surgery.
+func TestNewSurgeryInRepoContextCutsInChild(t *testing.T) {
+	calls, ws, kid := realChild(t, "")
+	sg, cp, err := NewSurgeryIn("T", "", "", "kid", "kid", false, nil)
+	if err != nil || sg != "ws-sg" || cp != "ws-cp" {
+		t.Fatalf("NewSurgeryIn = %q, %q, %v", sg, cp, err)
+	}
+	if got := (*calls)[0]; !slices.Contains(got, "kind:checkpoint,context:kid,repo:kid") {
+		t.Errorf("checkpoint create = %v, want context: and repo: labels", got)
+	}
+	if got, want := contextstest.Git(t, kid, "rev-parse", "checkpoint/ws-cp"), contextstest.Git(t, kid, "rev-parse", "main"); got != want {
+		t.Errorf("child branch at %s, want child main %s", got, want)
+	}
+	if got := contextstest.Git(t, ws, "branch", "--list", "checkpoint/ws-cp"); got != "" {
+		t.Errorf("root repo has branch %q, want none", got)
+	}
+	batch := []string{"none", ""}
+	for _, c := range *calls {
+		if c[0] == "batch" {
+			batch = c
+		}
+	}
+	if batch[0] != "batch" || !strings.Contains(batch[1], "update ws-cp status=open") ||
+		!strings.Contains(batch[1], "update ws-sg status=in_progress assignee=\"alice\"") {
+		t.Errorf("publish = %v, want one batch opening the Checkpoint and claiming the Surgery", batch)
+	}
+}
+
+// A failed publish deletes the Drafts and the branch from the child repo (found via the
+// Checkpoint Draft's context: label), leaving nothing behind.
+func TestNewSurgeryInRepoContextPublishFailureCleansChild(t *testing.T) {
+	calls, ws, kid := realChild(t, "publish")
+	sg, cp, err := NewSurgeryIn("T", "", "", "kid", "kid", false, nil)
+	if err == nil || sg != "" || cp != "" || !strings.Contains(err.Error(), "nothing filed") {
+		t.Fatalf("NewSurgeryIn = %q, %q, %v; want nothing filed", sg, cp, err)
+	}
+	if got := contextstest.Git(t, kid, "branch", "--list", "checkpoint/ws-cp"); got != "" {
+		t.Errorf("child still has branch %q", got)
+	}
+	if got := contextstest.Git(t, ws, "branch", "--list", "checkpoint/ws-cp"); got != "" {
+		t.Errorf("root repo has branch %q", got)
+	}
+	if last := (*calls)[len(*calls)-1]; last[0] != "delete" {
+		t.Errorf("last call = %v, want the Drafts deleted", last)
+	}
+}
+
+// A path = context puts only context: and cuts in the root repo.
+func TestNewSurgeryInPathContext(t *testing.T) {
+	calls, cuts := surgeryHarness(t, "")
+	if _, _, err := NewSurgeryIn("T", "", "", "docs", "", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := (*calls)[0]; !slices.Contains(got, "kind:checkpoint,context:docs") {
+		t.Errorf("checkpoint create = %v, want context: only", got)
+	}
+	if len(*cuts) != 1 {
+		t.Errorf("cuts = %v, want one root cut", *cuts)
 	}
 }

@@ -6,51 +6,30 @@ package remnant
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/strand"
 )
 
-// Seams are the graph and git reads and writes of an exit, a field set so tests fake them.
+// Seams are the git reads and writes of an exit, a field set so tests fake them. An
+// exit reaches bd only through the bd helpers, called inline.
 type Seams struct {
-	Show          func(id string) (bd.Bead, error)
-	Landed        func(remnant string) (string, bool, error)
-	OpenBlockers  func(id string) ([]bd.Bead, error)
-	OpenChildren  func(id string) ([]bd.Bead, error)
-	OpenPivots    func(checkpoint string) ([]bd.Bead, error)
-	AppendLines   func(id string, lines ...string) error
-	ForceCloseAll func(ids []string, reason string) error
-	Close         func(id, reason string) error
-	Block         func(remnant, child string) error
-	Renumbers     func(landed string) ([]bd.Bead, error)
-	Moves         func(sha string) ([]string, error)
-	NewOffshoot   func(title, body, remnant string) (string, error)
-	FindOffshoot  func(remnant, title string) (string, bool, error)
-	HasBranch     func(name string) (bool, error)
-	DeleteBranch  func(name string) error
-	Kept          func(b bd.Bead) (string, error)
-	HasRespin     func(remnant string) (bool, error)
-	Stranded      func(tip, head string) (git.StrandedWork, error)
+	Moves        func(sha string) ([]string, error)
+	HasBranch    func(name string) (bool, error)
+	DeleteBranch func(name string) error
+	Kept         func(b bd.Bead) (string, error)
+	Stranded     func(tip, head string) (git.StrandedWork, error)
+	IsHold       func(errandBody string) bool // a Hold Errand keeps clearing through ClearHolds
 }
 
-// Real is the Seams over bd and the cwd's repo.
+// Real is the Seams over the cwd's repo.
 var Real = Seams{
-	Show:          bd.Show,
-	Landed:        bd.RemnantLanded,
-	OpenBlockers:  bd.OpenBlockers,
-	OpenChildren:  bd.OpenChildBeads,
-	OpenPivots:    bd.OpenPivots,
-	AppendLines:   bd.AppendLines,
-	ForceCloseAll: bd.ForceCloseAll,
-	Close:         bd.Close,
-	Block:         bd.Blocks,
-	Renumbers:     bd.RenumberCheckpointsOf,
-	Moves:         git.Repo("").Moves,
-	NewOffshoot:   bd.NewRemnantOffshoot,
-	FindOffshoot:  bd.RemnantOffshootTitled,
+	Moves: git.Repo("").Moves,
 	HasBranch: func(name string) (bool, error) {
 		_, err := git.Head("refs/heads/" + name)
 		if git.MissingRef(err) {
@@ -60,10 +39,7 @@ var Real = Seams{
 	},
 	DeleteBranch: git.DeleteBranch,
 	Kept:         KeptLiner(git.Head),
-	HasRespin: func(r string) (bool, error) {
-		_, ok, err := respinOf(r)
-		return ok, err
-	},
+	IsHold:       func(body string) bool { return bd.IsHoldBody(body) },
 	Stranded: func(tip, head string) (git.StrandedWork, error) {
 		var kinds []string
 		for _, k := range contract.Kinds {
@@ -75,10 +51,11 @@ var Real = Seams{
 
 // Result is what an exit did, for the caller to print.
 type Result struct {
-	Swept   []string // children closed onto the Remnant just before the exit
-	Deleted []string // drop: refs deleted
-	Errands []string // before-land Errands closed
-	Signal  string   // offshoot: the Signal's id
+	Swept    []string // children closed onto the Remnant just before the exit
+	Deleted  []string // drop: refs deleted
+	Errands  []string // before-land Errands closed
+	Released []string // drop: after-build Errands left open, released by the Remnant's close
+	Signal   string   // offshoot: the Signal's id
 }
 
 // take refuses unless id is an open Remnant with no open blocker, then sweeps the
@@ -94,7 +71,7 @@ func take(s Seams, id string) (rem, landed bd.Bead, swept []string, err error) {
 // takeFor is take, recording a landed Chart's stranded work on the Remnant only when
 // record: a respin re-files the work, so it writes no stranded lines.
 func takeFor(s Seams, id string, record bool) (rem, landed bd.Bead, swept []string, err error) {
-	if rem, err = s.Show(id); err != nil {
+	if rem, err = bd.Show(id); err != nil {
 		return
 	}
 	if rem.Kind != contract.KindRemnant {
@@ -103,34 +80,34 @@ func takeFor(s Seams, id string, record bool) (rem, landed bd.Bead, swept []stri
 	if !rem.Open() {
 		return rem, landed, nil, fmt.Errorf("Remnant %s is not open", rem.Title)
 	}
-	blockers, err := s.OpenBlockers(rem.ID)
+	blockers, err := bd.OpenBlockers(rem.ID)
 	if err != nil {
 		return
 	}
 	if len(blockers) > 0 {
 		return rem, landed, nil, fmt.Errorf("Remnant %s is blocked by %s", rem.Title, blockers[0].Title)
 	}
-	cpID, ok, err := s.Landed(rem.ID)
+	cpID, ok, err := bd.RemnantLanded(rem.ID)
 	if err != nil {
 		return
 	}
 	if !ok {
 		return rem, landed, nil, fmt.Errorf("Remnant %s is related to no landed Checkpoint or Chart", rem.Title)
 	}
-	if landed, err = s.Show(cpID); err != nil {
+	if landed, err = bd.Show(cpID); err != nil {
 		return
 	}
 	if landed.Kind == contract.KindChart {
 		// An open blocker freezes the whole Chart, and its Remnant with it (ADR 0434 point 5).
 		var frozen []bd.Bead
-		if frozen, err = s.OpenBlockers(landed.ID); err != nil {
+		if frozen, err = bd.OpenBlockers(landed.ID); err != nil {
 			return
 		}
 		if len(frozen) > 0 {
 			return rem, landed, nil, fmt.Errorf("Remnant %s is frozen: its Chart %s is blocked by %s", rem.Title, landed.Title, frozen[0].Title)
 		}
 	}
-	kids, err := StrandedChildren(s.OpenChildren, landed)
+	kids, err := StrandedChildren(bd.OpenChildBeads, landed)
 	if err != nil {
 		return
 	}
@@ -139,26 +116,35 @@ func takeFor(s Seams, id string, record bool) (rem, landed bd.Bead, swept []stri
 		if !Running(k) {
 			continue
 		}
-		if err = s.Block(rem.ID, k.ID); err != nil {
+		if err = bd.Blocks(rem.ID, k.ID); err != nil {
 			return
 		}
 		if held == nil {
 			held = &k
 		}
 	}
-	pivots, err := s.OpenPivots(cpID)
+	pivots, err := bd.OpenPivots(cpID)
 	if err != nil {
 		return
 	}
 	for _, p := range pivots {
-		if err = s.Block(rem.ID, p.ID); err != nil {
+		if err = bd.Blocks(rem.ID, p.ID); err != nil {
 			return
 		}
 		if held == nil {
 			held = &p
 		}
 	}
-	swept, err = SweepUnstarted(s.AppendLines, s.ForceCloseAll, s.Kept, rem.ID, kids)
+	// A Build unstarted now may have been running when the Remnant was filed, so the filer
+	// held no Errand on it: hold each Errand it blocks before the sweep force-closes it.
+	var beforeLand []bd.Bead
+	for _, eid := range bd.ParseRemnantBody(rem.Description).ErrandIDs() {
+		beforeLand = append(beforeLand, bd.Bead{ID: eid})
+	}
+	if err = strand.HoldAfterBuildErrands(rem.ID, kids, beforeLand, s.IsHold); err != nil {
+		return
+	}
+	swept, err = SweepUnstarted(bd.AppendLines, bd.ForceCloseAll, s.Kept, rem.ID, kids)
 	if err != nil {
 		return
 	}
@@ -170,7 +156,7 @@ func takeFor(s Seams, id string, record bool) (rem, landed bd.Bead, swept []stri
 			return
 		}
 	}
-	rem, err = s.Show(id)
+	rem, err = bd.Show(id)
 	return
 }
 
@@ -184,7 +170,7 @@ func recordStranded(s Seams, rem, landed bd.Bead) error {
 	rb := bd.ParseRemnantBody(rem.Description)
 	tip, head := rb.LandedTip(), strandedHead(rb)
 	if tip == "" || tip == "unknown" {
-		return s.AppendLines(rem.ID, bd.FormatStrandedUnknown("the landed squash carries no Tip:"))
+		return bd.AppendLines(rem.ID, bd.FormatStrandedUnknown("the landed squash carries no Tip:"))
 	}
 	if head == "" {
 		return nil // the branch head was the Tip, or the branch was gone: nothing past it
@@ -194,12 +180,12 @@ func recordStranded(s Seams, rem, landed bd.Bead) error {
 		return err
 	}
 	if !w.Known {
-		return s.AppendLines(rem.ID, bd.FormatStrandedUnknown("the Tip or head commit is gone, so the stranded range cannot be read"))
+		return bd.AppendLines(rem.ID, bd.FormatStrandedUnknown("the Tip or head commit is gone, so the stranded range cannot be read"))
 	}
 	var lines []string
 	for _, b := range w.Beads {
 		title := ""
-		if bead, err := s.Show(b.ID); err == nil {
+		if bead, err := bd.Show(b.ID); err == nil {
 			title = bead.Title
 		}
 		lines = append(lines, bd.FormatStrandedBead(b.ID, b.Kind, title))
@@ -210,7 +196,7 @@ func recordStranded(s Seams, rem, landed bd.Bead) error {
 	if len(lines) == 0 {
 		return nil
 	}
-	return s.AppendLines(rem.ID, lines...)
+	return bd.AppendLines(rem.ID, lines...)
 }
 
 // strandedHead is the branch head the Remnant's Stranded: line names: the end of its
@@ -223,17 +209,17 @@ func strandedHead(rb bd.RemnantBody) string {
 }
 
 // closeErrands closes each carried before-land Errand still unclosed.
-func closeErrands(s Seams, rem bd.Bead, why string) ([]string, error) {
+func closeErrands(rem bd.Bead, why string) ([]string, error) {
 	var done []string
 	for _, id := range bd.ParseRemnantBody(rem.Description).ErrandIDs() {
-		e, err := s.Show(id)
+		e, err := bd.Show(id)
 		if err != nil {
 			return done, err
 		}
 		if !e.Unclosed() {
 			continue
 		}
-		if err := s.Close(id, bd.ObsoleteReason+" "+why+" by "+rem.ID); err != nil {
+		if err := bd.Close(id, bd.ObsoleteReason+" "+why+" by "+rem.ID); err != nil {
 			return done, err
 		}
 		done = append(done, id)
@@ -241,11 +227,43 @@ func closeErrands(s Seams, rem bd.Bead, why string) ([]string, error) {
 	return done, nil
 }
 
+// openAfterBuildErrands is the carried after-build Errands still unclosed: a drop leaves
+// them open and the Remnant's close releases them.
+func openAfterBuildErrands(rem bd.Bead) ([]string, error) {
+	var out []string
+	for _, id := range bd.ParseRemnantBody(rem.Description).AfterBuildErrandIDs() {
+		e, err := bd.Show(id)
+		if err != nil {
+			return out, err
+		}
+		if e.Unclosed() {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// holdAfterBuildErrands blocks each open after-build Errand by blockerID (a respin
+// Checkpoint or an offshoot Signal), so it keeps waiting for the stranded work. The edge
+// is added only if missing.
+func holdAfterBuildErrands(rem bd.Bead, blockerID string) error {
+	ids, err := openAfterBuildErrands(rem)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := bd.Blocks(id, blockerID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // refuseRespin refuses an exit other than respin while the Remnant holds a respin
 // Draft a crashed respin left: the exit would close the Remnant and strand the Draft,
 // which respin can no longer reach. Run before take, so a refusal sweeps nothing.
-func refuseRespin(s Seams, id string) error {
-	ok, err := s.HasRespin(id)
+func refuseRespin(id string) error {
+	ok, err := HasRespin(id)
 	if err != nil {
 		return err
 	}
@@ -256,10 +274,11 @@ func refuseRespin(s Seams, id string) error {
 }
 
 // Drop deletes checkpoint/<landed> and each Kept: effort branch with its cut ref,
-// closes a carried before-land Errand obsolete: dropped by the Remnant, re-files
+// closes a carried before-land Errand obsolete: dropped by the Remnant, leaves an
+// after-build Errand open (the Remnant's close releases it), re-files
 // nothing, and closes the Remnant dropped. Exactly the listed refs go.
 func Drop(s Seams, id string) (Result, error) {
-	if err := refuseRespin(s, id); err != nil {
+	if err := refuseRespin(id); err != nil {
 		return Result{}, err
 	}
 	rem, landed, swept, err := take(s, id)
@@ -281,19 +300,28 @@ func Drop(s Seams, id string) (Result, error) {
 		}
 		res.Deleted = append(res.Deleted, ref)
 	}
-	if res.Errands, err = closeErrands(s, rem, "dropped"); err != nil {
+	if res.Errands, err = closeErrands(rem, "dropped"); err != nil {
 		return res, err
 	}
-	return res, s.Close(rem.ID, "dropped")
+	if res.Released, err = openAfterBuildErrands(rem); err != nil {
+		return res, err
+	}
+	if err := bd.Close(rem.ID, "dropped"); err != nil {
+		return res, err
+	}
+	// errands closed before-land; released left open and now unordered (FR 22).
+	slog.Info("remnant.drop", append(eventlog.BeadAttrs(rem), "deleted", res.Deleted, "errands", res.Errands, "released", res.Released)...)
+	return res, nil
 }
 
 // Offshoot files one offshoot Signal listing every Child: with its kept ref, the
 // Stranded: range and any Renumber Checkpoint's title and moves; closes a carried
-// before-land Errand obsolete: offshoot by the Remnant; keeps every ref; closes the
+// before-land Errand obsolete: offshoot by the Remnant and blocks each after-build Errand
+// by the Signal; keeps every ref; closes the
 // Remnant offshoot: <signal id>. A re-run after a crash that filed the Signal but did
 // not close the Remnant reuses the Signal it finds: the close is the commit point.
 func Offshoot(s Seams, id string) (Result, error) {
-	if err := refuseRespin(s, id); err != nil {
+	if err := refuseRespin(id); err != nil {
 		return Result{}, err
 	}
 	rem, landed, swept, err := take(s, id)
@@ -301,7 +329,7 @@ func Offshoot(s Seams, id string) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	renumbers, err := s.Renumbers(landed.ID)
+	renumbers, err := bd.RenumberCheckpointsOf(landed.ID)
 	if err != nil {
 		return res, err
 	}
@@ -310,19 +338,22 @@ func Offshoot(s Seams, id string) (Result, error) {
 		return res, err
 	}
 	title := landed.Title + ": work stranded when it landed early"
-	found, ok, err := s.FindOffshoot(rem.ID, title)
+	found, ok, err := bd.RemnantOffshootTitled(rem.ID, title)
 	if err != nil {
 		return res, err
 	}
 	if ok {
 		res.Signal = found
-	} else if res.Signal, err = s.NewOffshoot(title, body, rem.ID); err != nil {
+	} else if res.Signal, err = bd.NewRemnantOffshoot(title, body, rem.ID); err != nil {
 		return res, err
 	}
-	if res.Errands, err = closeErrands(s, rem, "offshoot"); err != nil {
+	if err = holdAfterBuildErrands(rem, res.Signal); err != nil {
 		return res, err
 	}
-	return res, s.Close(rem.ID, "offshoot: "+res.Signal)
+	if res.Errands, err = closeErrands(rem, "offshoot"); err != nil {
+		return res, err
+	}
+	return res, bd.Close(rem.ID, "offshoot: "+res.Signal)
 }
 
 // offshootBody lists the stranded work in the Remnant's own words, one fact a line.

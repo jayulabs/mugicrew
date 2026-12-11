@@ -18,11 +18,15 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/agentprofile"
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/cfglayer"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/registry"
+	"jayulabs.org/mugicrew/session"
+	"jayulabs.org/mugicrew/worklog"
 )
 
 // repoRoot is the repo root, "" when unresolved ⇒ the layers read relative to cwd, as run-now does.
@@ -59,6 +63,11 @@ var readLandStrategy = func() (string, error) {
 var readInitiatives = func() cfglayer.Initiatives {
 	root := repoRoot()
 	return cfglayer.InitiativesSetting(root)
+}
+
+// readContextNames is the refresh's sorted declared-context read, a var as readPool is.
+var readContextNames = func() []string {
+	return slices.Sorted(maps.Keys(contexts.Contexts(repoRoot())))
 }
 
 // saveAutoExit is enter's local auto_exit write, a var as savePool is.
@@ -108,6 +117,20 @@ var saveMouse = func(v *bool) error {
 	root := repoRoot()
 	return loop.SetLocalMouse(root, v)
 }
+
+// saveWorklog is enter's local [worklog] enabled write (nil deletes the key), a var as
+// savePool is.
+var saveWorklog = func(v *bool) error {
+	root := repoRoot()
+	return loop.SetLocalWorklog(root, v)
+}
+
+// recordWorklog is the setting row the change leaves on the record (Spec D2), a var as
+// savePool is. Its failure is shown on the status line, never printed over the alt-screen.
+var recordWorklog = session.SyncWorklogSetting
+
+// readWorklog is the refresh's layered [worklog] enabled read, a var as readPool is.
+var readWorklog = func() worklog.Setting { return worklog.EnabledSetting(repoRoot()) }
 
 // saveTheme is enter's local [tui] theme write (nil deletes the key), a var as
 // savePool is.
@@ -202,6 +225,9 @@ func (m Model) settingsKey(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 	if m.setRow == themeRow {
 		return m.themeEdit(k)
 	}
+	if m.setRow == worklogRow {
+		return m.worklogEdit(k)
+	}
 	if m.setRow == 1 {
 		return m.autoExitEdit(k)
 	}
@@ -271,6 +297,33 @@ func (m Model) autoApproveLocal() string {
 	return autoApproveUnset
 }
 
+// stepToggleRow steps a tri-state toggle row (on, off, (unset)) one slot from the staged
+// value, else from the machine-local slot, and reports whether an edit is staged. The
+// Auto-approve, Mouse mode and Work log rows share it; effective is the resolved value
+// the step starts "from".
+func stepToggleRow(s int, local string, effective bool, st autoApproveStage, staged bool) (autoApproveStage, bool) {
+	if !staged {
+		st = autoApproveStage{to: local, from: onOff(effective)}
+	}
+	i := slices.Index(autoApproveSlots, st.to)
+	if s == stepUp {
+		i = (i + 1) % len(autoApproveSlots)
+	} else {
+		i = (i - 1 + len(autoApproveSlots)) % len(autoApproveSlots)
+	}
+	st.to = autoApproveSlots[i]
+	return st, st.to != local
+}
+
+// slotValue is a toggle slot as the value to save: nil for (unset), else on/off.
+func slotValue(to string) *bool {
+	if to == autoApproveUnset {
+		return nil
+	}
+	b := to == "on"
+	return &b
+}
+
 // autoApproveEdit is settingsKey on the Auto-approve row (ADR 0353 §5): +/- cycle
 // on → off → (unset) from the staged value else the local key; back at the local
 // key nothing is staged; esc drops this row's edit; enter saves it with no extra
@@ -279,19 +332,7 @@ func (m Model) autoApproveEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 	local := m.autoApproveLocal()
 	switch s := stepOf(k); {
 	case s != stepNone:
-		st := m.autoApproveStage
-		if !m.autoApproveStaged {
-			st = autoApproveStage{to: local, from: onOff(m.approvals.On)}
-		}
-		i := slices.Index(autoApproveSlots, st.to)
-		if s == stepUp {
-			i = (i + 1) % len(autoApproveSlots)
-		} else {
-			i = (i - 1 + len(autoApproveSlots)) % len(autoApproveSlots)
-		}
-		st.to = autoApproveSlots[i]
-		m.autoApproveStage = st
-		m.autoApproveStaged = st.to != local
+		m.autoApproveStage, m.autoApproveStaged = stepToggleRow(s, local, m.approvals.On, m.autoApproveStage, m.autoApproveStaged)
 	case k == "esc":
 		m.autoApproveStaged = false
 	case k == "enter":
@@ -299,11 +340,7 @@ func (m Model) autoApproveEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 		if !m.autoApproveStaged || st.to == local {
 			return m, nil, true
 		}
-		var v *bool
-		if st.to != autoApproveUnset {
-			b := st.to == "on"
-			v = &b
-		}
+		v := slotValue(st.to)
 		saved := fmt.Sprintf("%s %s saved (this machine)", autoApproveKey, st.to)
 		if v == nil {
 			saved = fmt.Sprintf("%s unset saved (this machine; now %s)", autoApproveKey, onOff(m.autoApproveShared()))
@@ -356,19 +393,7 @@ func (m Model) mouseEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 	local := m.mouseLocal()
 	switch s := stepOf(k); {
 	case s != stepNone:
-		st := m.mouseStage
-		if !m.mouseStaged {
-			st = autoApproveStage{to: local, from: onOff(m.mouse.On)}
-		}
-		i := slices.Index(autoApproveSlots, st.to)
-		if s == stepUp {
-			i = (i + 1) % len(autoApproveSlots)
-		} else {
-			i = (i - 1 + len(autoApproveSlots)) % len(autoApproveSlots)
-		}
-		st.to = autoApproveSlots[i]
-		m.mouseStage = st
-		m.mouseStaged = st.to != local
+		m.mouseStage, m.mouseStaged = stepToggleRow(s, local, m.mouse.On, m.mouseStage, m.mouseStaged)
 	case k == "esc":
 		m.mouseStaged = false
 	case k == "enter":
@@ -376,11 +401,7 @@ func (m Model) mouseEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 		if !m.mouseStaged || st.to == local {
 			return m, nil, true
 		}
-		var v *bool
-		if st.to != autoApproveUnset {
-			b := st.to == "on"
-			v = &b
-		}
+		v := slotValue(st.to)
 		saved := fmt.Sprintf("%s %s saved (this machine)", mouseKey, st.to)
 		if v == nil {
 			saved = fmt.Sprintf("%s unset saved (this machine; now %s)", mouseKey, onOff(m.mouseShared()))
@@ -391,6 +412,68 @@ func (m Model) mouseEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
 					m.mouseStaged = false
 				}
 			}, saved, func(m *Model) tea.Cmd { return m.setMouse(loop.ReadMouse().On) }) // re-read after the save so the live switch sees the file's resolved value; a small local read inside Update
+	default:
+		return m, nil, false
+	}
+	return m, nil, true
+}
+
+// worklogKey is the Work log save's pending key and status prefix.
+const worklogKey = "Work log"
+
+// worklogLocal is the machine-local key's value as a slot, as mouseLocal is.
+func (m Model) worklogLocal() string {
+	if m.worklog.Source == "local" {
+		return onOff(m.worklog.On)
+	}
+	return autoApproveUnset
+}
+
+// worklogShared is what deleting the local key would expose: the checked-in value, else off.
+func (m Model) worklogShared() bool {
+	if m.worklog.SharedSet {
+		return m.worklog.Shared
+	}
+	return m.worklog.Source == "config.toml" && m.worklog.On
+}
+
+// worklogEdit is settingsKey on the Work log row: the Mouse mode row's staged edit over
+// [worklog] enabled. The save writes the setting row beside the override (saveWorklog).
+func (m Model) worklogEdit(k string) (_ tea.Model, _ tea.Cmd, ok bool) {
+	local := m.worklogLocal()
+	switch s := stepOf(k); {
+	case s != stepNone:
+		m.worklogStage, m.worklogStaged = stepToggleRow(s, local, m.worklog.On, m.worklogStage, m.worklogStaged)
+	case k == "esc":
+		m.worklogStaged = false
+	case k == "enter":
+		st := m.worklogStage
+		if !m.worklogStaged || st.to == local {
+			return m, nil, true
+		}
+		v := slotValue(st.to)
+		saved := fmt.Sprintf("%s %s saved (this machine)", worklogKey, st.to)
+		if v == nil {
+			saved = fmt.Sprintf("%s unset saved (this machine; now %s)", worklogKey, onOff(m.worklogShared()))
+		}
+		var rowErr error // set by the save, read once its write is done
+		return m.saveEditThen(worklogKey, func() error {
+			if err := saveWorklog(v); err != nil {
+				return err
+			}
+			rowErr = recordWorklog()
+			return nil
+		},
+			func(m *Model) {
+				if m.worklogStaged && m.worklogStage.to == st.to {
+					m.worklogStaged = false
+				}
+			}, saved, func(m *Model) tea.Cmd {
+				if rowErr != nil { // the override is saved; only its setting row is not
+					m.setStatus(saved + "; " + rowErr.Error())
+				}
+				return nil
+			})
 	default:
 		return m, nil, false
 	}
@@ -590,8 +673,11 @@ const mouseRow = 4
 // themeRow is the Theme row, right after Mouse mode.
 const themeRow = 5
 
+// worklogRow is the Work log row, right after Theme.
+const worklogRow = 6
+
 // firstKindRow is the first Kind profiles row.
-const firstKindRow = 6
+const firstKindRow = 7
 
 // kindKeys are the [kind_profiles] keys, one per row from firstKindRow: default, then the kinds.
 func kindKeys() []string {
@@ -683,7 +769,7 @@ func (m Model) kindFallback(key string) string {
 
 // settingsStaged is whether any row holds an unsaved edit.
 func (m Model) settingsStaged() bool {
-	return m.staged != 0 || m.exitStaged || m.autoApproveStaged || m.mouseStaged || m.themeStaged || len(m.kindStaged) > 0
+	return m.staged != 0 || m.exitStaged || m.autoApproveStaged || m.mouseStaged || m.themeStaged || m.worklogStaged || len(m.kindStaged) > 0
 }
 
 // rowStaged is whether the selected row holds an unsaved edit (ADR 0138 §2).
@@ -699,6 +785,8 @@ func (m Model) rowStaged() bool {
 		return m.mouseStaged
 	case themeRow:
 		return m.themeStaged
+	case worklogRow:
+		return m.worklogStaged
 	case initiativesRow:
 		return false
 	}
@@ -779,9 +867,10 @@ func (m Model) settingRows() []settingRow {
 		nExit = fmtAutoExit(m.stagedExit)
 	}
 	postExit += fmt.Sprintf("  (%s)", sourceText(m.exit.Source, m.exit.Unusable, eshared))
-	aaPre, aaVal, aaPost := cycleParts(autoApproveText(m.approvals), onOff(m.approvals.On), m.autoApproveStaged, m.autoApproveStage.from, m.autoApproveStage.to, onOff(m.approvals.On))
+	aaPre, aaVal, aaPost := cycleParts(autoApproveText(m.approvals)+m.rulesUnusedSuffix(), onOff(m.approvals.On), m.autoApproveStaged, m.autoApproveStage.from, m.autoApproveStage.to, onOff(m.approvals.On))
 	mPre, mVal, mPost := cycleParts(mouseText(m.mouse), onOff(m.mouse.On), m.mouseStaged, m.mouseStage.from, m.mouseStage.to, onOff(m.mouse.On))
 	tPre, tVal, tPost := cycleParts(themeText(m.theme), themeNow(m.theme), m.themeStaged, m.themeStage.from, m.themeStage.to, themeNow(m.theme))
+	wPre, wVal, wPost := cycleParts(worklogText(m.worklog), onOff(m.worklog.On), m.worklogStaged, m.worklogStage.from, m.worklogStage.to, onOff(m.worklog.On))
 	return []settingRow{
 		stepRow(poolKey, "how many AFK efforts the loop and run-now start at once on this machine", prePool, nPool, postPool, curPool <= 1, false),
 		stepRow(autoExitKey, "how long a HITL session waits after its closing line before it exits by itself", preExit, nExit, postExit, curExit == 0, false),
@@ -790,9 +879,10 @@ func (m Model) settingRows() []settingRow {
 			value: initiativesText(m.initiatives),
 			gloss: "shared [initiatives] in .mugicrew/config.toml: edit the file to change it",
 		},
-		stepRow("Auto-approve", "on lets the crew approve Approvals itself; enter saves a machine-local override of the checked-in setting", aaPre, aaVal, aaPost, false, false),
+		stepRow("Auto-approve", "decides Approvals no rule matches; on lets the crew approve Approvals itself; enter saves a machine-local override of the checked-in setting", aaPre, aaVal, aaPost, false, false),
 		stepRow(mouseKey, "on captures the mouse in this TUI; Shift-drag (Option/Alt on some terminals) then selects text; enter saves a machine-local override", mPre, mVal, mPost, false, false),
 		stepRow(themeKey, "light expects a light terminal background; +/- previews live, esc reverts; enter saves a machine-local override", tPre, tVal, tPost, false, false),
+		stepRow(worklogKey, "on records this machine's session hours in the Bead Graph (mugicrew worklog reads them); every change leaves a setting row; enter saves a machine-local override", wPre, wVal, wPost, false, false),
 	}
 }
 
@@ -815,6 +905,15 @@ func autoApproveText(a loop.AutoApprove) string {
 
 // mouseText is the Mouse mode row: on/off and its source.
 func mouseText(a loop.Mouse) string {
+	shared := ""
+	if a.SharedSet {
+		shared = onOff(a.Shared)
+	}
+	return fmt.Sprintf("%s  (%s)", onOff(a.On), sourceText(a.Source, a.Unusable, shared))
+}
+
+// worklogText is the Work log row: on/off and its source.
+func worklogText(a worklog.Setting) string {
 	shared := ""
 	if a.SharedSet {
 		shared = onOff(a.Shared)
@@ -915,6 +1014,11 @@ func (m Model) settingsLinesSteps() ([]string, span, []int, []stepTarget) {
 			steps = append(steps, ts...)
 		}
 		add(line, gloss)
+	}
+	inert("", lipgloss.NewStyle().Bold(true).Render("Approval rules"),
+		trunc(dimSt.Render("  first match decides; an Approval no rule matches follows Auto-approve; edit in .mugicrew/config.toml or the local file"), m.w))
+	for _, l := range m.approvalRuleLines() {
+		inert(trunc(l, m.w))
 	}
 	inert("", lipgloss.NewStyle().Bold(true).Render("Kind profiles"),
 		trunc(dimSt.Render("  the Agent Profile each kind's sessions launch on; unset falls back to default; — runs no agent session"), m.w))
@@ -1033,7 +1137,7 @@ func (m Model) settingsTopIn(lines []string, sel span, top int) int {
 	if top > 0 && sel.lo <= top {
 		top = sel.lo - 1 // the ↑ marker's line
 	}
-	if m.setRow < firstKindRow {
+	if m.setRow < firstKindRow && 2*firstKindRow <= h { // the main rows (two lines each) show from the pane's top while they all fit
 		top = 0
 	}
 	return max(min(top, len(lines)-h), 0)
@@ -1175,22 +1279,25 @@ func trunc(s string, n int) string { return ansi.Truncate(s, max(n, 1), "…") }
 // settingsState is the Settings tab's cache from the last refresh and its staged
 // edits; View reads only this (ADR 0101).
 type settingsState struct {
-	pool        loop.Setting
-	exit        loop.AutoExit
-	kinds       kindProfiles
-	initiatives cfglayer.Initiatives
-	approvals   loop.AutoApprove
-	mouse       loop.Mouse
-	theme       loop.Theme
-	painted     string // the preset applyTheme last installed through the Model; "" = none yet
-	inflight    int
-	orphaned    int // AFK claims no live host holds: they hold no pool slot
-	staged      int // the pool row's staged value; 0 = nothing staged
-	stagedFrom  int // the pool in force when staging began
-	exitStaged  bool
-	stagedExit  time.Duration
-	exitFrom    time.Duration
-	kindStaged  map[string]kindStage
+	ctxNames      []string // the declared context names, sorted: read with the slow tier for the New Surgery form
+	pool          loop.Setting
+	exit          loop.AutoExit
+	kinds         kindProfiles
+	initiatives   cfglayer.Initiatives
+	approvals     loop.AutoApprove
+	approvalRules loop.ApprovalRules // the slow tier's layered Approval rules read
+	mouse         loop.Mouse
+	worklog       worklog.Setting
+	theme         loop.Theme
+	painted       string // the preset applyTheme last installed through the Model; "" = none yet
+	inflight      int
+	orphaned      int // AFK claims no live host holds: they hold no pool slot
+	staged        int // the pool row's staged value; 0 = nothing staged
+	stagedFrom    int // the pool in force when staging began
+	exitStaged    bool
+	stagedExit    time.Duration
+	exitFrom      time.Duration
+	kindStaged    map[string]kindStage
 
 	autoApproveStaged bool
 	autoApproveStage  autoApproveStage
@@ -1198,7 +1305,9 @@ type settingsState struct {
 	mouseStage        autoApproveStage
 	themeStaged       bool
 	themeStage        autoApproveStage
-	setRow            int      // 0 pool, 1 Auto-exit, 2 Initiatives, 3 Auto-approve, 4 Mouse mode, 5 Theme, then the kinds from firstKindRow
+	worklogStaged     bool
+	worklogStage      autoApproveStage
+	setRow            int      // 0 pool, 1 Auto-exit, 2 Initiatives, 3 Auto-approve, 4 Mouse mode, 5 Theme, 6 Work log, then the kinds from firstKindRow
 	setTop            int      // the pane's first line, moved by the cursor and resize (ADR 0136)
 	setLV             listView // the wheel's Scrolled viewport: the top line's key holds through refreshes (ADR 0374)
 }
@@ -1228,4 +1337,35 @@ func orphanedText(n int) string {
 		return ""
 	}
 	return fmt.Sprintf(" · %d orphaned", n)
+}
+
+// rulesUnusedSuffix is the Auto-approve value's tail while the rules are unusable: the
+// bool is not in force, every Approval is HITL (Spec FR28).
+func (m Model) rulesUnusedSuffix() string {
+	if m.approvalRules.Unusable == "" {
+		return ""
+	}
+	return "  · unused: rules unusable → all HITL"
+}
+
+// approvalRuleLines is the Approval rules section's body in first-match order: local
+// rules, then the checked-in ones, each numbered within its layer (Spec FR26-28).
+func (m Model) approvalRuleLines() []string {
+	r := m.approvalRules
+	if r.Unusable != "" {
+		return []string{warnSt.Render("  unusable → all HITL: " + r.Unusable)}
+	}
+	var out []string
+	for _, layer := range []struct {
+		name  string
+		rules []approvalmode.ApprovalRule
+	}{{approvalmode.LayerLocal, r.Local}, {approvalmode.LayerShared, r.Shared}} {
+		for i, ar := range layer.rules {
+			out = append(out, fmt.Sprintf("  %-15s%-6s%s", fmt.Sprintf("%s %d", layer.name, i+1), ar.Mode, ar.Label()))
+		}
+	}
+	if len(out) == 0 {
+		return []string{dimSt.Render("  (none: every Approval follows Auto-approve)")}
+	}
+	return out
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -154,6 +155,28 @@ var fetchFailedWarned atomic.Bool
 // The loop's own process starts armed; tests call it between cases.
 func ResetFetchFailedWarning() { fetchFailedWarned.Store(false) }
 
+// lastNoAnswer is, per repo, the *RemoteNoAnswer its latest FetchMainlineAt got; absent
+// once a later fetch gets any other outcome (ADR 0456 section 4.4's dispatch hold reads it).
+var lastNoAnswer sync.Map
+
+func (r Repo) noteFetch(err error) {
+	var na *RemoteNoAnswer
+	switch {
+	case errors.As(err, &na):
+		lastNoAnswer.Store(r, na)
+	default: // the latest fetch answered, well or badly: an earlier no-answer is stale
+		lastNoAnswer.Delete(r)
+	}
+}
+
+// LastFetchNoAnswer is the no-answer the repo's latest mainline fetch got, nil when that
+// fetch succeeded or none has run in this process.
+func (r Repo) LastFetchNoAnswer() *RemoteNoAnswer {
+	v, _ := lastNoAnswer.Load(r)
+	na, _ := v.(*RemoteNoAnswer)
+	return na
+}
+
 // FetchMainlineAt is the one fetch every non-Landing site calls, by land strategy:
 // gitlab fetches with glab's helper and refuses on any failure (as FetchMainline);
 // push fetches helper-free and, when the remote gives no answer, proceeds on local
@@ -163,9 +186,12 @@ func ResetFetchFailedWarning() { fetchFailedWarned.Store(false) }
 func (r Repo) FetchMainlineAt(strategy string) (string, error) {
 	switch strategy {
 	case LandStrategyGitlab:
-		return r.FetchMainline()
+		tip, err := r.FetchMainline()
+		r.noteFetch(err)
+		return tip, err
 	case LandStrategyPush:
 		tip, err := r.FetchMainlineFor(LandStrategyPush)
+		r.noteFetch(err)
 		var na *RemoteNoAnswer
 		if !errors.As(err, &na) {
 			return tip, err
@@ -303,4 +329,13 @@ func (r Repo) FetchMainlineBeforeCut() error {
 	}
 	_, err = r.FetchMainlineAt(name)
 	return err
+}
+
+// NoteNoAnswerForTest sets (or, nil, clears) r's last fetch no-answer.
+func NoteNoAnswerForTest(r Repo, na *RemoteNoAnswer) {
+	if na == nil {
+		lastNoAnswer.Delete(r)
+		return
+	}
+	lastNoAnswer.Store(r, na)
 }

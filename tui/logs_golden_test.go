@@ -12,8 +12,7 @@ import (
 // TestLogsGolden pins the Logs render byte-for-byte (UPDATE_GOLDEN=1 re-records),
 // over several selections and heights, filtered and not, drawer open and shut.
 func TestLogsGolden(t *testing.T) {
-	defer func(l *time.Location) { time.Local = l }(time.Local)
-	time.Local = time.UTC // the stamp renders in Local; pin it so the golden holds on any host
+	pinLocal(t, time.UTC) // the stamp renders in Local; pin it so the golden holds on any host
 	var evs = stubEvents()
 	levels := []string{"INFO", "WARN", "ERROR", "DEBUG", "INFO"}
 	beads := []string{"run", "ch", "", "old", "paused"}

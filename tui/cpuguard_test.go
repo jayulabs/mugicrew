@@ -4,19 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
-
-// tuiCPUBudget is the tui test binary's CPU budget in seconds (user plus system,
-// this process only): 1.3 times the median of the guard's own logged readings
-// inside the gate on the built code.
-//
-// Measured: median 48.6 s over 5 gate runs (45.5, 45.7, 48.6, 49.4, 51.2), Go
-// 1.26.7, collector percent 400 (TestMain's SetGCPercent); 1.3 x 48.6 = 63.2.
-// Re-measure, never scale, when the collector percent, Go version or gate host
-// changes.
-const tuiCPUBudget = 63.2
 
 // cpuSeconds is this process's user plus system CPU time, read from getrusage
 // (not runtime/metrics, whose collector figure is a wall-time estimate). Child
@@ -37,13 +28,20 @@ func cpuGuardFails(armed, overBudget, race, gogcSet bool) bool {
 }
 
 // cpuGuardVerdict returns the reading line (TestMain prints it) and the failure
-// cause, "" when the binary passes on CPU. A failed reading says so in the line.
-func cpuGuardVerdict(cpu float64, readErr error) (line, cause string) {
-	line = fmt.Sprintf("tui test binary CPU %.1fs, budget %.1fs", cpu, tuiCPUBudget)
-	if readErr != nil {
-		line += fmt.Sprintf(" (getrusage failed: %v)", readErr)
+// cause, "" when the binary passes. r is the instruction reading, or nil when
+// readErr says why it is unreadable; an unreadable reading is never over budget,
+// so the guard stands down, armed or not, and the line says so.
+func cpuGuardVerdict(r *instrReading, readErr error, cpu float64, armed, race, gogcSet bool) (line, cause string) {
+	if r == nil || readErr != nil {
+		state := "guard stood down"
+		if armed {
+			state = "armed guard stood down"
+		}
+		return fmt.Sprintf("tui test binary instructions unread: %v; %s; CPU %.1fs", readErr, state, cpu), ""
 	}
-	if cpuGuardFails(os.Getenv("MUGICREW_TUI_CPU_GUARD") == "1", cpu > tuiCPUBudget, raceBuild, os.Getenv("GOGC") != "") {
+	line = fmt.Sprintf("tui test binary instructions %.1fG (cpu_core %.1fG, cpu_atom %.1fG), budget %.1fG; CPU %.1fs",
+		float64(r.Total())/1e9, float64(r.Core)/1e9, float64(r.Atom)/1e9, instrBudget/1e9, cpu)
+	if cpuGuardFails(armed, float64(r.Total()) > instrBudget, race, gogcSet) {
 		return line, line
 	}
 	return line, ""
@@ -101,5 +99,49 @@ func TestCPUGuardDecision(t *testing.T) {
 		if got := cpuGuardFails(c.armed, c.over, c.race, c.gogc); got != c.want {
 			t.Errorf("cpuGuardFails(armed=%v, over=%v, race=%v, gogc=%v) = %v, want %v", c.armed, c.over, c.race, c.gogc, got, c.want)
 		}
+	}
+}
+
+func TestCPUGuardVerdict(t *testing.T) {
+	over := instrReading{Core: 400e9, Atom: 200e9} // 600 G, past the 538.6 G budget
+	under := instrReading{Core: 301.0e9, Atom: 111.3e9}
+	unread := &instrError{Op: "open", PMU: "cpu_atom", Tid: 4242, Errno: syscall.EACCES}
+	short := &instrError{Op: "read", PMU: "cpu_core", Tid: 7, Short: true}
+	for _, c := range []struct {
+		name              string
+		r                 *instrReading
+		err               error
+		armed, race, gogc bool
+		wantFail          bool
+		wantIn, wantNotIn []string
+	}{
+		{name: "under budget, armed", r: &under, armed: true,
+			wantIn: []string{"instructions 412.3G", "cpu_core 301.0G", "cpu_atom 111.3G", "budget 538.6G", "CPU 63.4s"}, wantNotIn: []string{"unread", "stood down"}},
+		{name: "over budget armed fails", r: &over, armed: true, wantFail: true, wantIn: []string{"instructions 600.0G"}},
+		{name: "over budget unarmed", r: &over},
+		{name: "over budget under race", r: &over, armed: true, race: true},
+		{name: "over budget with GOGC", r: &over, armed: true, gogc: true},
+		{name: "unreadable open, armed, never fails", err: unread, armed: true,
+			wantIn: []string{"instructions unread", "cpu_atom", "tid 4242", "EACCES", "guard stood down", "armed", "CPU 63.4s"}},
+		{name: "unreadable open, unarmed", err: unread, wantIn: []string{"unread", "stood down"}, wantNotIn: []string{"armed"}},
+		{name: "short read, armed", err: short, armed: true, wantIn: []string{"cpu_core", "tid 7", "short read", "stood down", "armed"}},
+		{name: "plain error never fails", err: fmt.Errorf("boom"), armed: true, wantIn: []string{"boom", "stood down"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			line, cause := cpuGuardVerdict(c.r, c.err, 63.4, c.armed, c.race, c.gogc)
+			if (cause != "") != c.wantFail {
+				t.Errorf("cause = %q, wantFail %v", cause, c.wantFail)
+			}
+			for _, w := range c.wantIn {
+				if !strings.Contains(line, w) {
+					t.Errorf("line %q lacks %q", line, w)
+				}
+			}
+			for _, w := range c.wantNotIn {
+				if strings.Contains(line, w) {
+					t.Errorf("line %q has %q", line, w)
+				}
+			}
+		})
 	}
 }

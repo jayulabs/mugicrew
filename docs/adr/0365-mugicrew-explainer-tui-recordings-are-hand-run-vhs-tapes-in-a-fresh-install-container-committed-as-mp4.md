@@ -1,6 +1,6 @@
 # ADR 0365: The explainer's TUI recordings are hand-run VHS tapes in a fresh-install container, committed as MP4
 
-Status: Accepted
+Status: Accepted; §5's fixture amended by ADR 0489 (tutorial-snapshots-are-real-tui-renders…): the kit also seeds the tutorial's to-do Workspace and makes text snapshots; ADR 0490 (tutorial-sessions-are-real-text-stills…) replaces its scripted claude stand-ins with real session stills in the tutorial
 Date: 2026-10-28
 
 Chart mc-tmuh9 (public mugicrew explainer site with three framings). Settles

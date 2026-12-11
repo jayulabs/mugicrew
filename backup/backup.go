@@ -8,17 +8,15 @@
 package backup
 
 import (
-	"bytes"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"jayulabs.org/mugicrew/bd"
 )
 
 // RemoteName and Branch name the remote and the branch the backup pushes.
@@ -28,13 +26,19 @@ const (
 )
 
 // SQL executes one SQL statement against the graph's sql-server and returns the
-// result as CSV (header row first); a var so tests stub it.
-var SQL = doltSQL
+// result as CSV (header row first); a var so tests stub it. The query itself lives in bd.
+var SQL = bd.DoltSQL
 
 // Remote is the backup remote's url, ok false when the graph has none.
 func Remote(beadsDir string) (url string, ok bool, err error) {
-	rows, err := query(beadsDir, "select url from dolt_remotes where name = '"+RemoteName+"'")
-	if err != nil || len(rows) == 0 {
+	return RemoteByName(beadsDir, RemoteName)
+}
+
+// RemoteByName is the url of the graph's Dolt remote called name, ok false when
+// the graph has none by that name.
+func RemoteByName(beadsDir, name string) (url string, ok bool, err error) {
+	rows, err := Query(beadsDir, "select url from dolt_remotes where name = "+Quote(name))
+	if err != nil || len(rows) == 0 || len(rows[0]) == 0 {
 		return "", false, err
 	}
 	return rows[0][0], true, nil
@@ -46,7 +50,7 @@ func Remote(beadsDir string) (url string, ok bool, err error) {
 // unpushed. It only reads: the verb alone fetches the mark.
 func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
 	mark := "remotes/" + RelayRemote + "/" + PushedBranch
-	rows, err := query(beadsDir, "select count(*) from dolt_remote_branches where name = "+quote(mark))
+	rows, err := Query(beadsDir, "select count(*) from dolt_remote_branches where name = "+Quote(mark))
 	if err != nil {
 		return 0, time.Time{}, err
 	}
@@ -54,7 +58,7 @@ func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
 	if len(rows) > 0 && len(rows[0]) > 0 && rows[0][0] != "0" {
 		rng = mark + ".." + Branch
 	}
-	rows, err = query(beadsDir, "select count(*), min(date) from dolt_log('"+rng+"')")
+	rows, err = Query(beadsDir, "select count(*), min(date) from dolt_log('"+rng+"')")
 	if err != nil {
 		return 0, time.Time{}, err
 	}
@@ -74,17 +78,25 @@ func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
 
 // pushCall is the server's credential-free push of main to the relay's bare store.
 func pushCall() string {
-	return "CALL DOLT_PUSH(" + quote(RelayRemote) + ", " + quote(Branch) + ")"
+	return "CALL DOLT_PUSH(" + Quote(RelayRemote) + ", " + Quote(Branch) + ")"
 }
 
-func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+// Quote is s as a SQL string literal: Dolt reads a backslash as an escape, so it is doubled with the quote.
+func Quote(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, "'", "''").Replace(s) + "'"
+}
 
-// query runs q and returns its data rows, the header dropped.
-func query(beadsDir, q string) ([][]string, error) {
+// Query runs q and returns its data rows, the header dropped.
+func Query(beadsDir, q string) ([][]string, error) {
 	out, err := SQL(beadsDir, q)
 	if err != nil {
 		return nil, err
 	}
+	return ParseRows(out)
+}
+
+// ParseRows is a SQL client's CSV output as its data rows, the header dropped.
+func ParseRows(out string) ([][]string, error) {
 	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
 	if err != nil {
 		return nil, fmt.Errorf("backup: unreadable sql output: %w", err)
@@ -104,35 +116,9 @@ func parseDate(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("backup: unreadable commit date %q", s)
 }
 
-// doltSQL runs q through the dolt CLI against the bd-managed sql-server named by
-// beadsDir's port file and metadata.json database.
-func doltSQL(beadsDir, q string) (string, error) {
-	port, err := os.ReadFile(filepath.Join(beadsDir, "dolt-server.port"))
-	if err != nil {
-		return "", fmt.Errorf("backup: no bd sql-server port in %s (is the server running?): %w", beadsDir, err)
-	}
-	raw, err := os.ReadFile(filepath.Join(beadsDir, "metadata.json"))
-	if err != nil {
-		return "", fmt.Errorf("backup: %w", err)
-	}
-	var meta struct {
-		DoltDatabase string `json:"dolt_database"`
-	}
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.DoltDatabase == "" {
-		return "", fmt.Errorf("backup: no dolt_database in %s/metadata.json", beadsDir)
-	}
-	cmd := exec.Command("dolt", "--host", "127.0.0.1", "--port", strings.TrimSpace(string(port)),
-		"--no-tls", "-u", "root", "-p", "", "--use-db", meta.DoltDatabase, "sql", "-r", "csv", "-q", q)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.String() + stdout.String()); msg != "" {
-			return "", fmt.Errorf("%s", msg) // Dolt's own message, verbatim
-		}
-		return "", err // dolt printed nothing: not on PATH, not executable, or killed
-	}
-	return stdout.String(), nil // stdout only: a stderr warning must not corrupt the CSV
-}
+// ErrTimeout is bd.ErrDoltTimeout: what a read returns when the sql-server did
+// not answer within bd.DoltDeadline.
+var ErrTimeout = bd.ErrDoltTimeout
 
 // StaleAfter is how old the oldest unpushed commit may be before the backup is stale.
 const StaleAfter = 24 * time.Hour

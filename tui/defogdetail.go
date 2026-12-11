@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/viewport"
+	"github.com/charmbracelet/x/ansi"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
@@ -168,6 +169,9 @@ func (t defogTab) rowText(r dRow) string {
 	owner := "—"
 	if e, err := registry.Lookup(b.Kind); err == nil {
 		owner = e.Owner
+	}
+	if q := approvalQualifier(b, 0); q != "" {
+		mode = ansi.Strip(q)
 	}
 	field(&h, "owner", owner+" · "+mode)
 	for _, f := range forgeReviewFields(b) {

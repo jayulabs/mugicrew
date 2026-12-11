@@ -156,20 +156,74 @@ func hostOf(p, dir string) string {
 // created branch whose re-run never stamped. The dir is the live repo = of src's
 // context (ADR 0167). A target already stamped writes nothing, nor does a subtree or
 // unlabelled src, whose dir is "".
+//
+// It also writes device:<name> (the Device that holds the branch, Spec D8) on the same
+// terms, before the cut and only when the branch is absent; a Device name of "none"
+// writes none, so the cut proceeds unstamped. A target another Device stamped is refused
+// (ForeignStampError) when the graph has a sync remote, before any write.
 func StampCut(src bd.Bead, target string, r git.Repo, branch string) error {
-	if bd.RepoStampOf(src) != "" || r.HasBranch(branch) {
+	if r.HasBranch(branch) {
 		return nil
 	}
-	_, dir := RepoDirOf(src)
-	if dir == "" {
-		return nil
+	return Stamp(src, target)
+}
+
+// ErrForeignStamp is what a ForeignStampError matches under errors.Is.
+var ErrForeignStamp = errors.New("target stamped by another Device")
+
+// ForeignStampError is the stamp step's refusal of a target another Device stamped whose
+// branch is absent here; its text is the shared bd.BranchOnLine reason.
+type ForeignStampError struct{ Device string }
+
+func (e *ForeignStampError) Error() string        { return bd.BranchOnLine(e.Device) }
+func (e *ForeignStampError) Is(target error) bool { return target == ErrForeignStamp }
+
+// Stamp is StampCut's writes for a caller that has already established the branch is absent.
+func Stamp(src bd.Bead, target string) error {
+	name := bd.DeviceName()
+	dir := ""
+	if bd.RepoStampOf(src) == "" {
+		_, dir = RepoDirOf(src)
+	}
+	if name == bd.NoDevice && dir == "" {
+		return nil // nothing to write: no Show
 	}
 	// a stamp written before a failed cut stays on target; a second would hold it (bd adds, never replaces)
-	if t, err := bd.Show(target); err == nil && bd.RepoStampOf(t) != "" {
+	t, showErr := bd.Show(target)
+	if owner := bd.DeviceStampOf(t); showErr == nil && name != bd.NoDevice && owner != "" && owner != name && bd.SyncRemote() {
+		return &ForeignStampError{Device: owner} // another Device's container: no second branch, no write
+	}
+	if name != bd.NoDevice && (showErr != nil || bd.DeviceStampOf(t) == "") {
+		if err := bd.StampDevice(target, name); err != nil {
+			return err
+		}
+	}
+	if dir == "" || (showErr == nil && bd.RepoStampOf(t) != "") {
 		return nil
 	}
 	return bd.StampRepo(target, dir)
 }
+
+// CutStamped is the bead-aware, branch-if-absent cut: StampCut, then cut. The sites that
+// inject their own cut (Rollback successor, Renumber mint, Remnant respin, Surgery) call it
+// in place of the bare cut.
+func CutStamped(src bd.Bead, target string, r git.Repo, branch, base string, cut func(name, base string) (bool, error)) (bool, error) {
+	if err := StampCut(src, target, r, branch); err != nil {
+		return false, err
+	}
+	return cut(branch, base)
+}
+
+// cutCheckpoint is bd.NewSurgery's fresh cut: a Checkpoint with no source bead.
+// It stamps with r = "" (the root repo) even when cut runs in a child repo: the
+// slice passes the child's cut func in rather than the repo, so StampCut's HasBranch
+// check reads the root. Harmless for a fresh id; a future seam should take the repo.
+func cutCheckpoint(cp, branch, head string, cut func(name, base string) (bool, error)) error {
+	_, err := CutStamped(bd.Bead{}, cp, "", branch, head, cut)
+	return err
+}
+
+func init() { bd.CutCheckpoint = cutCheckpoint }
 
 func init() { git.DeclaredRepos = Repos }
 
@@ -405,4 +459,24 @@ func LandedTip(b bd.Bead, sha string, ws func(string) (string, bool)) (string, b
 		return r.LandedTip(sha)
 	}
 	return ws(sha)
+}
+
+// UnstampedContainers is the open Charts and Checkpoints whose branch exists in their repo
+// here and that carry no device: stamp: containers cut before the stamp existed (Spec D12).
+// A container another Device stamped is never in it.
+func UnstampedContainers() ([]bd.Bead, error) {
+	all, err := bd.ListAll()
+	if err != nil {
+		return nil, err
+	}
+	var out []bd.Bead
+	for _, b := range all {
+		if b.Status == "closed" || (b.Kind != contract.KindChart && b.Kind != contract.KindCheckpoint) || bd.DeviceStampOf(b) != "" {
+			continue
+		}
+		if RepoOf(b).HasBranch(git.BranchName(string(b.Kind), b.ID)) {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }

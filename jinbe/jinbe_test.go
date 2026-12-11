@@ -16,6 +16,7 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/cfglayer"
+	"jayulabs.org/mugicrew/contexts/cutsitetest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
 	"jayulabs.org/mugicrew/forge"
@@ -3567,4 +3568,15 @@ func TestTrailerlessHoldReturnsNilOnceAlreadyFiled(t *testing.T) {
 			t.Fatalf("call %d under the filed hold = %v, want nil", i+2, err)
 		}
 	}
+}
+
+// Spec D8, the Rollback site: the successor Checkpoint is stamped before its cut.
+func TestRollbackCutStampsBeforeItCuts(t *testing.T) {
+	cutsitetest.Run(t, func(t *testing.T, pin func(), cut func(string, string) (bool, error)) error {
+		r := rollbackRec{target: "ws-cp", targetSt: "closed", onMain: true, body: "main broke because …"}
+		stubRollbackSeams(t, &r)
+		pin()
+		cutBranch = cut
+		return reconcileRollback(r.rollback())
+	})
 }

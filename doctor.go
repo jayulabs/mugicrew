@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,15 +15,18 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/cfglayer"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/forge"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/jira"
 	"jayulabs.org/mugicrew/loop"
+	"jayulabs.org/mugicrew/worklog"
 )
 
 // status is a doctor check's verdict; its string is the printed word.
@@ -60,11 +64,50 @@ type check func(root string) []result
 
 // doctorBD runs bd with args in dir, inheriting the environment so BEADS_DIR
 // applies; a var so tests stub it.
+// A call still running after doctorBDDeadline is killed and returns errBDTimeout,
+// which no bd error is, so a row can tell a stall from bd's own failure. The
+// deadline is above bd's ~10.5 s failure, so a bd that errors shows its own
+// message; a var so tests don't wait it out.
 var doctorBD = func(dir string, args ...string) (string, error) {
-	cmd := exec.Command("bd", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), doctorBDDeadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bd", args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = time.Second // a bd child holding the pipe must not outlast the kill
 	out, err := cmd.Output()
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return "", errBDTimeout
+	}
 	return strings.TrimSpace(string(out)), err
+}
+
+var doctorBDDeadline = 15 * time.Second
+
+// errBDTimeout is a doctor bd call that outlived doctorBDDeadline.
+var errBDTimeout = errors.New("bd did not answer in time")
+
+// isBDTimeout reports whether err is a bd (or dolt client) call the deadline killed.
+func isBDTimeout(err error) bool {
+	return errors.Is(err, errBDTimeout) || errors.Is(err, bd.ErrTimeout) || errors.Is(err, backup.ErrTimeout)
+}
+
+// bdTimeoutSkip is the stale-backup row's skip when bd did not answer.
+func bdTimeoutSkip() result {
+	return quiet(stSkip, backupStaleRow, "bd did not answer in "+doctorBDDeadline.String())
+}
+
+// bdTimeoutRow is the FAIL a bd-calling row shows when its call stalled, pointing
+// at the bd sql-server row, which names the usual cause.
+func bdTimeoutRow(name string) result {
+	return problem(stFail, name, "bd did not answer in "+doctorBDDeadline.String(),
+		"bd answers within "+doctorBDDeadline.String(),
+		manual("", "see the bd sql-server row; run mugicrew doctor again after fixing it"))
+}
+
+// armDeadlines puts doctorBDDeadline on the bd and dolt calls that bypass doctorBD.
+func armDeadlines() {
+	bd.SetDeadline(doctorBDDeadline)
+	bd.DoltDeadline = doctorBDDeadline
 }
 
 // doctorUsage is what `mugicrew doctor` prints for an argument it does not know.
@@ -176,27 +219,36 @@ func runDoctor(w io.Writer) int {
 
 // doctorRows runs every check, even after a failure, and collects their rows.
 func doctorRows() []result {
+	armDeadlines()
 	root, err := git.RepoRoot()
 	if err != nil {
 		root = ""
 	}
 	var rows []result
+	bdServerMismatch = false
 	for _, c := range doctorChecks {
 		rows = append(rows, c(root)...)
 	}
 	return rows
 }
 
-// doctorChecks is the fixed output order: tools, git repo, bead graph, bd store, (config,
+// doctorChecks is the fixed output order: tools, git repo, bd sql-server, bead graph, bd store, (config,
 // contexts, gate), agent profiles, preview renderer.
 var doctorChecks = []check{
 	checkTools,
 	checkTmuxMouse,
 	checkBinary,
 	checkGitRepo,
+	checkBdSQLServer,
 	checkBeadGraph,
+	checkGraphRoot,
 	checkBdStoreAndBackup,
+	checkRemotesOwner,
+	checkHistory,
 	checkBdActor,
+	checkDeviceStamps,
+	checkWorklog,
+	checkSyncRows,
 	checkLegacyTasks,
 	checkTrackedBeads,
 	checkConfigLayers,
@@ -225,11 +277,20 @@ func checkBeadGraph(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "bead graph", "no git repo")}
 	}
+	if bdServerMismatch {
+		return bdMismatchSkip("bead graph")
+	}
 	prefix, err := doctorBD(root, "config", "get", "issue_prefix")
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow("bead graph")}
+	}
 	var where struct {
 		Path string `json:"path"`
 	}
 	out, werr := doctorBD(root, "where", "--json")
+	if isBDTimeout(werr) {
+		return []result{bdTimeoutRow("bead graph")}
+	}
 	if err != nil || prefix == "" || werr != nil || json.Unmarshal([]byte(out), &where) != nil || where.Path == "" {
 		return []result{problem(stFail, "bead graph", "not initialized or not resolvable", "a Bead Graph resolves for this clone",
 			manual("", "run `mugicrew init`"))}
@@ -259,16 +320,20 @@ func graphSource(root, path string) string {
 	return "routed"
 }
 
-// bdStoreMode is bd's dolt_mode for root's graph, "" when bd cannot say.
-func bdStoreMode(root string) string {
+// bdStoreMode is bd's dolt_mode for root's graph, "" when bd cannot say; err is
+// non-nil only for a timeout.
+func bdStoreMode(root string) (string, error) {
 	var ctx struct {
 		DoltMode string `json:"dolt_mode"`
 	}
 	out, err := doctorBD(root, "context", "--json")
-	if err != nil || json.Unmarshal([]byte(out), &ctx) != nil {
-		return ""
+	if isBDTimeout(err) {
+		return "", err
 	}
-	return ctx.DoltMode
+	if err != nil || json.Unmarshal([]byte(out), &ctx) != nil {
+		return "", nil
+	}
+	return ctx.DoltMode, nil
 }
 
 // checkBdStoreAndBackup reports the bd store mode (ADR 0153), failing when it is
@@ -276,11 +341,20 @@ func bdStoreMode(root string) string {
 // context read. An unreadable mode skips: the bead graph row is the single report
 // of an unresolvable graph.
 func checkBdStoreAndBackup(root string) []result {
+	historySeen = historyInput{why: "needs the backup remote"} // the only reset: early returns keep it
 	if root == "" {
-		return append([]result{quiet(stSkip, "bd store", "no git repo")}, backupRows(root, "")...)
+		return append([]result{quiet(stSkip, "bd store", "no git repo")}, backupRowsSeen(root, "", &historySeen)...)
 	}
-	mode := bdStoreMode(root)
-	return append(bdStoreRows(root, mode), backupRows(root, mode)...)
+	if bdServerMismatch {
+		return bdMismatchSkip("bd store", backupRow, backupStaleRow)
+	}
+	mode, err := bdStoreMode(root)
+	if err != nil {
+		// A stalled bd would stall the backup rows' bd read too: fail both now.
+		historySeen.why = "bd did not answer in " + doctorBDDeadline.String() // not "needs the backup remote": the timeout is why
+		return []result{bdTimeoutRow("bd store"), bdTimeoutRow(backupRow), bdTimeoutSkip()}
+	}
+	return append(bdStoreRows(root, mode), backupRowsSeen(root, mode, &historySeen)...)
 }
 
 func bdStoreRows(root, mode string) []result {
@@ -313,6 +387,13 @@ const (
 // Both only ever warn or skip, and neither probes the destination or its
 // credentials. Doctor ignores bd's default local backup and dolt.last_sync.
 func backupRows(root, mode string) []result {
+	return backupRowsSeen(root, mode, &historyInput{})
+}
+
+// backupRowsSeen is backupRows, also leaving in seen what the history rows need from the
+// same bd read. checkBdStoreAndBackup is the one caller that keeps it.
+func backupRowsSeen(root, mode string, seen *historyInput) []result {
+	*seen = historyInput{why: "needs the backup remote"}
 	skip := func(why string) []result {
 		return []result{quiet(stSkip, backupRow, why), quiet(stSkip, backupStaleRow, "backup not configured")}
 	}
@@ -323,13 +404,20 @@ func backupRows(root, mode string) []result {
 		Path string `json:"path"`
 	}
 	out, err := doctorBD(root, "where", "--json")
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow(backupRow), bdTimeoutSkip()}
+	}
 	if err != nil || json.Unmarshal([]byte(out), &where) != nil || where.Path == "" {
 		return skip("bead graph not resolvable")
 	}
 	if mode != "server" {
+		seen.why = "needs a server bd store"
 		return skip("bd store is not a server")
 	}
 	url, ok, err := doctorBackupRemote(where.Path)
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow(backupRow), bdTimeoutSkip()}
+	}
 	if err != nil {
 		return skip("backup remote unreadable: " + firstLine(err.Error()))
 	}
@@ -340,6 +428,7 @@ func backupRows(root, mode string) []result {
 			quiet(stSkip, backupStaleRow, "backup not configured"),
 		}
 	}
+	*seen = historyInput{beadsDir: where.Path}
 	rows := []result{quiet(stOK, backupRow, backup.RedactURL(url))}
 	if backup.SameFilesystem(url, where.Path) {
 		rows[0] = problem(stWarn, backupRow, "file:// destination is on this machine's filesystem",
@@ -363,6 +452,8 @@ func backupRows(root, mode string) []result {
 	count, oldest, err := doctorBackupUnpushed(where.Path)
 	now := doctorNow()
 	switch {
+	case isBDTimeout(err):
+		rows = append(rows, bdTimeoutRow(backupStaleRow))
 	case err != nil:
 		rows = append(rows, problem(stWarn, backupStaleRow, "unpushed commits unreadable: "+firstLine(err.Error()),
 			"mugicrew backup push has run and its unpushed commits are readable",
@@ -381,6 +472,51 @@ func backupRows(root, mode string) []result {
 // doctorActor is the Bead actor this process claims as; a var so tests stub it.
 var doctorActor = bd.Actor
 
+// doctorActorErr is why the actor read degraded (a bd timeout reads FAIL, not a
+// skip); a var so tests stub it.
+var doctorActorErr = func() error { return bd.ActorErr() }
+
+var (
+	syncRemoteErrMu sync.Mutex
+	syncRemoteErr   error
+)
+
+// doctorSyncRemoteErr is the error of the latest sync-remote probe, which
+// bd.SyncRemote flattens to "no remote"; a var so tests stub it.
+var doctorSyncRemoteErr = func() error {
+	syncRemoteErrMu.Lock()
+	defer syncRemoteErrMu.Unlock()
+	return syncRemoteErr
+}
+
+// syncRemoteProbe reads the sync-remote probe once: whether the graph has a sync
+// remote, and, when it says no, the error that made it say so (nil on a clean read).
+func syncRemoteProbe() (remote bool, err error) {
+	if bd.SyncRemote() {
+		return true, nil
+	}
+	return false, doctorSyncRemoteErr()
+}
+
+// syncProbeErrRows is the rows a failed probe (err non-nil) leaves for row: the timeout
+// row for a bd timeout, else the row from unreadable, which says the graph's remotes
+// cannot be read.
+func syncProbeErrRows(row string, err error, unreadable func(row, detail string) result) []result {
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow(row)}
+	}
+	return []result{unreadable(row, "cannot read the graph's remotes: "+firstLine(err.Error()))}
+}
+
+// unreadableWarn is the sync row's shape for an unreadable remote list: a warning with a fix.
+func unreadableWarn(row, detail string) result {
+	return problem(stWarn, row, detail, "the graph's remotes are readable",
+		manual("", "run `bd where` and `bd dolt remote list` to see why the graph's remotes cannot be read"))
+}
+
+// unreadableSkip is the Device stamp row's shape: a quiet skip.
+func unreadableSkip(row, detail string) result { return quiet(stSkip, row, detail) }
+
 // checkBdActor shows the Bead actor this Device runs as. An actor without a Device
 // name warns with the exact config line to add and never fails or refuses: mugicrew
 // keeps working under the bare name (ADR 0376 §4). It skips when bd can't be read.
@@ -388,22 +524,79 @@ func checkBdActor(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "bd actor", "no git repo")}
 	}
+	if bdServerMismatch {
+		return bdMismatchSkip("bd actor")
+	}
 	name, degraded := doctorActor()
 	if degraded {
+		if isBDTimeout(doctorActorErr()) {
+			return []result{bdTimeoutRow("bd actor")}
+		}
 		return []result{quiet(stSkip, "bd actor", "cannot read the actor from bd; claims fall back to "+name)}
 	}
-	if user, device, ok := strings.Cut(name, "@"); ok && user != "" && device != "" {
+	if user, _, _ := strings.Cut(name, "@"); user != "" && bd.DeviceNameOf(name, false) != bd.NoDevice {
 		return append([]result{quiet(stOK, "bd actor", name)}, checkBareClaims(user, name)...)
 	}
 	bare, _, _ := strings.Cut(name, "@")
 	if bare == "" {
 		bare = "<user>"
 	}
+	st := stWarn
+	if bd.SyncRemote() {
+		st = stFail // the sync refuses a bare actor (Spec FR 15)
+	}
 	return []result{
-		problem(stWarn, "bd actor", "actor "+name+" carries no Device name", "the Bead actor is <user>@<device>",
+		problem(st, "bd actor", "actor "+name+" carries no Device name", "the Bead actor is <user>@<device>",
 			manual("", "add the line `actor: "+bare+"@<device>` to ~/.config/bd/config.yaml, <device> a Device name you choose and keep")),
 		quiet(stSkip, "bare-name claims", "the actor has no Device name; nothing to reassign to"),
 	}
+}
+
+// doctorUnstamped is the open containers cut here without a Device stamp; a var so tests stub it.
+var doctorUnstamped = contexts.UnstampedContainers
+
+// checkDeviceStamps is the Device stamp backfill row (Spec D12), present only on a graph
+// with a sync remote. It warns while an open container whose branch exists here has no
+// device: label; the safe fix writes this Device's name on those and nothing else, so a
+// container another Device stamped is never relabelled. The sync withholds its push until
+// none is left.
+func checkDeviceStamps(root string) []result {
+	const row = "Device stamp backfill"
+	if root != "" && bdServerMismatch {
+		return bdMismatchSkip(row)
+	}
+	if root == "" {
+		return nil
+	}
+	remote, probeErr := syncRemoteProbe()
+	if probeErr != nil {
+		return syncProbeErrRows(row, probeErr, unreadableSkip)
+	}
+	if !remote {
+		return nil
+	}
+	beads, err := doctorUnstamped()
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow(row)}
+	}
+	if err != nil {
+		return []result{quiet(stSkip, row, "cannot list beads: "+firstLine(err.Error()))}
+	}
+	if len(beads) == 0 {
+		return []result{quiet(stOK, row, "every open container cut here is stamped")}
+	}
+	device := bd.DeviceNameOf(doctorActor())
+	if device == bd.NoDevice {
+		return []result{quiet(stSkip, row, fmt.Sprintf("%d open container(s) unstamped; the actor has no Device name to stamp with", len(beads)))}
+	}
+	argv := []string{"bd", "update"}
+	for _, b := range beads {
+		argv = append(argv, b.ID)
+	}
+	argv = append(argv, "--add-label", "device:"+device)
+	detail := fmt.Sprintf("%d open container(s) cut here carry no Device stamp; the sync will not push until they do", len(beads))
+	return []result{problem(stWarn, row, detail, "every open container cut on this Device carries device:"+device,
+		fix{safe: argv, steps: []string{"run `mugicrew doctor fix`; it writes device:" + device + " on each and never relabels a container another Device stamped"}})}
 }
 
 // checkBareClaims lists in-progress beads still assigned to the bare user once the
@@ -412,6 +605,9 @@ func checkBdActor(root string) []result {
 // before sharing (ADR 0376 §5), so it doesn't try to tell Devices apart.
 func checkBareClaims(bare, actor string) []result {
 	beads, err := bd.InProgressAssignedTo(bare)
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow("bare-name claims")}
+	}
 	if err != nil {
 		return []result{quiet(stSkip, "bare-name claims", "cannot list beads: "+firstLine(err.Error()))}
 	}
@@ -436,7 +632,13 @@ func checkLegacyTasks(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "task beads", "no git repo")}
 	}
+	if bdServerMismatch {
+		return bdMismatchSkip("task beads")
+	}
 	beads, err := bd.LegacyTaskBeads("")
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow("task beads")}
+	}
 	if err != nil {
 		return []result{quiet(stSkip, "task beads", "cannot list beads: "+firstLine(err.Error()))}
 	}
@@ -729,7 +931,13 @@ func checkOldFormSpecs(root string) []result {
 	if root == "" {
 		return []result{quiet(stSkip, "old-form specs", "no git repo")}
 	}
+	if bdServerMismatch {
+		return bdMismatchSkip("old-form specs")
+	}
 	specs, err := bd.ListByLabel("kind:spec")
+	if isBDTimeout(err) {
+		return []result{bdTimeoutRow("old-form specs")}
+	}
 	if err != nil {
 		return []result{quiet(stSkip, "old-form specs", "cannot list open Specs")}
 	}
@@ -990,3 +1198,30 @@ var aclilogin = manual("jira", "run `acli jira auth login`")
 
 // doctorACLISite reads acli's active site; a var so tests stub it.
 var doctorACLISite = jira.ActiveSite
+
+// doctorWorklogOn is whether the Work log is on at root, a var so tests stub it.
+var doctorWorklogOn = func(root string) bool { return worklog.EnabledSetting(root).On }
+
+// checkWorklog is the Work log row (Spec D2, FR 28): WARN when the setting is on and the
+// Device is none, pointing at the bd actor fix; OK when on with a named Device; skipped
+// when off. It reads settings and the actor only, so a missing table stays missing.
+func checkWorklog(root string) []result {
+	if root == "" || !doctorWorklogOn(root) {
+		return []result{quiet(stSkip, "Work log", "off")}
+	}
+	if bdServerMismatch {
+		return bdMismatchSkip("Work log")
+	}
+	name, degraded := doctorActor()
+	dev := bd.DeviceNameOf(name, degraded)
+	if dev != bd.NoDevice {
+		return []result{quiet(stOK, "Work log", "on; rows name Device "+dev)}
+	}
+	bare, _, _ := strings.Cut(name, "@")
+	if bare == "" {
+		bare = "<user>"
+	}
+	return []result{problem(stWarn, "Work log", "on, but the bd actor "+name+" carries no Device name: rows would name Device none",
+		"every row names the machine it was written on",
+		manual("", "add the line `actor: "+bare+"@<device>` to ~/.config/bd/config.yaml, as the bd actor check says"))}
+}

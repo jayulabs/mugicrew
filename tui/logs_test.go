@@ -539,7 +539,6 @@ func TestLogsKindFilterSeesUnloadedClosedBeads(t *testing.T) {
 }
 
 func TestLogsRowsStampDateClockZone(t *testing.T) {
-	defer func(l *time.Location) { time.Local = l }(time.Local)
 	evs := append(stubEvents(), ev(24*60+6, "INFO", "next.day", "", "")) // a second date
 	for _, tc := range []struct {
 		zone       *time.Location
@@ -548,7 +547,7 @@ func TestLogsRowsStampDateClockZone(t *testing.T) {
 		{time.FixedZone("PDT", -7*3600), "2025-12-31 17:01:00 PDT", "2026-01-01 17:06:00 PDT"},
 		{time.FixedZone("+0530", 5*3600+1800), "2026-01-01 05:31:00 +0530", "2026-01-02 05:36:00 +0530"},
 	} {
-		time.Local = tc.zone
+		pinLocal(t, tc.zone)
 		for _, w := range []int{40, 60, 120} {
 			m := sized(t, w, 30)
 			m, _ = send(t, m, loadedMsg{beads: stubBeads(), live: map[string]bool{}, sessions: map[string]session.Info{}})

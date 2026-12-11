@@ -27,7 +27,13 @@ integrate fails loudly rather than losing work, but it is still noise.
    Checkpoint is open, whether a session is running or it is idle, Franky does
    not dispatch that Checkpoint's open Critiques. Ending the Surgery releases
    them. A Critique already in progress when the Surgery is filed finishes
-   normally.
+   normally. *Note (ADR 0487 (mugicrew-a-surgery-is-filed-as-drafts…) §5):* the
+   hold stays the loop's per-tick scan (`loop/verdict.go` `leafArm`, cause
+   `surgery-hold`), by design. An edge was rejected: filing a Surgery would add
+   `blocks` edges to every open Critique on its Checkpoint, and each of the nine
+   Critique doors, four of them raw `bd create`s in crewmate prompts, would have
+   to read for an open Surgery and add a blocked-by edge, each read racing the
+   Surgery's filing.
 3. **The surgery session lists the held Critiques.** Its prompt names the
    Checkpoint's open Critiques (ID and title) as context, so the human can
    choose to fix one by hand. The session never claims or closes them.

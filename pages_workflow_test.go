@@ -52,6 +52,67 @@ func TestPublishWorkflowRunsEveryCandidateAndMainPush(t *testing.T) {
 	}
 }
 
+// ADR 0474: a main push runs build and publish only; the ruleset vouched for the SHA on the
+// candidate's checks. Candidate pushes and dispatches run every job.
+func TestPublishWorkflowGatesMainPushOnBuildAlone(t *testing.T) {
+	doc := readWorkflow(t, ".github/workflows/publish.yml")
+	suite := []string{"test", "smoke-platform", "smoke-pm", "smoke-repo"}
+	skip := "github.event_name != 'push' || github.ref != 'refs/heads/main'"
+	for _, job := range suite {
+		b := block(t, doc, "  "+job+":")
+		if !strings.Contains(squash(b), "if: "+skip) {
+			t.Errorf("job %s lacks the main-push skip `if: %s`:\n%s", job, skip, b)
+		}
+	}
+	if strings.Contains(squash(block(t, doc, "  build:")), "\n    if:") {
+		t.Error("build must run on every event, but carries an if:")
+	}
+
+	pub := block(t, doc, "  publish:")
+	needs := ""
+	cond := ""
+	lines := strings.Split(pub, "\n")
+	for i, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "    needs:"):
+			needs = l
+		case strings.HasPrefix(l, "    if:"):
+			cond = l
+			for _, n := range lines[i+1:] {
+				if strings.HasPrefix(n, "      ") {
+					cond += " " + strings.TrimSpace(n)
+				} else {
+					break
+				}
+			}
+		}
+	}
+	for _, job := range append([]string{"build"}, suite...) {
+		if !strings.Contains(needs, job) {
+			t.Errorf("publish needs lacks %s: %q", job, needs)
+		}
+	}
+	if !strings.Contains(cond, "!cancelled()") {
+		t.Errorf("publish if: lacks !cancelled(), so a skipped suite job skips publish: %q", cond)
+	}
+	for _, want := range []string{"github.ref == 'refs/heads/main'", "needs.build.result == 'success'", "github.event_name == 'push'"} {
+		if !strings.Contains(cond, want) {
+			t.Errorf("publish if: lacks %q: %q", want, cond)
+		}
+	}
+	for _, job := range suite {
+		if !strings.Contains(cond, "needs."+job+".result == 'success'") {
+			t.Errorf("publish if: does not require %s success on a non-push event: %q", job, cond)
+		}
+	}
+	if strings.Index(cond, "!cancelled()") > strings.Index(cond, "github.ref") {
+		t.Errorf("publish if: must start with !cancelled(): %q", cond)
+	}
+}
+
+// squash puts a block's lines under a leading newline so a job-level key is findable as "\n    key:".
+func squash(b string) string { return "\n" + b }
+
 func TestPagesWorkflowShape(t *testing.T) {
 	doc := readWorkflow(t, ".github/workflows/pages.yml")
 	push := block(t, doc, "  push:")
@@ -69,7 +130,7 @@ func TestPagesWorkflowShape(t *testing.T) {
 			t.Errorf("pages.yml permissions lack %q", want)
 		}
 	}
-	for _, want := range []string{"workflow_dispatch:", "github-pages", "concurrency:", "npm ci", "npm test", "actions/upload-pages-artifact@v4", "actions/deploy-pages@v4"} {
+	for _, want := range []string{"workflow_dispatch:", "github-pages", "concurrency:", "npm ci", "npm test", "actions/upload-pages-artifact@v5", "actions/deploy-pages@v5"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("pages.yml lacks %q", want)
 		}

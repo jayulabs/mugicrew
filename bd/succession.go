@@ -452,6 +452,38 @@ func RepoStampOf(b Bead) string {
 // StampRepo adds the repo:<dir> stamp to id.
 func StampRepo(id, dir string) error { return core.AddLabels(id, repoPrefix+dir) }
 
+// devicePrefix is the Device stamp's label: device:<name>, the Device that cut a
+// container's branch. Successor spawning never copies it (spawnLabels copies repo: only).
+const devicePrefix = "device:"
+
+// NoDevice is the Device name of a bare or unreadable Bead actor.
+const NoDevice = "none"
+
+// DeviceNameOf is the text after the first @ of a Bead actor, NoDevice for a bare
+// actor (no @, or nothing after it), or a degraded read.
+func DeviceNameOf(actor string, degraded bool) string {
+	if _, dev, ok := strings.Cut(actor, "@"); ok && dev != "" && !degraded {
+		return dev
+	}
+	return NoDevice
+}
+
+// DeviceName is this process's Device name: DeviceNameOf(Actor()).
+func DeviceName() string { return DeviceNameOf(Actor()) }
+
+// DeviceStampOf is the bead's device:<name> stamp, "" when it carries none.
+func DeviceStampOf(b Bead) string {
+	for _, l := range b.Labels {
+		if name, ok := strings.CutPrefix(l, devicePrefix); ok {
+			return name
+		}
+	}
+	return ""
+}
+
+// StampDevice adds the device:<name> stamp to id.
+func StampDevice(id, name string) error { return core.AddLabels(id, devicePrefix+name) }
+
 // ContextOf is the bead's context: label value, "" when it carries none.
 func ContextOf(b Bead) string {
 	for _, l := range b.Labels {
@@ -524,6 +556,14 @@ func RollbackTargetIn(rb Bead, kinds map[string]contract.Kind) (string, bool) {
 // neither edge returns ("", false, nil).
 func SpecOf(checkpointID string) (string, bool, error) {
 	return specOf(checkpointID, CausedBy, RollbackTarget)
+}
+
+// SlicedSpecOf is the Spec a Checkpoint itself slices: its own caused-by Spec, with no walk
+// through a Rollback or Remnant. A Checkpoint without one is Spec-less — a Rollback or
+// Remnant successor, a Renumber Checkpoint or a Surgery Checkpoint — and SpecOf's Spec
+// for a successor belongs to a landed Checkpoint, which no door amends from the successor.
+func SlicedSpecOf(checkpointID string) (string, bool, error) {
+	return CausedBy(checkpointID, contract.KindSpec)
 }
 
 // specOf is SpecOf's walk over injected reads, so it is table-testable without bd.
@@ -1211,7 +1251,24 @@ func IsNotFound(err error) bool {
 func Show(id string) (Bead, error) { return core.Show(id) }
 
 // Close closes a bead, optionally with a reason (the reject path, §7.3).
-func Close(id, reason string) error { return core.Close([]string{id}, reason, false) }
+func Close(id, reason string) error {
+	return released(core.Close([]string{id}, reason, false))
+}
+
+// AfterRelease is the hook a release (a bd.Close or bd.Unclaim that succeeded) calls
+// with the time bd returned, so the other Device sees the claim gone within seconds
+// (Spec mc-wuaek.21 D5). main wires it to graphsync's release sync, which bd cannot
+// import. It is best effort and its work never fails the release. nil is no hook.
+var AfterRelease func(t time.Time)
+
+// released passes a release's bd result through, and on success notes the time and
+// runs AfterRelease.
+func released(err error) error {
+	if err == nil && AfterRelease != nil {
+		AfterRelease(time.Now())
+	}
+	return err
+}
 
 // AddBlocker makes blocked wait on blocker through a plain blocks edge; bd refuses a cycle.
 func AddBlocker(blocked, blocker string) error {
@@ -1222,6 +1279,9 @@ func AddBlocker(blocked, blocker string) error {
 func RemoveBlocker(blocked, blocker string) error {
 	return core.RemoveEdge(blocked, blocker)
 }
+
+// Undefer wakes each deferred id (bd undefer): the loop's write for an expired dated defer.
+func Undefer(ids []string) error { return core.Undefer(ids) }
 
 // Ready lists the open, unblocked frontier (`bd ready`, spec §6.1). The loop
 // fences these to the registry itself; this returns them all with their kind
@@ -1436,6 +1496,24 @@ func Claim(id string) error { return core.Claim(id, "open") }
 // exits 13, a status CAS mismatch): the caller's snapshot was stale.
 var ErrClaimedSince = errors.New("claimed since the last refresh")
 
+// ErrGuardRefused marks a guarded write (the guarded unclaim, the guarded reassign) that bd
+// turned down on its guard with nothing written. The wrapped error is bd's own, so its text still shows.
+var ErrGuardRefused = errors.New("a guarded write was refused by its guard; nothing was written")
+
+// classifyGuard wraps bd's four guard refusals in ErrGuardRefused; any other error passes through unchanged.
+func classifyGuard(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, text := range []string{"assignee mismatch", "status mismatch", "no matching row", "cannot unclaim closed issue"} {
+		if strings.Contains(msg, text) {
+			return fmt.Errorf("%w: %w", ErrGuardRefused, err)
+		}
+	}
+	return err
+}
+
 // HeldError is Claim's refusal when another actor holds the bead (bd exits 1,
 // "cannot reassign"). Err is bd's own error.
 type HeldError struct {
@@ -1474,7 +1552,30 @@ func classifyClaim(err error) error {
 // fixing bd.
 var resolved = cachedActor()
 
-func cachedActor() func() (string, bool) { return sync.OnceValues(readActor) }
+func cachedActor() func() (string, bool) {
+	return sync.OnceValues(func() (string, bool) {
+		name, degraded, err := readActorErr()
+		actorErrMu.Lock()
+		actorErr = err
+		actorErrMu.Unlock()
+		return name, degraded
+	})
+}
+
+var (
+	actorErrMu sync.Mutex
+	actorErr   error
+)
+
+// ActorErr is why the actor read degraded: the error of the cached bd read
+// (a wrapped ErrTimeout when bd stalled past the deadline), nil when it read or
+// is pinned. It reads the actor first, so it never reports before the read ran.
+func ActorErr() error {
+	resolved()
+	actorErrMu.Lock()
+	defer actorErrMu.Unlock()
+	return actorErr
+}
 
 // actor is the accessor Claim and ClaimedElsewhere share; a var so a test in this
 // package can pin it.
@@ -1484,6 +1585,11 @@ var actor = func() string { name, _ := resolved(); return name }
 // so it is the bare-name fallback (a degraded read). The doctor rows read this
 // same value, so they report what the claim CAS writes.
 func Actor() (name string, degraded bool) { return resolved() }
+
+// ReadActorFresh is the effective bd actor read from bd on this call, bypassing
+// the per-process cache; Actor, ActorErr and the claim path are untouched, so the
+// process keeps claiming under its cached actor (ADR 0376 §3).
+func ReadActorFresh() (name string, degraded bool) { return readActor() }
 
 // readActor asks bd for its effective actor. bd 1.3.0 has no whoami,
 // `bd context --json` omits the actor, and `bd config get actor` reports only the
@@ -1499,16 +1605,22 @@ func Actor() (name string, degraded bool) { return resolved() }
 // Workspace with validation.on-create=error rejects the dry-run of a task
 // ("missing required sections"), which would silently degrade to the bare name.
 func readActor() (name string, degraded bool) {
+	name, degraded, _ = readActorErr()
+	return name, degraded
+}
+
+// readActorErr is readActor plus the error that degraded it.
+func readActorErr() (name string, degraded bool, err error) {
 	out, err := run("create", "--dry-run", "--json", "--title", "actor probe", "--type", "chore")
 	if err == nil {
 		var probe struct {
 			CreatedBy string `json:"created_by"`
 		}
 		if json.Unmarshal([]byte(out), &probe) == nil && probe.CreatedBy != "" {
-			return probe.CreatedBy, false
+			return probe.CreatedBy, false, nil
 		}
 	}
-	return bareActor(), true
+	return bareActor(), true, err
 }
 
 // bareActor is the degraded-read fallback only, never a substitute for asking bd:
@@ -1547,7 +1659,7 @@ func ClaimedElsewhere(assignee string) bool { return assignee != "" && assignee 
 //
 // The CAS guard stays in here (ADR 0380): bd unclaim --if-assignee this actor, so a release
 // never clears a claim someone else took in the window.
-func Unclaim(id string) error { return core.Unclaim(id, Mine()) }
+func Unclaim(id string) error { return released(core.Unclaim(id, Mine())) }
 
 // LandingsOf reads a container's Landings, in any status.
 func LandingsOf(id string) ([]Bead, error) { return ChildrenOfKind(id, contract.KindLanding) }
@@ -1705,4 +1817,18 @@ func IsResearchedReason(reason string) bool {
 	}
 	slug := path[i+len(researchDir):]
 	return strings.HasSuffix(slug, ".md") && len(slug) > len(".md") && !strings.Contains(slug, "/")
+}
+
+// UnclaimFrom releases a claim another actor holds, guarded on that holder (bd unclaim
+// --if-assignee holder, never --force): the refereed release's CAS (Spec mc-wuaek.26 D2). A
+// holder that changed since refuses with nothing written.
+func UnclaimFrom(id, holder string) error { return core.Unclaim(id, IfAssignee(holder)) }
+
+// HandOver takes the in_progress claim holder has on id for this actor, guarded on that
+// holder and on in_progress (bd update --if-assignee --if-status, never --force). bd leaves
+// started_at, so graphsync.Handover restarts it right after, which makes the holder's Device
+// read the taken claim as liveness unknown until this Device's next record (Spec
+// mc-wuaek.26 D6). A refusal writes nothing.
+func HandOver(id, holder string) error {
+	return core.Reassign(id, IfAssignee(holder), IfStatus("in_progress"))
 }

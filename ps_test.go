@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"jayulabs.org/mugicrew/approvalmode"
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
@@ -160,6 +161,29 @@ func TestPsListsRunningAFKApproval(t *testing.T) {
 	t.Cleanup(func() { loop.ReadAutoApprove = o; registry.ResetModeSnapshots() })
 	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{On: true} }
 	stubPs(t, []bd.Bead{
+		{ID: "mc-ap", Kind: contract.KindApproval, Status: "in_progress", Parent: "ws-cp"},
+	}, map[string]bool{"mc-ap": true})
+
+	var out bytes.Buffer
+	if err := runPs([]string{"--json"}, &out); err != nil {
+		t.Fatalf("ps --json: %v", err)
+	}
+	if !strings.Contains(out.String(), "mc-ap") {
+		t.Errorf("ps omits the running AFK Approval:\n%s", out.String())
+	}
+}
+
+// A rule on the container's context needs the container, which is open, not
+// in_progress: ps must stamp from the live set, not the in-progress list alone.
+func TestPsListsRunningAFKApprovalDecidedByContainerRule(t *testing.T) {
+	oa, or := loop.ReadAutoApprove, loop.ReadApprovalRules
+	t.Cleanup(func() { loop.ReadAutoApprove, loop.ReadApprovalRules = oa, or; registry.ResetModeSnapshots() })
+	loop.ReadAutoApprove = func() loop.AutoApprove { return loop.AutoApprove{On: false} }
+	loop.ReadApprovalRules = func() loop.ApprovalRules {
+		return loop.ApprovalRules{Shared: []approvalmode.ApprovalRule{{Context: []string{"x"}, Mode: registry.AFK}}}
+	}
+	stubPs(t, []bd.Bead{
+		{ID: "ws-cp", Kind: contract.KindCheckpoint, Status: "open", Labels: []string{"context:x"}},
 		{ID: "mc-ap", Kind: contract.KindApproval, Status: "in_progress", Parent: "ws-cp"},
 	}, map[string]bool{"mc-ap": true})
 

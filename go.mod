@@ -15,6 +15,13 @@ require (
 )
 
 require (
+	github.com/bmatcuk/doublestar/v4 v4.10.7
+	github.com/go-sql-driver/mysql v1.11.0
+)
+
+require filippo.io/edwards25519 v1.2.0 // indirect
+
+require (
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/charmbracelet/colorprofile v0.2.3-0.20250311203215-f60798e515dc // indirect

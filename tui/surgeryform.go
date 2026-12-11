@@ -5,6 +5,7 @@ package tui
 // Checkpoint files one in none. The New menu's u row opens it.
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -55,6 +56,22 @@ type surgeryForm struct {
 	rows []sgRow
 	cur  int
 	err  string
+	ctxs []string // the Workspace's declared context names; none means no context row
+	ctx  int      // 0 is none, else 1 + the index into ctxs
+}
+
+// shown is whether the context row is drawn: the Workspace declares contexts and the pick
+// is a fresh row, never a join.
+func (s surgeryForm) shown() bool {
+	return len(s.ctxs) > 0 && s.rows[s.cur].kind != sgJoin
+}
+
+// pick is the chosen context name, "" for none or when the row is not shown.
+func (s surgeryForm) pick() string {
+	if !s.shown() || s.ctx == 0 {
+		return ""
+	}
+	return s.ctxs[s.ctx-1]
 }
 
 // surgeryRows builds the target list from a snapshot, with no subprocess: one
@@ -177,7 +194,7 @@ func (m Model) openSurgery(cp, ini string) (Model, tea.Cmd) {
 	}
 	d := inputDialog("New Surgery", []string{"title"}, "", nil)
 	d.kind = surgery
-	d.sg = surgeryForm{rows: rows, cur: surgeryCursor(rows, cp, ini)}
+	d.sg = surgeryForm{rows: rows, cur: surgeryCursor(rows, cp, ini), ctxs: m.ctxNames}
 	return m.push(d), nil
 }
 
@@ -186,6 +203,7 @@ var (
 	keySgJK   = key.NewBinding(key.WithKeys("j", "k"), key.WithHelp("j/k", "target (in list)"))
 	keySgDown = key.NewBinding(key.WithKeys("down"))
 	keySgUp   = key.NewBinding(key.WithKeys("up"))
+	keySgCtx  = key.NewBinding(key.WithKeys("left", "right"), key.WithHelp("←/→", "context"))
 	keySgFile = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "file"))
 )
 
@@ -208,6 +226,9 @@ func (m Model) surgeryKey(d dialog, k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.surgerySubmit(d)
 	case key.Matches(k, keyField):
 		d.field = 1 - d.field
+	case d.field == 1 && d.sg.shown() && key.Matches(k, keySgCtx):
+		n := len(d.sg.ctxs) + 1
+		d.sg.ctx = (d.sg.ctx + n + map[string]int{"right": 1, "left": -1}[k.String()]) % n
 	case key.Matches(k, keySgDown), d.field == 1 && key.Matches(k, keyDown):
 		move(1)
 	case key.Matches(k, keySgUp), d.field == 1 && key.Matches(k, keyUp):
@@ -250,7 +271,7 @@ func (m Model) surgerySubmit(d dialog) (tea.Model, tea.Cmd) {
 	case sgNewIn:
 		ini = r.b.ID
 	}
-	return m.fileSurgery(slot("new Surgery"), title, d, join, ini)
+	return m.fileSurgery(slot("new Surgery"), title, d, join, ini, d.sg.pick())
 }
 
 var (
@@ -301,14 +322,20 @@ func (m Model) surgeryBox(d dialog) (string, []formField) {
 	styleW := m.surgeryInner() + 2
 	inner := styleW - 2
 	hint, _ := hintLine(d.bindings(), inner)
+	if len(d.sg.ctxs) > 0 { // the context hint comes and goes with the pick: keep the fullest hint's height
+		all := []key.Binding{keySgFile, keyCancel, keyField, keySgMove, keySgJK, keySgCtx}
+		if tall, _ := hintLine(all, inner); lipgloss.Height(tall) > lipgloss.Height(hint) {
+			hint += strings.Repeat("\n", lipgloss.Height(tall)-lipgloss.Height(hint))
+		}
+	}
 	ls := []string{brand.Render(d.title), ""}
 	titleRows := fieldRow(styleW, d.field == 0, "title:", d.inputs[0].render)
 	fs := []formField{textField(0, styleW, "title:", len(ls), len(titleRows))}
 	ls = append(ls, titleRows...)
 	ls = append(ls, focusMark(d.field == 1)+dimSt.Render("target:"))
 	rows := d.sg.rows
-	// the chrome below the list: two borders, a blank and the message, a blank, the hints
-	budget := max(m.h-len(ls)-2-2-1-lipgloss.Height(hint), 3)
+	// the chrome below the list: two borders, a blank and the message, a blank, the hints, and a blank and the context row when declared
+	budget := max(m.h-len(ls)-2-2-1-lipgloss.Height(hint)-2*min(len(d.sg.ctxs), 1), 3)
 	lo, hi := 0, len(rows)
 	if hi > budget {
 		lo = followOffset(hi, budget-1, d.sg.cur)
@@ -349,6 +376,14 @@ func (m Model) surgeryBox(d dialog) (string, []formField) {
 		msg = sgHintSt.Render(ansi.Truncate("this will create a new Checkpoint in "+r.b.ID, inner, "…"))
 	case r.why != "":
 		msg = warnSt.Render(ansi.Truncate(string(r.why), inner, "…"))
+	}
+	if len(d.sg.ctxs) > 0 { // the line stays when hidden so the box never resizes
+		ctx := ""
+		if d.sg.shown() {
+			name := cmp.Or(d.sg.pick(), "none")
+			ctx = dimSt.Render("context: ") + "‹ " + name + " ›"
+		}
+		ls = append(ls, "", ctx)
 	}
 	ls = append(ls, "", msg, "", hint)
 	return refBox.Width(styleW).Render(lipgloss.JoinVertical(lipgloss.Left, ls...)), fs

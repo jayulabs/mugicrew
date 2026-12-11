@@ -44,6 +44,12 @@ const (
 	OrderedAfter  RefusalKind = "ordered-after"
 	OpenLanding   RefusalKind = "open-landing"
 	ReleaseLocked RefusalKind = "release-locked"
+
+	// A Build withdraw's refusals (Spec mc-3cnhf.86): its Checkpoint landed, has an
+	// open pivot, or would be left with no Build that built.
+	LandedCheckpoint RefusalKind = "landed-checkpoint"
+	OpenPivot        RefusalKind = "open-pivot"
+	LastUnbuiltBuild RefusalKind = "last-unbuilt-build"
 )
 
 // Refusal is one blocker: the beads in the way and the fix for them.
@@ -61,6 +67,12 @@ func (r Refusal) Reason(k Kind) string {
 		return "in-flight effort"
 	case OpenLanding:
 		return "open Landing"
+	case LandedCheckpoint:
+		return "Checkpoint landed"
+	case OpenPivot:
+		return "open pivot"
+	case LastUnbuiltBuild:
+		return "last unbuilt Build"
 	case ReleaseLocked:
 		return "release refused: Require Initiatives"
 	}
@@ -93,6 +105,23 @@ type Plan struct {
 	// blocks, which the close releases. None of them is written (Spec mc-3cnhf.16 D6).
 	LatchReleases []string
 
+	// BuildReleases is a Build withdraw's display-only list: the open Builds ordered
+	// after the closing Build, which the close releases and writes nothing to.
+	BuildReleases []string
+	// ErrandReleases is a Build withdraw's display-only list of the open Errands the
+	// withdrawn Builds blocked: released and left open, their work dropped. Kept apart
+	// from BuildReleases so the Also toggle stays Builds-only.
+	ErrandReleases []string
+
+	// DroppedFRs and Amendments are a Build withdraw's drop: the FR numbers (sorted,
+	// once each) and the exact AMENDMENT comments the verb writes on the Spec, one per FR.
+	DroppedFRs []int
+	Amendments []string
+
+	// Critiques are the open Critiques of the Build's Checkpoint whose FR: line names a
+	// dropped FR; the verb closes them withdrawn, after the Amendments (Spec FR 13).
+	Critiques []string
+
 	// Inventory is the cleanup the verb would perform (Spec D4), for the dialog to
 	// tag rows from and the CLI to print before a discard.
 	Inventory Inventory
@@ -122,6 +151,15 @@ type Result struct {
 	Holds    []string
 	// LatchReleases is a Latch withdraw's released beads, as Plan names them.
 	LatchReleases []string
+	// BuildReleases is a Build withdraw's released Builds, as Plan names them.
+	BuildReleases []string
+	// ErrandReleases is a Build withdraw's released Errands, as Plan names them.
+	ErrandReleases []string
+	// DroppedFRs and Amendments are a Build withdraw's drop, as Plan names them.
+	DroppedFRs []int
+	Amendments []string
+	// Critiques are the Critiques the drop closed withdrawn, as Plan names them.
+	Critiques []string
 	// Removed and Kept are cleanup's outcome (Spec D5): what it took down and what
 	// it left, with the holder or error. A kept item never undoes the close.
 	Removed, Kept []Item
@@ -147,6 +185,14 @@ type Opts struct {
 	// cancelled: <Why>. A cancel refuses an empty or whitespace-only Why; a
 	// withdraw ignores it.
 	Why string
+	// FRs and NoFR say what a single-Build withdraw drops: exactly one is set (Spec
+	// mc-3cnhf.86 FR 6). FRs is the whole FR numbers dropped; NoFR is a redundant
+	// Build whose FRs are covered elsewhere. A chain or Errand withdraw refuses both.
+	FRs  []int
+	NoFR bool
+	// Also names more Builds of the target's Checkpoint that drop in the same call,
+	// under its FRs and why (Spec mc-3cnhf.86 FR 15). The target closes last.
+	Also []string
 }
 
 // LiveOpts are the Opts of a human-run verb: a bead is in flight when it is an
@@ -171,6 +217,17 @@ func LiveOpts(read func() (map[string]session.Info, error)) (Opts, error) {
 type RefusedError struct {
 	Verb, Target string
 	Refusals     []Refusal
+	DropPlan
+}
+
+// DropPlan is a Build withdraw's plan as an error shows it; every field is empty for
+// any other verb.
+type DropPlan struct {
+	Closing        []string // the Builds that would close
+	Releases       []string // the Builds ordered after it that it releases
+	ErrandReleases []string // the Errands it releases, their work dropped
+	Amendments     []string // the Amendments it would write
+	Critiques      []string // the Critiques it would close
 }
 
 func (e *RefusedError) Error() string {
@@ -182,6 +239,31 @@ func (e *RefusedError) Error() string {
 			fmt.Fprintf(&sb, " (%s)", r.MR)
 		}
 		fmt.Fprintf(&sb, "\n    fix: %s", r.Fix)
+	}
+	sb.WriteString(e.DropPlan.lines())
+	return sb.String()
+}
+
+// lines renders the plan for an error: the Builds closing (whenever Closing is set),
+// the Builds released, the Errands released, the Amendments written and the Critiques
+// closed, each on its own line led by a newline. It is empty for any other verb.
+func (d DropPlan) lines() string {
+	closing, releases, errands, amendments, critiques := d.Closing, d.Releases, d.ErrandReleases, d.Amendments, d.Critiques
+	var sb strings.Builder
+	if len(closing) > 0 {
+		fmt.Fprintf(&sb, "\nclosing %s", strings.Join(closing, " "))
+	}
+	if len(releases) > 0 {
+		fmt.Fprintf(&sb, "\nreleasing %s", strings.Join(releases, " "))
+	}
+	if len(errands) > 0 {
+		fmt.Fprintf(&sb, "\nreleasing Errands (work dropped, left open): %s", strings.Join(errands, " "))
+	}
+	for _, a := range amendments {
+		fmt.Fprintf(&sb, "\nwould write: %s", a)
+	}
+	if len(critiques) > 0 {
+		fmt.Fprintf(&sb, "\nwould close Critiques: %s", strings.Join(critiques, " "))
 	}
 	return sb.String()
 }
@@ -242,6 +324,18 @@ func plan(target string, all []bd.Bead, o Opts) (Plan, error) {
 		if len(o.Release) > 0 {
 			return Plan{}, fmt.Errorf("--release applies to an Initiative cancel, not a withdraw of %s", target)
 		}
+		if t.Kind == contract.KindBuild {
+			if err := planBuild(&p, t, all, o); err != nil {
+				return Plan{}, err
+			}
+			break
+		}
+		if len(o.Also) > 0 {
+			return Plan{}, fmt.Errorf("withdraw %s: more Builds can be named only for a Build withdraw, not a %s", target, t.Kind)
+		}
+		if len(o.FRs) > 0 || o.NoFR {
+			return Plan{}, fmt.Errorf("--fr and --no-fr apply to a Build withdraw, not a withdraw of %s", target)
+		}
 		if bd.IsDefogKind(t.Kind) { // dropped alone: no sweep, no releases, the Chart and siblings untouched
 			if cc, open := bd.OpenChartConflictIn(target, all); open {
 				return Plan{}, bd.ChartConflictRefusal("withdraw", target, cc)
@@ -266,23 +360,142 @@ func plan(target string, all []bd.Bead, o Opts) (Plan, error) {
 		}
 		p.Set = append(errands, p.Set...) // swept, then before-closed Errands first; the target stays last
 	default:
-		return Plan{}, fmt.Errorf("%s is not a chain head, an Errand, a Latch or a defog bead: only an unclosed Signal, Chart, Spec, Checkpoint or Rollback with nothing caused by it, an unclosed Errand, an unclosed Latch, an unclosed grilling, research or prototype, or an unclosed Initiative, can be dropped", target)
+		return Plan{}, fmt.Errorf("%s is not a chain head, an Errand, a Latch, a Build or a defog bead: only an unclosed Signal, Chart, Spec, Checkpoint or Rollback with nothing caused by it, an unclosed Errand, an unclosed Build, an unclosed Latch, an unclosed grilling, research or prototype, or an unclosed Initiative, can be dropped", target)
 	}
 	if o.InFlight != nil {
 		p.Refusals = append(p.Refusals, inFlightRefusals(bd.Filter(p.Set, o.InFlight))...)
 	}
-	rs, err := landingRefusals(p.Set, all, p.Kind)
+	landing := p.Set
+	if t.Kind == contract.KindBuild { // a Build parents no Landing: its Checkpoint's are the ones that matter
+		landing = bd.Filter(all, func(x bd.Bead) bool { return x.ID == t.Parent })
+	}
+	rs, err := landingRefusals(landing, all, p.Kind)
 	if err != nil {
 		return Plan{}, err
 	}
 	p.Refusals = append(p.Refusals, rs...)
 	after := bd.IDs(bd.Filter(bd.OrderedAfter(p.Set, all), func(x bd.Bead) bool {
-		return t.Kind != contract.KindLatch && !slices.Contains(p.Releases, x.ID) && !(x.Kind == contract.KindErrand && slices.Contains(p.Released, x.ID))
+		return t.Kind != contract.KindLatch && t.Kind != contract.KindBuild && !slices.Contains(p.Releases, x.ID) && !(x.Kind == contract.KindErrand && slices.Contains(p.Released, x.ID))
 	}))
 	if len(after) > 0 {
 		p.Refusals = append(p.Refusals, Refusal{Kind: OrderedAfter, Beads: after, Fix: "they are ordered after a bead this would close: withdraw them first, or drop that ordering with bd dep remove"})
 	}
 	return p, nil
+}
+
+// planBuild plans a single-Build withdraw (Spec mc-3cnhf.86): the Build alone, no
+// sweep, no ordered-after refusal; the open Builds ordered after it are released.
+// A bad input is a plain error, a refusal carries its fix, and nothing is written.
+func planBuild(p *Plan, t bd.Bead, all []bd.Bead, o Opts) error {
+	switch {
+	case len(o.FRs) > 0 == o.NoFR:
+		return fmt.Errorf("withdraw %s: name the dropped FRs with --fr <n>, or --no-fr for a redundant Build, not both and not neither", t.ID)
+	case strings.TrimSpace(o.Why) == "":
+		return fmt.Errorf("withdraw %s: a why is required", t.ID)
+	}
+	if len(o.FRs) > 0 {
+		if err := planDrop(p, t, o); err != nil {
+			return err
+		}
+	}
+	p.Kind, p.Set = KindWithdraw, nil
+	for _, id := range o.Also {
+		if id == t.ID || slices.ContainsFunc(p.Set, func(x bd.Bead) bool { return x.ID == id }) {
+			continue
+		}
+		i := slices.IndexFunc(all, func(x bd.Bead) bool { return x.ID == id })
+		if i < 0 {
+			return fmt.Errorf("withdraw %s: %s is not a bead", t.ID, id)
+		}
+		x := all[i]
+		if x.Kind == contract.KindBuild && !x.Unclosed() && x.Parent == t.Parent && strings.HasPrefix(x.CloseReason, bd.WithdrawnReason) {
+			continue // a re-run after a partial failure: this Also Build is already withdrawn
+		}
+		if x.Kind != contract.KindBuild || !x.Unclosed() || x.Draft() || x.Parent != t.Parent {
+			return fmt.Errorf("withdraw %s: %s is not an unclosed, published Build of the same Checkpoint", t.ID, id)
+		}
+		p.Set = append(p.Set, x)
+	}
+	p.Set = append(p.Set, t) // the target closes last
+	released := bd.Filter(all, func(x bd.Bead) bool {
+		return x.Unclosed() && !slices.ContainsFunc(p.Set, func(c bd.Bead) bool { return c.ID == x.ID }) &&
+			slices.ContainsFunc(p.Set, func(c bd.Bead) bool { return slices.Contains(x.BlockedBy, c.ID) })
+	})
+	// An Errand ordered after: build is released, not closed: its work is dropped, so
+	// the plan sorts it apart for the human to withdraw with its own withdraw.
+	p.ErrandReleases = bd.IDs(bd.Filter(released, func(x bd.Bead) bool { return x.Kind == contract.KindErrand }))
+	p.BuildReleases = bd.IDs(bd.Filter(released, func(x bd.Bead) bool { return x.Kind != contract.KindErrand }))
+	p.Critiques = bd.IDs(bd.Filter(all, func(x bd.Bead) bool {
+		return x.Kind == contract.KindCritique && x.Parent == t.Parent && x.Unclosed() && !x.Draft() &&
+			bd.NamesDroppedFR(x.Description, p.DroppedFRs)
+	}))
+	cp := slices.IndexFunc(all, func(x bd.Bead) bool { return x.ID == t.Parent })
+	if cp < 0 {
+		return nil
+	}
+	c := all[cp]
+	if !c.Unclosed() {
+		p.Refusals = append(p.Refusals, Refusal{Kind: LandedCheckpoint, Beads: []string{c.ID}, Fix: "a landed Checkpoint's Spec is never amended; file a new Signal for the change"})
+		return nil
+	}
+	pivots, err := bd.OpenPivots(c.ID)
+	if err != nil {
+		return &planFailure{err}
+	}
+	if len(pivots) > 0 {
+		p.Refusals = append(p.Refusals, Refusal{Kind: OpenPivot, Beads: bd.IDs(pivots), Fix: "triage the pivot first: pivot triage is the only writer of the Spec while the Checkpoint is frozen"})
+	}
+	var unclosed, built int
+	for _, x := range all {
+		if x.Kind != contract.KindBuild || x.Parent != c.ID {
+			continue
+		}
+		if x.Unclosed() {
+			unclosed++
+		} else if strings.HasPrefix(x.CloseReason, bd.BuiltReason) {
+			built++
+		}
+	}
+	if unclosed == len(p.Set) && built == 0 {
+		p.Refusals = append(p.Refusals, Refusal{Kind: LastUnbuiltBuild, Beads: bd.IDs(p.Set), Fix: "mugicrew withdraw " + c.ID})
+	}
+	return nil
+}
+
+// planDrop fills p.DroppedFRs and p.Amendments from o.FRs, each checked against the
+// Spec's numbered FRs. A Spec-less Checkpoint, an unknown FR, or an FR another Build
+// already dropped is a plain error; an FR this Build itself dropped (a re-run after a
+// crash) is accepted, and its Amendment is written once.
+func planDrop(p *Plan, t bd.Bead, o Opts) error {
+	spec, ok, err := bd.SlicedSpecOf(t.Parent)
+	if err != nil {
+		return &planFailure{err}
+	}
+	if !ok {
+		return fmt.Errorf("withdraw %s: --fr needs a Spec, and %s has none (a Rollback successor, Renumber or Surgery): use --no-fr", t.ID, t.Parent)
+	}
+	sb, err := bd.Show(spec)
+	if err != nil {
+		return &planFailure{err}
+	}
+	cs, err := bd.Comments(spec)
+	if err != nil {
+		return &planFailure{err}
+	}
+	have, dropped := bd.SpecFRs(sb.Description), bd.DroppedFRs(cs)
+	for _, n := range o.FRs {
+		switch by := dropped[n]; {
+		case !slices.Contains(have, n):
+			return fmt.Errorf("withdraw %s: --fr %d is not a numbered Functional Requirement of %s", t.ID, n, spec)
+		case by != "" && by != t.ID:
+			return fmt.Errorf("withdraw %s: FR %d is already dropped by %s", t.ID, n, by)
+		}
+	}
+	p.DroppedFRs = slices.Compact(slices.Sorted(slices.Values(o.FRs)))
+	for _, n := range p.DroppedFRs {
+		p.Amendments = append(p.Amendments, bd.DropAmendment(t.ID, n, o.Why))
+	}
+	return nil
 }
 
 // planRelease fills p.Chains, p.Errands, p.Locked (under Require Initiatives every
@@ -409,12 +622,33 @@ func run(target string, want Kind, o Opts) (Result, error) {
 	}
 	if inv.Loses() && !o.Discard { // the CLI's safeguard, a view: nothing is logged
 		f.drop()
-		return Result{}, &DiscardRequiredError{Verb: string(p.Kind), Target: target, Inventory: inv}
+		return Result{}, &DiscardRequiredError{Verb: string(p.Kind), Target: target, Inventory: inv, DropPlan: DropPlan{Closing: buildClosing(p), Releases: p.BuildReleases, ErrandReleases: p.ErrandReleases, Amendments: p.Amendments, Critiques: p.Critiques}}
 	}
 	for i, h := range p.Released {
 		if err := bd.ReleaseChainUnder(h, bd.AcceptedRace("0466", "3: withdraw release")); err != nil {
 			f.drop()
 			return Result{Released: p.Released[:i]}, failed(p.Kind, t, "release "+h, err, nil, p.Released[:i])
+		}
+	}
+	// A Build withdraw's drop: each FR's Amendment goes on the Spec before the Build
+	// closes, so a closed Build means the drop finished and a re-run converges.
+	if len(p.Amendments) > 0 {
+		spec, _, err := bd.SlicedSpecOf(t.Parent)
+		if err != nil {
+			f.drop()
+			return Result{}, failed(p.Kind, t, "amend", err, nil, nil)
+		}
+		for i, n := range p.DroppedFRs {
+			if err := bd.CommentOnce(spec, bd.DropAmendmentPrefix(target, n), p.Amendments[i]); err != nil {
+				f.drop()
+				return Result{}, failed(p.Kind, t, fmt.Sprintf("amend FR %d", n), err, nil, nil)
+			}
+		}
+	}
+	if len(p.Critiques) > 0 { // after the Amendments, before the Build(s): a re-run skips the closed ones
+		if err := bd.ForceCloseAll(p.Critiques, bd.WithdrawnReason); err != nil {
+			f.drop()
+			return Result{}, failed(p.Kind, t, "close critiques", err, p.Critiques, nil)
 		}
 	}
 	ids := bd.IDs(p.Set)
@@ -444,6 +678,13 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		}
 	}
 	rest := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(errands, id) })
+	if t.Kind == contract.KindBuild && len(rest) > 1 { // the Also Builds close first, the target last
+		if err := bd.ForceCloseAll(rest[:len(rest)-1], reason); err != nil {
+			f.dropAfterClose()
+			return Result{}, failed(p.Kind, t, "close", err, ids, nil)
+		}
+		rest = rest[len(rest)-1:]
+	}
 	if last != "" {
 		rest = rest[:len(rest)-1] // the Initiative is the set's last bead
 	}
@@ -468,11 +709,14 @@ func run(target string, want Kind, o Opts) (Result, error) {
 		if len(p.Releases) > 0 {
 			attrs = append(attrs, "released", p.Releases)
 		}
+		if t.Kind == contract.KindBuild {
+			attrs = append(attrs, "why", o.Why, "released", append([]string{}, p.BuildReleases...), "released_errands", append([]string{}, p.ErrandReleases...), "dropped_frs", append([]int{}, p.DroppedFRs...), "critiques", append([]string{}, p.Critiques...))
+		}
 	}
 	slog.Info(string(p.Kind)+".done", attrs...)
 	removed, kept := cleanup(inv, target, p.Set)
 	f.release() // D6: close → cleanup → release, so no claim lands on a bead mid-cleanup
-	return Result{Closed: ids, Released: p.Released, Swept: p.Swept, Before: p.Before, LeftOpen: p.LeftOpen, Holds: p.Releases, LatchReleases: p.LatchReleases, Removed: removed, Kept: kept}, nil
+	return Result{Closed: ids, Released: p.Released, Swept: p.Swept, Before: p.Before, LeftOpen: p.LeftOpen, Holds: p.Releases, LatchReleases: p.LatchReleases, BuildReleases: p.BuildReleases, ErrandReleases: p.ErrandReleases, DroppedFRs: p.DroppedFRs, Amendments: p.Amendments, Critiques: p.Critiques, Removed: removed, Kept: kept}, nil
 }
 
 const (
@@ -527,7 +771,17 @@ func refuse(p Plan) error {
 		attrs = append(attrs, "mr", strings.Join(mrs, ", "))
 	}
 	slog.Warn(string(p.Kind)+".refused", attrs...)
-	return &RefusedError{Verb: string(p.Kind), Target: p.Target, Refusals: p.Refusals}
+	e := &RefusedError{Verb: string(p.Kind), Target: p.Target, Refusals: p.Refusals}
+	e.DropPlan = DropPlan{Closing: buildClosing(p), Releases: p.BuildReleases, ErrandReleases: p.ErrandReleases, Amendments: p.Amendments, Critiques: p.Critiques}
+	return e
+}
+
+// buildClosing is the Builds a Build withdraw closes; nil for any other verb.
+func buildClosing(p Plan) []string {
+	if len(p.Set) == 0 || p.Set[len(p.Set)-1].Kind != contract.KindBuild {
+		return nil
+	}
+	return bd.IDs(p.Set)
 }
 
 // held is the verb's fence: a liveness hold on every bead of the closing set and
@@ -606,7 +860,7 @@ func (f *held) dropExcept(skip []string) {
 }
 
 func isHITL(b bd.Bead) bool {
-	return registry.IsMode(b.Kind, b.Labels, registry.HITL)
+	return registry.IsMode(b.ID, b.Kind, b.Labels, registry.HITL)
 }
 
 // failed records <verb>.failed at Error and returns err. On a close, closed names

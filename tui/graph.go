@@ -14,6 +14,7 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/session"
 )
@@ -21,7 +22,7 @@ import (
 // isHITL reports whether a bead is human-in-the-loop; the registry is the one
 // AFK/HITL source. It reads the snapshot the refresh stamped, never the config.
 func isHITL(b *bd.Bead) bool {
-	return registry.IsMode(b.Kind, b.Labels, registry.HITL)
+	return registry.IsMode(b.ID, b.Kind, b.Labels, registry.HITL)
 }
 
 // unparentedSel is the selection key of the Unparented group header, which has no
@@ -403,13 +404,18 @@ type graphData struct {
 	launched      map[string]time.Time // launches that succeeded, held in Live until a later snapshot shows it alive, or one launchHoldMax on
 	pending       map[string]string
 	crew          map[string]contract.Crewmate
-	idx           *snapIndex                  // lookups over beads; nil falls back to a linear scan
-	comments      map[commentKey]commentEntry // fetched comments; a miss renders as loading…
-	rollups       map[string]rollupEntry      // fetched ROLLUP totals; a miss renders as loading…
-	extRef        bool                        // Enforce external ID is on: an open Initiative with no ref shows "no ref"
-	landName      string                      // the Workspace land_strategy, cached by the slow tier; "" when unread or unusable
-	landErr       error                       // why it is unusable: the Merge Requests section shows it
-	w, h          int                         // the body's size
+	idx           *snapIndex                     // lookups over beads; nil falls back to a linear scan
+	comments      map[commentKey]commentEntry    // fetched comments; a miss renders as loading…
+	rollups       map[string]rollupEntry         // fetched ROLLUP totals; a miss renders as loading…
+	extRef        bool                           // Enforce external ID is on: an open Initiative with no ref shows "no ref"
+	landName      string                         // the Workspace land_strategy, cached by the slow tier; "" when unread or unusable
+	landErr       error                          // why it is unusable: the Merge Requests section shows it
+	peers         map[string]peerliveness.Record // every Device's Liveness record, read with the load; nil off a sync remote
+	syncRemote    bool                           // the graph has a sync remote, as the last load read it (ADR 0101: render runs no SQL)
+	device        string                         // this Device's name, read with it; "" off a sync remote
+	syncHold      string                         // the sync hold's one-line reason off the digest, "" when none or no sync remote
+	landHold      string                         // graphsync.LandHold as the last load read it (it reads git)
+	w, h          int                            // the body's size
 }
 
 // snapIndex is the immutable lookup index over one bead snapshot, built once per refresh

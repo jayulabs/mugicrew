@@ -114,20 +114,49 @@ func TestSameFilesystem(t *testing.T) {
 	}
 }
 
-func TestDoltSQLKeepsExecErrorWhenDoltPrintsNothing(t *testing.T) {
+func TestRemoteByNameQueriesTheNamedRemoteOnly(t *testing.T) {
+	seen := stub(t, map[string]string{"dolt_remotes": "url\nfile:///x\n"}, nil)
+	url, ok, err := RemoteByName("b", "sync")
+	if err != nil || !ok || url != "file:///x" {
+		t.Fatalf("sync: %q %v %v", url, ok, err)
+	}
+	if q := (*seen)[0]; !strings.Contains(q, "name = 'sync'") {
+		t.Errorf("query must name the remote: %s", q)
+	}
+	// Remote (the backup's) asks for backup only, so a graph holding just a
+	// sync remote has no backup remote.
+	seen = stub(t, map[string]string{"name = 'backup'": "url\n"}, nil)
+	if _, ok, _ := Remote("b"); ok {
+		t.Error("a sync remote must not read as a backup remote")
+	}
+	if !strings.Contains((*seen)[0], "name = 'backup'") {
+		t.Errorf("Remote must ask for backup: %v", *seen)
+	}
+}
+
+func TestRelayIsParameterized(t *testing.T) {
+	b := relayAt("/g/mugicrew")
+	if b.store != "/g/mugicrew/backup-relay/store" || b.remote != "backup_relay" || b.pushed != "pushed" || b.dest != "backup" || b.branch != "main" {
+		t.Errorf("backup relay changed: %+v", b)
+	}
+	s := relayIn("/g/mugicrew", "sync-relay", "sync_relay", "synced", "sync", "main")
+	if s.store != "/g/mugicrew/sync-relay/store" || s.remote != "sync_relay" || s.dest != "sync" {
+		t.Errorf("sync relay: %+v", s)
+	}
+	seen := stub(t, map[string]string{"dolt_remotes": "url\n"}, nil)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "dolt-server.port"), []byte("3307\n"), 0o600); err != nil {
+	s = relayIn(dir, "sync-relay", "sync_relay", "synced", "sync", "main")
+	if err := s.ensureRemote("b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(`{"dolt_database":"db"}`), 0o600); err != nil {
-		t.Fatal(err)
+	joined := strings.Join(*seen, "\n")
+	if !strings.Contains(joined, "'sync_relay'") || strings.Contains(joined, "backup_relay") {
+		t.Errorf("ensureRemote must use the relay's own remote name: %s", joined)
 	}
-	t.Setenv("PATH", t.TempDir())
-	_, err := doltSQL(dir, "select 1")
-	if err == nil || strings.TrimSpace(err.Error()) == "" {
-		t.Fatalf("want a non-empty error, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "dolt") {
-		t.Fatalf("error should name the exec failure, got %q", err)
+}
+
+func TestQuoteEscapesBackslashAndQuote(t *testing.T) {
+	if got, want := Quote(`a\'b`), `'a\\''b'`; got != want {
+		t.Fatalf("Quote = %s, want %s", got, want)
 	}
 }

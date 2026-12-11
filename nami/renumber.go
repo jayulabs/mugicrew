@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
 )
@@ -92,7 +93,7 @@ func MintRenumber(landed bd.Bead, sha string, clashes []git.PostLandClash, s Ren
 	if err != nil {
 		return cp, err
 	}
-	if _, err := s.CutBranch(git.BranchName(string(contract.KindCheckpoint), cp), clashes[0].Mainline); err != nil {
+	if _, err := contexts.CutStamped(landed, cp, "", git.BranchName(string(contract.KindCheckpoint), cp), clashes[0].Mainline, s.CutBranch); err != nil {
 		return cp, err
 	}
 	// Any Build, open or closed: Franky may finish the Build before a crashed pass resumes.

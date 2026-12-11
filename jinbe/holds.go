@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -25,9 +24,8 @@ var (
 // pipelineSuccess is a Forge pipeline status that clears a hold.
 const pipelineSuccess = "success"
 
-// holdKeyRe is a recognised Hold Errand key line: Closed MR: !N, Merged MR: !N,
-// Pipeline: <id>, Foreign: <sha> or Push refused: <remote> (ADR 0393, ADR 0456 §3).
-var holdKeyRe = regexp.MustCompile(`^(Closed MR: !|Merged MR: !|Pipeline: |Foreign: |Push refused: )(\S+)$`)
+// holdKeyRe is bd.HoldKeyRe, the recognised Hold Errand key line.
+var holdKeyRe = bd.HoldKeyRe
 
 // holdKey is a parsed key line: its variant prefix and number (the MR iid or pipeline id;
 // 0 for a Foreign sha or a non-numeric id), the line itself verbatim.

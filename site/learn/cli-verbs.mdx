@@ -119,9 +119,18 @@ Hold work on Jira tickets and GitLab merge requests, and back the graph up.
 - `mugicrew probe mr (<ref> | --branch <b>) | pipeline <ref> (<id> | --main) | landed <id> | foreign [--context <c>]`  
   Print one word of state, read-only, for a merge request (`probe mr`), a pipeline (`probe pipeline`), a landed container (`probe landed`) or a foreign land (`probe foreign`).
 
+- `mugicrew worklog --sessions`  
+  Print the current week's Work log, one line per session: open, close, mode, Device, bead and crewmate, in local time. Rows exist only while `[worklog] enabled = true`.
+
+- `mugicrew remotes own`  
+  Show the backup and sync remotes this Bead Graph would push to, its recorded location beside the current one, and ask y/N before writing the location record that owns them from here. It never pushes.
+
 - `mugicrew backup push`  
   Push the Bead Graph's unpushed commits to its backup remote.
 
+- `mugicrew history bound`  
+  Bounding: push to the backup remote, then bring the backup relay, the sync relay (when a sync remote is set) and the live store back within the History window (the live-store swap stops the bd server briefly and rolls back on any failure).
+
 ## Run by agents
 
-Agents run these, not you: `signal offshoot`, `errand new`, `triage locate`, `triage member`, `pivot confirm`, `pivot escalate`, `pivot dismiss`, `pivot amend`, `pivot raise`, `reconcile`, `approval rework`, `integrate`, `sequence next`, `chart append`, `chart drop`, `land-lineage`.
+Agents run these, not you: `signal offshoot`, `errand new`, `triage locate`, `triage member`, `pivot confirm`, `pivot escalate`, `pivot dismiss`, `pivot amend`, `pivot raise`, `reconcile`, `approval rework`, `integrate`, `sequence next`, `chart append`, `chart drop`, `land-lineage`. `bdserver repoint` and `bdroot fill` are run by `mugicrew doctor fix`.

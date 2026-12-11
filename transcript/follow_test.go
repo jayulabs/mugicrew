@@ -19,7 +19,7 @@ func (s *safeBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(
 func (s *safeBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
 const (
-	tPrompt = `{"type":"user","timestamp":"2026-10-15T08:00:00Z","message":{"content":"go"}}` + "\n"
+	tPrompt = `{"type":"user","timestamp":"2026-10-15T08:00:00Z","origin":{"kind":"human"},"message":{"content":"go"}}` + "\n"
 	tCall   = `{"type":"assistant","timestamp":"2026-10-15T08:00:01Z","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
 	tResult = `{"type":"user","timestamp":"2026-10-15T08:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"x"}]}}` + "\n"
 )
@@ -121,7 +121,7 @@ func followHandoff(t *testing.T, destDelay time.Duration, destBody string) strin
 	dir := filepath.Join(cfg, "projects", "p")
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(filepath.Join(dir, "sess.jsonl"), []byte(
-		`{"type":"user","uuid":"u1","timestamp":"2026-10-15T08:00:00Z","message":{"content":"go"}}`+"\n"+tCost+tCont), 0o644)
+		`{"type":"user","uuid":"u1","timestamp":"2026-10-15T08:00:00Z","origin":{"kind":"human"},"message":{"content":"go"}}`+"\n"+tCost+tCont), 0o644)
 	if destBody != "" {
 		go func() {
 			time.Sleep(destDelay)
@@ -143,7 +143,7 @@ func followHandoff(t *testing.T, destDelay time.Duration, destBody string) strin
 	return out.String()
 }
 
-const destTail = `{"type":"user","uuid":"u1","message":{"content":"go"}}` + "\n" +
+const destTail = `{"type":"user","uuid":"u1","origin":{"kind":"human"},"message":{"content":"go"}}` + "\n" +
 	`{"type":"assistant","uuid":"u2","message":{"content":[{"type":"text","text":"the tail"}]}}` + "\n"
 
 func TestFollowSwitchesToDestinationDespiteExit(t *testing.T) {

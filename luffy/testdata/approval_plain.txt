@@ -36,7 +36,8 @@ order, and the advisory note. Gather its inputs with bd and git:
 - the closed `kind:review` child of the Checkpoint (confirm it closed clean) and
   the `Commit: <sha>` pin it was run against;
 - the closed `kind:critique` children, and the Checkpoint's Pivots and
-  Amendments (the Spec's AMENDMENT comments);
+  Amendments (the Spec's AMENDMENT comments), dropped FRs
+  (`AMENDMENT (<build>): FR <n> — dropped: <why>`) among them;
 - the Checkpoint's obsoleted and earlier Approvals and Landings, for the Approval
   History and the gate-build failures and Landing conflicts.
 

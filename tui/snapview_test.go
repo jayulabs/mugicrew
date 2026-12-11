@@ -167,8 +167,9 @@ func TestSnapshotAdapterGivesTheLiveAdapterVerdict(t *testing.T) {
 			}
 		}
 	}
+	// branch-on-device needs a sync remote and a Device input (TestBranchOnDeviceSurfaces), sync-hold a held status (TestSyncHold…)
 	for _, c := range loop.Causes {
-		if c != loop.CauseForeignLanding && c != loop.CausePaced && !seenCause[c] {
+		if c != loop.CauseForeignLanding && c != loop.CausePaced && c != loop.CauseBranchOnDevice && c != loop.CauseSyncHold && c != loop.CauseMainBehindGraph && !seenCause[c] {
 			t.Errorf("the fixture never reaches cause %s", c)
 		}
 	}

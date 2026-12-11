@@ -90,7 +90,7 @@ bare name to the full actor, so your own live work doesn't read as claimed elsew
 
 Always checked. Each FAIL's To-fix item names the minimum version and this OS's install command.
 
-- `bd` 1.3.0 or later
+- `bd` (pinned 1.3.4; doctor FAILs below 1.3.0 and WARNs on 1.4.0 or later); install with `npm install -g @beads/bd@1.3.4`, because brew can't pin
 - `dolt` (pinned 2.5.0; doctor FAILs below 2.3.0 and WARNs on 2.6.0 or later)
 - `tmux` 3.4 or later (3.5 or later for mouse-picking in the F1 menu)
 - `claude` 2.1.78 or later
@@ -106,6 +106,86 @@ curl -fsSLO https://github.com/dolthub/dolt/releases/download/v2.5.0/dolt-linux-
 tar -xzf dolt-linux-amd64.tar.gz
 sudo install dolt-linux-amd64/bin/dolt /usr/local/bin/dolt
 ```
+
+## bd sql-server
+
+`mugicrew doctor`'s **bd sql-server** row sits right after the git repo row, before
+every row that calls bd. It names the dolt sql-server that holds the Workspace's
+database (the **holder**) and compares it with bd's `.beads/dolt-server.pid` and
+`.beads/dolt-server.port`. It reads files and `/proc` only, never bd, so a bd that is
+failing can't hide the answer. The grading is ADR 0473
+(mugicrew-doctor-s-bd-sql-server-row-grades-by-the-port…). It runs on Linux and WSL;
+elsewhere the row skips.
+
+On darwin the row detects through `lsof` when it is on PATH: the processes that have
+the `LOCK` file open, their LISTEN ports and their cwd. Several processes give
+"cannot tell", and without `lsof` the row skips with "cannot inspect processes". This
+path has never run against a real Mac, so don't expect Linux parity: skipping is an
+acceptable outcome. A darwin verdict is detection only: its To-fix item is always
+Manual, never Safe.
+
+The beads dir is `BEADS_DIR` if set, else `<root>/.beads`, following
+`.beads/redirect`. A route that only bd can resolve, an embedded-mode store or an
+unreadable `metadata.json` makes the row skip and say why.
+
+The holder is the process holding the write flock on
+`.beads/dolt/<dolt_database>/.dolt/noms/LOCK` (`/proc/locks`). Its ports are its
+127.0.0.1 LISTEN sockets. The row never takes the holder's port from
+`dolt-server-config.yaml` or `sql-server.info`, which can name a loser's or a dead
+server's port.
+
+| State | Row | Meaning |
+|---|---|---|
+| no process holds the lock | ok (stopped) | whatever stale files exist; bd starts a server on its next call |
+| the pid file names the holder and the port file names one of its ports | ok | healthy |
+| bd's dial port (the port file, else `.beads/dolt/config.yaml`'s `listener.port`) is one of the holder's ports, but the pid file is wrong | warn | bd works, but `bd dolt stop` would miss the holder |
+| anything else | FAIL | bd's files point away from the holder |
+| several lock owners, or an unreadable lock file or `metadata.json` | warn "cannot tell: …" | the row never guesses a holder |
+
+A FAIL names the holder's pid and ports, what the two files say, and the shape:
+files absent; **A** a dead pid; **B** a live pid that isn't a dolt sql-server; **C**
+a live dolt sql-server that isn't the holder; **D** the holder's pid with a port it
+doesn't listen on. Each bd command then starts a rival server that loses the lock and
+fails after about 10.5 s, queued on `.beads/dolt-server.lock`.
+
+While the row is FAIL, doctor doesn't pile those 10.5 s failures behind it: every
+later row that calls bd skips with `bd sql-server mismatch` and never calls bd. These
+are bead graph, bd store, off-machine backup, backup freshness, bd actor, Device stamp
+backfill, sync, task beads, push landings and old-form specs. Rows that only run
+`bd --version` or tool lookups, and sequences (which reads config files), run as
+before. A warn skips nothing, since bd still works. The verdict lives for one
+`doctorRows()` run, so `doctor fix`'s re-check grades afresh.
+
+### Recovery
+
+Doctor never kills the holder. One case is Safe, so `mugicrew doctor fix` applies it:
+a holder that is **bd-spawned** (its cwd is `.beads/dolt` and its cmdline carries
+`--config <this .beads>/dolt-server-config.yaml`) and listens on **exactly one**
+127.0.0.1 port, on Linux. The fix runs `mugicrew bdserver repoint --pid <holder>
+--port <port>`, which takes an exclusive flock on `.beads/dolt-server.lock` (bd's start
+mutex) for at most a few seconds, re-probes under the lock, and writes
+`dolt-server.pid` and `dolt-server.port` (temp file then rename, decimal, no newline)
+only if the holder is still that pid, still bd-spawned and still on that one port. It
+is idempotent. If the wait times out or the re-probe disagrees it writes nothing and
+exits non-zero, and doctor fix prints the manual steps. darwin never gets a Safe fix.
+
+Every other case is manual:
+
+- A hand-run or systemd holder: stop it, or adopt it on purpose: `rm
+  .beads/dolt-server.pid`, write the holder's port to `.beads/dolt-server.port`, then
+  `bd dolt start`. bd's own adopt checks then run, and this route needs `lsof` on PATH.
+- A holder on several ports: the same, with a port you choose; or `kill -TERM
+  <holder>` and delete both files. Killing drops every session's connection and
+  skips bd's working-set flush.
+
+### When bd stalls
+
+Every doctor row that calls bd (the bead graph, bd store, backup, sync and landing
+rows, and the lists behind task beads, old-form specs, claims and Device stamps)
+gives up after 15 s: it kills bd and reads `FAIL <row>: bd did not answer in 15s`,
+with a To-fix item to see the bd sql-server row, fix what it names, and run doctor
+again. Doctor then still finishes and exits 1. A bd that errors before 15 s (bd's own
+failure takes about 10.5 s) shows its own message instead.
 
 ## GitLab
 
@@ -282,6 +362,16 @@ dolt --host 127.0.0.1 --port "$(cat .beads/dolt-server.port)" --no-tls -u root -
 `<url>` is `file:///mnt/offsite/<db>` or `http(s)://<host>:<port>/<db>` for a
 remotesapi. Use the `dolt` client, not `bd sql`, which times out at about 10 s.
 
+Then own the remotes, once per clone:
+
+```bash
+mugicrew remotes own
+```
+
+A graph pushes only from where a human owned its remotes, so without this the first
+hourly backup push is refused. The verb shows the recorded and current location and
+asks y/N.
+
 ### First push
 
 Every destination needs one push before doctor's freshness check has a pushed mark to
@@ -292,8 +382,12 @@ mugicrew backup push
 ```
 
 A freshly created remotesapi database shares no ancestor with your graph, so that first
-push needs `mugicrew backup push --force`. Use `--force` only for that case or a
-deliberate overwrite, and only as a human: the loop and the schedulers below never force.
+push needs `mugicrew backup push --force`. `--force` only seeds: it pushes only when the
+destination has no `main`, and refuses before any push when it has one. The backup
+remote is the Work log's tamper evidence (ADR 0478,
+mugicrew-the-work-log-is-its-own-insert-only-table…), and no Dolt version can deny one
+remotesapi user force pushes, so the refusal lives in the client. Seed as a human: the
+loop and the schedulers below never force.
 
 ### Rotation
 
@@ -349,13 +443,15 @@ Resolve by hand; doctor does not probe the destination.
 
 - `database not found`: the destination database does not exist. Seed it (above)
   and check the URL's database name.
-- `no common ancestor`: the destination database is empty or unrelated. Do the
-  one-time first push with `mugicrew backup push --force`.
+- `no common ancestor`: the destination database is empty. Do the one-time first
+  push with `mugicrew backup push --force`.
+- `--force only seeds a backup remote that has no main`: the destination already has
+  `main`, so `--force` refuses and pushes nothing. It never overwrites a backup.
 - Non-fast-forward rejection: the backup has diverged (for example, a second
   machine pushed to it). Inspect it first (`dolt clone` it, or read
-  `dolt_log`). Then either switch to a fresh database, or run one deliberate
-  `mugicrew backup push --force` if you know the graph is the truth.
-- Reclaiming disk: the backup relay can be deleted at any time; the next push rebuilds it.
+  `dolt_log`). `--force` will not overwrite it: switch the graph to a fresh
+  destination database (a new URL; the old backup stays as evidence).
+- Reclaiming disk: the backup relay can be deleted at any time; the next push rebuilds it. On a bounded Device (a shallow live store) the rebuild first seeds the store from a `dolt clone` of the backup remote cut at the live depth (every commit main holds on the live server, with the oldest commit's file written), since Dolt refuses a push from a shallow store into an empty one; a backup remote with no data yet has nothing to seed from.
 
 ### Restore drill
 
@@ -396,7 +492,7 @@ Run it once right after the first push, then periodically. It is untracked.
    set -a; . ~/.config/mugicrew/backup.env; set +a
    bd init --server -p drill --non-interactive   # creates $BEADS_DIR and its server
    bd dolt stop
-   dolt clone [--user "$DOLT_REMOTE_USER"] <backup url> $scratch/clone
+   dolt clone --depth <N> [--user "$DOLT_REMOTE_USER"] <backup url> $scratch/clone   # N: see "Bounded from the start" below
    rm -rf $BEADS_DIR/dolt/<db> && mv $scratch/clone $BEADS_DIR/dolt/<db>   # <db> = dolt_database in $BEADS_DIR/metadata.json
    # (if the clone must keep another name, set dolt_database in metadata.json to match)
    # copy metadata._project_id (select value from metadata where `key`='_project_id',
@@ -414,6 +510,9 @@ Run it once right after the first push, then periodically. It is untracked.
    when it prints "Schema already at v66". Same for a file:// and a remotesapi
    backup.
 
+   The restored graph holds no location record, so it refuses every push until a human
+   runs `mugicrew remotes own` on it. That is intended: the drill never owns it.
+
 4. Compare the source count from step 1 with `bd count` in the scratch shell
    (the restored count). Then pick one bead id from `bd list` and check that
    `bd show <id>`, `bd ready` and `bd list` all exit 0 with no `table not found`.
@@ -421,7 +520,349 @@ Run it once right after the first push, then periodically. It is untracked.
 5. Tear down: `bd dolt stop` in the scratch shell, then `cd` out of `$scratch`
    and `rm -rf $scratch`.
 
+**Bounded from the start.** The backup remote keeps every commit, so a plain
+`dolt clone` of it pulls the whole history. Clone with `--depth` instead, so the
+copy holds only the History window (ADR 0482, mugicrew-a-device-s-copies-keep-a-30-day-history-window…,
+§6). The remote may not be walkable over SQL to ask it for a depth, so guess:
+the window in days times 1,000 commits a day (30 days: `--depth 30000`). Walk the
+clone, and if its oldest commit is newer than the window's start, re-clone at
+double the depth:
+
+```bash
+dolt sql -q "select count(*), min(date) from dolt_log('main')"   # run inside the clone
+```
+
+Stop when `min(date)` is older than now minus the window, or the count is below the
+depth (the clone holds the whole history). Then carry on with the drill's other steps:
+the project id copied, `bd migrate schema` before the first read, the counts compared. The
+next due `mugicrew history bound` trims a generous first depth to the window. The
+clone carries the Graph id row (the committed `mugicrew_graph` row). A backup pushed
+before that row existed restores to a copy with no row, and mugicrew holds
+`ErrGraphRootUnread` on it (lands and MR checks wait; `mugicrew doctor` names the fix)
+until it is synced from a copy that has the row, or re-cut from a full copy.
+
 The `events` table and the other tables bd lists in `dolt_ignore` come back
 empty from step 3's `bd migrate schema`; their contents (the events audit trail,
 wisps, leases) do not. The optional local `bd backup` is still the only thing
 that keeps them: `bd backup restore --force <dir>`.
+
+## Sync
+
+Optional. One Bead Graph shared by the clones on two Devices (a laptop and a
+desktop, say), kept current by `mugicrew sync` through a Dolt remote named `sync`.
+It is its own database on the backup's Dolt host, never the backup's database
+(ADR 0445, mugicrew-sync-runs-its-own-commit-pull-and-push…). A graph with no `sync`
+remote pays nothing: no sync runs, and doctor shows no Sync row.
+
+Both Devices may run the loop; see Two Devices running the loop below.
+
+The Bead actor on every Device must carry `@<device>` (for example `alice@laptop`).
+`mugicrew sync` refuses without it, and the Device stamp uses that name.
+
+### Two Devices running the loop
+
+On a graph with a sync remote every claim is **refereed** by the remote (ADR 0486):
+one sync cycle pulls, takes bd's claim and pushes, and counts only when the push
+wins. The other Device's claim of the same bead then loses, and its row is put back
+(ADR 0484). The remote failing closed is the rule: a claim that cannot reach the
+remote takes nothing. The loop skips and retries on its next tick.
+
+- A claiming launch (TUI enter, `b`, the triage verb, `mugicrew checkup`) refuses
+  under a sync hold, or when the remote is unreachable, with one line saying why.
+  Reattach and resume take no claim and stay allowed. A launch that finds
+  `sync.lock` held waits up to 60 s, then refuses.
+- A close or unclaim made through mugicrew syncs right after it, so the other
+  Device sees the bead free within seconds.
+- A claim another Device holds reads one of three ways, with the age of its
+  Liveness record (ADR 0485): *live on <device>*, *no session on <device>*, or
+  *liveness unknown* (the record is stale, absent or older than the claim).
+- Doctor's Devices row warns when another Device's record is stale while it holds
+  claims.
+
+A claim on a bead with no branch (Signal, Initiative, Latch, Errand, Discussion,
+Checkup) that another Device holds can be freed only while that Device is awake and
+syncing and its fresh record reads *no session* (ADR 0492). Each release is
+refereed like a claim, and a claim that reads *live* or *liveness unknown* is
+never touched.
+
+- **Release** (Signal, Initiative): press `x` on the Graph row ("release from
+  <device>") or run `mugicrew recover <id>`. Both show the reading and its age, any
+  `chart/<id>` branch left on the holder Device (delete it there) and the published
+  beads that will lose their Initiative, then ask y/N. The Drafts are deleted and the
+  pauses lifted after the release wins. It is never refused over a half-done bead.
+- **Automatic Latch release**: the loop on the other Device releases a Latch whose
+  holder's record has read *no session* for 15 minutes, with a loop-log line and a
+  `claim.released` event. The row shows how long until it happens.
+- **Handover** (Errand, Discussion, Checkup): Enter on the idle row ("idle on
+  <device> — enter to take over") or `mugicrew checkup <id>` asks y/N, then takes the
+  claim before resuming. Nothing is dropped.
+- A CLI triage holds a session lock while it runs, so it reads *live* and is never
+  released from under you.
+- `bd unclaim <id> --force` is left for a Device gone for good (liveness unknown).
+  mugicrew never does it for you.
+
+### Credentials
+
+The sync uses the backup's `~/.config/mugicrew/backup.env` and the same Dolt user
+(see Backup, Credentials), read fresh on every sync. The sql-server holds no password
+(ADR 0471, a-sync-dials-its-remote-through-a-sync-relay…): the sync dials the remote
+from a **sync relay**, a bare store and a CLI clone of it under the git common dir's
+`mugicrew/sync-relay/`, built and rebuilt by the verb as the backup relay is.
+
+### Seeding the sync remote
+
+Once per graph.
+
+1. The Dolt host's admin creates the database. A push never does (`database not
+   found`):
+
+   ```sql
+   CREATE DATABASE <sync-db>;
+   ```
+
+   The Dolt user of the backup needs the same grant on it.
+
+2. On the first Device, add the remote. Use the `dolt` client, not `bd sql`:
+
+   ```bash
+   dolt --host 127.0.0.1 --port "$(cat .beads/dolt-server.port)" --no-tls -u root -p '' \
+     --use-db <db> sql -q "CALL DOLT_REMOTE('add','sync','<url>')"
+   ```
+
+3. Own the remotes: run `mugicrew remotes own` and answer y. **Required before the
+   forced push and the `mugicrew sync` after it**, or that sync is refused. The hand-run
+   `dolt push --force` inside the relay clone goes around mugicrew and checks nothing,
+   so this ordering is its only guard.
+
+4. Stamp the open containers. **Required before the push.** The remote now exists, so
+   doctor's Device stamp backfill row is live. The forced push below skips the sync's
+   stamp gate and the `mugicrew sync` after it pushes nothing, so no later sync catches
+   an unstamped container: the second Device would clone it and could dispatch into it.
+   Run `mugicrew doctor`, then `mugicrew doctor fix`, until the `Device stamp backfill`
+   row is OK.
+
+5. Make one forced first push, by hand. A plain push is refused with `no common
+   ancestor`, and only a human forces. The server holds no password, so the push runs
+   from the sync relay's clone, as `mugicrew backup push --force` does (ADR 0455,
+   a-backup-push-reads-backup-env-itself…, §7). The relay does not exist until the
+   verb has run once, and that first `mugicrew sync` fails (transient) against the
+   empty remote:
+
+   ```bash
+   mugicrew sync                       # builds the sync relay; fails against the empty remote
+   dolt --host 127.0.0.1 --port "$(cat .beads/dolt-server.port)" --no-tls -u root -p '' \
+     --use-db <db> sql -q "CALL DOLT_PUSH('sync_relay','main')"
+   cd "$(git rev-parse --git-common-dir)/mugicrew/sync-relay/clone"
+   dolt pull origin main
+   (set -a; . ~/.config/mugicrew/backup.env; set +a
+    dolt push --force --user "$DOLT_REMOTE_USER" sync main)
+   ```
+
+   Then run `mugicrew sync` on this Device. It pulls nothing and pushes nothing new.
+
+Doctor's backup rows ignore the `sync` remote: a graph with a sync remote and no
+`backup` remote still warns that it has no off-machine backup.
+
+### Cloning the graph onto a second Device
+
+On the second Device, whose Bead actor is set (`@<device>`). Its shell must hold the
+credential before its server starts, because `DOLT_CLONE` is the one call that needs
+the password in the server's environment:
+
+```bash
+set -a; . ~/.config/mugicrew/backup.env; set +a
+```
+
+1. `mugicrew init --prefix <the graph's prefix>`: an empty server-mode store.
+
+2. **Fragile: this destroys a graph.** Check `bd count` prints `0`, and stop if it
+   does not. Then drop the empty database on the Device's own server, where `<db>` is
+   `dolt_database` in `.beads/metadata.json`:
+
+   ```sql
+   DROP DATABASE <db>;
+   ```
+
+3. Clone the sync database over it, on the same server. The remote is named `sync`
+   from the start:
+
+   ```sql
+   CALL DOLT_CLONE('--remote','sync','--user','<user>','--depth','<N>','<url>','<db>');
+   ```
+
+   `<N>` bounds the new Device to the History window from the start (ADR 0482 §6):
+   guess the window in days times 1,000 commits a day (30 days: `30000`). Count the
+   clone's history with `select count(*), min(date) from dolt_log('main')` on the new
+   database. If `min(date)` is newer than the window's start and the count equals
+   `<N>`, drop the database and re-run the clone at double `<N>`; repeat until the
+   oldest commit is older than the window or the count falls below `<N>`. The next due
+   `mugicrew history bound` trims a generous first depth. The sync database
+   holds the Graph id row, so the clone carries it; a sync database seeded before that
+   row existed leaves the Device holding `ErrGraphRootUnread` until a Device with the
+   row syncs to it.
+
+   Then restart the server from a shell that does not hold the password (`bd dolt
+   stop`, then `bd dolt start`), so the credential does not stay in its environment.
+
+4. **Fragile: a hand edit of a JSON file.** Copy the graph's project id into
+   `project_id` in `.beads/metadata.json`. Read it with
+   `select value from metadata where key = '_project_id'`. Until then bd refuses
+   every command with a project identity mismatch.
+
+5. Run `bd migrate schema` before any other bd command. It works only when this
+   Device's bd has the same latest migration as the cloned database: check that the
+   two Devices run the same bd first (see Upgrading bd across Devices), or bd
+   refuses with a schema version mismatch.
+
+6. Own the remotes, once per clone: run `mugicrew remotes own` and answer y. The clone
+   carries no location record, so `mugicrew sync` refuses until you do.
+
+After that `bd show`, `bd ready`, `bd list`, a claim and `mugicrew sync` all work, and
+both Devices share the Graph id. The `dolt_ignore`'d tables (events, leases, wisps)
+come back empty, and nothing in mugicrew reads them. `bd doctor` may print a Repo
+Fingerprint notice. bd calls it cosmetic on a synced clone: leave it, and do not run
+`bd migrate --update-repo-id`.
+
+### Devices and containers
+
+Every container (Chart, Checkpoint) carries a `device:<name>` label, the Device
+stamp, written by the Device that cuts its first branch. Another Device refuses to
+launch or dispatch work that needs that branch, with the reason `branch on Device
+<name>`, and refuses the verbs that file a child under it. An Initiative is never
+stamped. `mugicrew doctor fix` stamps open containers cut before the stamp existed,
+and `mugicrew sync` withholds its push until none is left unstamped.
+
+### Moving a container to another Device
+
+There is no verb. To hand a container to Device B:
+
+1. On Device A, push its branches (`chart/<id>`, `checkpoint/<id>`, and any effort
+   branches in flight) through git to the Workspace's remote, with no session live
+   on them.
+2. On Device B, fetch and check them out as local branches of the same names.
+3. Relabel the container by hand, then sync:
+
+   ```bash
+   bd label remove <container> device:<A>
+   bd label add <container> device:<B>
+   mugicrew sync
+   ```
+
+Do not move a container while Device A still has an effort in flight on it.
+
+### Upgrading bd across Devices
+
+Exactly one Device migrates. A Device between steps sits in a skew hold, halted clean
+(ADR 0468, a-version-skew-across-a-sync-is-classified…).
+
+1. On the Device that runs the loop: upgrade bd, run `bd migrate schema --force`,
+   then `mugicrew sync`.
+2. On every other Device: upgrade bd, then `mugicrew sync`. **Never `--force`.**
+
+Run the same Dolt version on every Device. Dolt refuses to read a root written at a
+higher feature version, so a mismatch halts clean; mugicrew does nothing more for it.
+
+### Working under a sync hold
+
+A pull that conflicts (or meets a bd version skew) puts this Device under a sync
+hold: dispatch stops, and nothing else. Efforts in flight finish and integrate, HITL
+launches are allowed, and by-hand writes are not blocked. The hold lifts at the next
+sync whose pull comes back without a conflict or skew. The TUI bar, `mugicrew
+doctor` (the Sync row) and a refused run-now say why. `mugicrew sync` exits 0 for
+synced, 1 for a transient or repair failure (or no sync remote), 2 for a conflict
+hold and 3 for a skew hold. Each attempt writes one event, `sync.done` or
+`sync.failed` with class `conflict`, `skew`, `repair` or `transient`.
+
+- **Edited on both Devices.** `mugicrew sync --conflicts` lists each bead with base,
+  ours and theirs per field (`updated_at` and `row_lock` hidden). Resolve in one
+  transaction that running sessions never see:
+
+  ```bash
+  mugicrew sync --ours <ids> --theirs <ids>     # every conflicted bead on exactly one side
+  mugicrew sync --all-ours                      # or --all-theirs
+  ```
+
+  The losing side's values stay readable through `bd history <bead>`.
+- **Id minted on both Devices.** `--conflicts` lists it as a collision with both
+  titles; a collided container appears once, by its top id, with a count of beads
+  under it. `--ours`/`--theirs` refuses while one is listed. Rename this Device's
+  child and its subtree, then sync: `mugicrew sync --rename <id>`. It refuses an id
+  not minted twice and a bead with a live session. Re-run it after an interruption.
+- **Rows of a table no bead keys** (bd's `config`, from `bd remember` or
+  `bd config set`). The bar and Doctor say "rows of config edited on two Devices",
+  never a bead count. `--ours`/`--theirs` refuses: no bead names those rows. Resolve
+  them with the by-hand sequence below, using the table's own key in place of the
+  bead column and `T` as that table, then run `mugicrew sync`.
+- **Skew.** Follow the one-migrator order above.
+
+**Warning.** A by-hand `bd` write during a hold can add a bead to the conflict, and
+the verb then asks for a pick on it too. A hand `bd create --parent <id>` under
+another Device's container is not guarded by the stamp: do not mint ids there.
+
+#### By-hand fallback
+
+Use the verbs first. Keep this as a fallback if one cannot run. Both sequences run
+on one connection through the `dolt` client (as in Seeding), with the sync relay's
+fetch already done so `remotes/sync_relay/remote` holds the other Device's `main`.
+
+Resolve, per bead-keyed table `T` (`issues` by `id`, and `dependencies`, `labels`,
+`comments` by `issue_id`, `child_counters` by `parent_id`):
+
+```sql
+CALL DOLT_COMMIT('-A','--skip-empty','-m','sync: commit before pull');
+CALL DOLT_FETCH('sync_relay');
+SET autocommit = 0;
+CALL DOLT_MERGE('remotes/sync_relay/remote');
+-- take theirs for a bead:
+SET foreign_key_checks = 0;
+REPLACE INTO T (<cols>) SELECT <their_cols> FROM dolt_conflicts_T c
+  WHERE <bead> IN ('<id>') AND c.their_diff_type <> 'removed';
+SET foreign_key_checks = 1;
+DELETE x FROM T x JOIN dolt_conflicts_T c ON <x.pk = c.our_pk>
+  WHERE <bead> IN ('<id>') AND c.their_diff_type = 'removed';
+-- ours or theirs, clear the conflict rows (keeping ours is only this):
+DELETE FROM dolt_conflicts_T WHERE <bead> IN ('<id>');
+CALL DOLT_COMMIT('-A','-m','sync: resolve conflicts');
+SET autocommit = 1;
+```
+
+`<bead>` is `coalesce(c.our_K, c.their_K, c.base_K)` for the table's bead column `K`.
+Keep foreign-key checks off for the `REPLACE`: with them on it cascade-deletes the
+bead's labels and dependencies. `DOLT_COMMIT` refuses while a conflict row is left.
+Then re-add the foreign keys the merge dropped on the tables `dolt_ignore` lists
+(delete orphans first, then `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY … ON DELETE
+CASCADE ON UPDATE CASCADE`), run `bd recompute-blocked`, and `mugicrew sync`.
+
+Rename a collided child `<p>.<n>` to the next id free on both sides (one past the
+highest direct child of `<p>` on both `main` and `remotes/sync_relay/remote`):
+
+1. `bd rename <old> <new>`, one bead at a time, deepest descendants first and the
+   collided bead last. It renames one bead: a container's children keep `<old>.N`.
+2. Repair what `bd rename` misses, per renamed bead:
+
+   ```sql
+   UPDATE labels SET label = CONCAT(LEFT(label, CHAR_LENGTH(label) - LENGTH('<old>')), '<new>')
+     WHERE RIGHT(label, LENGTH('<old>')) = '<old>' AND label NOT REGEXP '[A-Za-z0-9.-]<old>$';
+   UPDATE comments SET text = REGEXP_REPLACE(text, '<old>([^A-Za-z0-9]|$)', '<new>$1');
+   UPDATE issues SET close_reason = REGEXP_REPLACE(close_reason, '<old>([^A-Za-z0-9]|$)', '<new>$1');
+   UPDATE issues SET description = REGEXP_REPLACE(description, '<old>([^A-Za-z0-9]|$)', '<new>$1')
+     WHERE id = '<new>';   -- likewise notes, design, acceptance_criteria
+   UPDATE events SET issue_id = '<new>' WHERE issue_id = '<old>';
+   ```
+
+   Write the dots of `<old>` as `[.]` inside the patterns.
+3. Rename the local branches that carry the old id (`effort/<old>`, `chart/<old>`,
+   `checkpoint/<old>`) with `git branch -m`.
+4. Set each affected parent's `child_counters` row to the other Device's value
+   before syncing, then run `mugicrew sync`.
+
+### Schema fork recovery
+
+If `--conflicts` shows a schema-kind conflict (a `schema_migrations` or
+`dolt_schema_conflicts` row, or a schema merge error), the two Devices' schemas
+differ and `--ours`/`--theirs` refuses: there is no whole row to pick. It arises only
+when two Devices migrated. Recover the Device whose schema is wrong:
+
+1. Recover its unpushed beads by hand: `bd list`, `bd show` and copy what you need.
+   Anything it cannot push is lost on re-clone.
+2. Re-clone it from the sync remote by the clone steps above, on a fresh store.

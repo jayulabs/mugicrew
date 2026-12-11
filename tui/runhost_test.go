@@ -190,6 +190,7 @@ func TestRunHostCmdReadsAliveUnderLiveness(t *testing.T) {
 // so the test can read the lock at that moment.
 func TestRunNowClaimHoldsTheLockFromBeforeTheClaim(t *testing.T) {
 	t.Cleanup(bd.Use(bd.CLI())) // its subject is the bd process, not the Core
+	t.Cleanup(dispatch.PinNoSyncRemote())
 	dir := t.TempDir()
 	t.Setenv("BEADS_DIR", dir)
 	bin := t.TempDir()

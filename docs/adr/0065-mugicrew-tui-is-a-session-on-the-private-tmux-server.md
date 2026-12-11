@@ -77,3 +77,5 @@ whole terminal out of tmux.
 - **F12 as `switch-client -l`, or `detach-on-destroy previous` on HITL end:**
   no code, but "last"/"previous" can be another HITL session rather than the
   human's TUI.
+
+Amendment (2026-12-05): the preamble sets the server's `remain-on-exit` default to off; `failed` is now a pane option on the HITL agent pane, set where it is created or respawned (ADR 0037 (session-end-teardown-in-pane)), so side panes never linger dead.

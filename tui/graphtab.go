@@ -3,12 +3,14 @@ package tui
 import (
 	"cmp"
 	"maps"
+	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/session"
 )
 
@@ -54,15 +56,20 @@ func (g graphData) busyWhy(b *bd.Bead) string {
 // session is attached or resumed whatever the bead, even a closed one (ADR 0038 §3, kept by FR34); a new
 // launch needs an open HITL leaf.
 func (g graphData) launchWhy(b *bd.Bead) string {
+	busy, branch := g.busyWhy(b), g.branchWhy(b)
 	switch {
-	case g.busyWhy(b) != "":
-		return g.busyWhy(b)
+	case busy != "":
+		return busy
 	case g.sessions[b.ID].Has():
 		return ""
 	case b.Status == "closed":
 		return b.ID + " is closed — nothing to launch or run"
+	case branch != "": // another Device holds the branch: nothing to claim here
+		return branch
+	case g.handoverWhy(b) != "":
+		return g.handoverWhy(b)
 	case strandable(b): // a stranded claim's worktree may be live: never launch afresh
-		return claimLine(b)
+		return g.claimLine(b)
 	case (b.Container && b.Kind != contract.KindInitiative) || !isHITL(b): // an open Initiative head launches Luffy's cut session
 		return "b is HITL-only — enter runs it"
 	}
@@ -71,11 +78,70 @@ func (g graphData) launchWhy(b *bd.Bead) string {
 
 // claimLine is the one line for an in_progress HITL bead with no local session: another
 // actor's claim is not ours to launch or force; ours or nobody's may be stranded (ADR 0240).
-func claimLine(b *bd.Bead) string {
+func (g graphData) claimLine(b *bd.Bead) string {
 	if bd.ClaimedElsewhere(b.Assignee) {
-		return b.ID + " is claimed by " + b.Assignee + " — not yours to launch; bd unclaim " + b.ID + " --force once " + b.Assignee + " is gone"
+		if doors := g.releaseDoors(b); doors != "" { // a no-session Signal or Initiative has a release door
+			who := b.Assignee
+			if r := g.peerReading(b); r != "" {
+				who += " (" + r + ")" // the holder Device's Liveness record, judged here (ADR 0485 §2)
+			}
+			return b.ID + " is claimed by " + who + " — " + doors
+		}
+		return g.holderLine(b, "launch")
 	}
 	return b.ID + "'s claim has no session here — x recovers it if it's stranded"
+}
+
+// releaseDoors is, for a foreign Signal or Initiative claim reading no session, the doors
+// that release it; "" otherwise. It needs a sync remote, like peerReading.
+func (g graphData) releaseDoors(b *bd.Bead) string {
+	if !g.syncRemote || b.Status != "in_progress" || !bd.ClaimedElsewhere(b.Assignee) {
+		return ""
+	}
+	return peerliveness.ReleaseDoors(*b, peerliveness.Reading(*b, g.peers, time.Now()))
+}
+
+// handoverKind is whether b's kind is one whose idle claim another Device's human may take over.
+func handoverKind(k contract.Kind) bool {
+	return k == contract.KindErrand || k == contract.KindDiscussion || k == contract.KindCheckup
+}
+
+// idleOn is the Device holding b's claim when b is an Errand, Discussion or Checkup another
+// Device holds idle (no session here, reading no session there), else "". The reading is the
+// load's records: no SQL at render.
+func (g graphData) idleOn(b *bd.Bead) string {
+	if res, ok := g.foreignReading(b); ok && res.State == peerliveness.NoSession {
+		return cmp.Or(res.Device, b.Assignee)
+	}
+	return ""
+}
+
+// handoverWhy is why enter refuses another Device's Errand, Discussion or Checkup claim that
+// does not read no session, in one line with the reading; "" otherwise.
+func (g graphData) handoverWhy(b *bd.Bead) string {
+	if res, ok := g.foreignReading(b); ok && res.State != peerliveness.NoSession {
+		return b.ID + " is claimed by " + b.Assignee + " (" + res.Text() + ") — not taken over"
+	}
+	return ""
+}
+
+// foreignReading is the liveness reading of an Errand, Discussion or Checkup claimed by
+// another Bead actor with no local session on a graph with a sync remote; ok is false for
+// any other bead.
+func (g graphData) foreignReading(b *bd.Bead) (peerliveness.Result, bool) {
+	if !handoverKind(b.Kind) || g.sessions[b.ID].Has() || !g.syncRemote || b.Status != "in_progress" || !bd.ClaimedElsewhere(b.Assignee) {
+		return peerliveness.Result{}, false
+	}
+	return peerliveness.Reading(*b, g.peers, time.Now()), true
+}
+
+// holderLine is the line for a claim another actor holds, worded for the verb it refuses.
+func (g graphData) holderLine(b *bd.Bead, verb string) string {
+	who := b.Assignee
+	if r := g.peerReading(b); r != "" {
+		who += " (" + r + ")" // the holder Device's Liveness record, judged here (ADR 0485 §2)
+	}
+	return b.ID + " is claimed by " + who + " — not yours to " + verb + "; bd unclaim " + b.ID + " --force once " + b.Assignee + " is gone"
 }
 
 // strandable is whether b is an in_progress HITL bead whose claim may be stranded: not
@@ -120,7 +186,7 @@ func (g graphData) enterVerb(b *bd.Bead) string {
 }
 
 // xLabel is what x does to b: drop its session, abort its live AFK effort, or
-// recover a dead one or a gone session; "" for none (ADR 0083, ADR 0127).
+// recover a dead one or a gone session, or release another Device's no-session claim; "" for none (ADR 0083, ADR 0127).
 func (g graphData) xLabel(b *bd.Bead) string {
 	switch {
 	case g.busyWhy(b) != "":
@@ -131,6 +197,12 @@ func (g graphData) xLabel(b *bd.Bead) string {
 		return "drop" // a session always wins x
 	case g.liveOf(b) == alive:
 		return "abort"
+	case g.branchWhy(b) == "" && g.releaseDoors(b) != "":
+		return "release" // another Device's no-session Signal or Initiative claim (Spec D5)
+	case g.branchWhy(b) != "" && strandable(b):
+		return "" // x has nothing to offer on a claim whose branch another Device holds
+	case (g.liveOf(b) == dead || g.liveOf(b) == orphan) && bd.ClaimedElsewhere(b.Assignee):
+		return "" // an AFK claim another actor holds reads dead here only for want of its process: not ours to recover
 	case g.liveOf(b) == dead, g.liveOf(b) == orphan, isHITL(b) && !bd.ClaimedElsewhere(b.Assignee) && (!b.Container || b.Kind == contract.KindInitiative) && b.Status == "in_progress" && !g.sessions[b.ID].Has():
 		return "recover"
 	}

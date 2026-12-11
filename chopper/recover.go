@@ -89,7 +89,7 @@ const stepCheck = "check"
 
 // afk reports whether b's kind runs AFK (the registry's Mode).
 func afk(b bd.Bead) bool {
-	return registry.IsMode(b.Kind, b.Labels, registry.AFK)
+	return registry.IsMode(b.ID, b.Kind, b.Labels, registry.AFK)
 }
 
 // Judge is the verdict (ADR 0127 §2 as amended by ADR 0155 and ADR 0391), pure: a
@@ -233,6 +233,9 @@ func (inv *Inventory) count() (err error) {
 	return err
 }
 
+// draftsRace is the accepted race of recover's Drafts delete (ADR 0464 §3), shared with AfterRelease.
+func draftsRace() bd.Serializer { return bd.AcceptedRace("0464", "3: recover drafts delete") }
+
 // liftable are the causes recover lifts last; manual and integrate-conflict stay.
 var liftable = []string{bd.PausedAbandoned, bd.PausedForeignHold, bd.PausedRecovering, bd.PausedCheckup}
 
@@ -277,6 +280,9 @@ func Recover(id string, o Opts) (Report, error) {
 	}
 	if !inv.stranded() {
 		return r, nil
+	}
+	if err := heldElsewhere(inv.Bead); err != nil {
+		return r, refused(inv.Bead, err)
 	}
 	if err := drift(inv.Bead); err != nil {
 		return r, refused(inv.Bead, err)
@@ -334,7 +340,7 @@ func Recover(id string, o Opts) (Report, error) {
 	}
 	var ids []string
 	if len(inv.Drafts) > 0 {
-		if ids, _, err = bd.DeleteDrafts(id, bd.AcceptedRace("0464", "3: recover drafts delete")); err != nil {
+		if ids, _, err = bd.DeleteDrafts(id, draftsRace()); err != nil {
 			return r, failed(b, "delete Drafts", err)
 		}
 		r.Lines = append(r.Lines, "deleted Drafts "+strings.Join(ids, ", "))
@@ -378,8 +384,20 @@ func Assess(id string, o Opts) (Inventory, string, error) {
 	if err != nil || !inv.stranded() {
 		return inv, "", err
 	}
+	if err := heldElsewhere(inv.Bead); err != nil {
+		return inv, "", err
+	}
 	v, err := judge(inv, o, lineage(os.Getpid()), false)
 	return inv, v, err
+}
+
+// heldElsewhere refuses a bead claimed by another bd actor, whatever its kind: recover could
+// not unclaim it (ADR 0380), so it must not fence it or strip its Drafts first (ADR 0240 §2, §4).
+func heldElsewhere(b bd.Bead) error {
+	if !bd.ClaimedElsewhere(b.Assignee) {
+		return nil
+	}
+	return &Refused{Reason: fmt.Sprintf("%s is claimed by %s — not yours to recover; bd unclaim %s --force once %s is gone", b.ID, b.Assignee, b.ID, b.Assignee)}
 }
 
 // drift refuses a nested bead whose repo = moved since its cut: the old dir is no

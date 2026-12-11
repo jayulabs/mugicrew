@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"jayulabs.org/mugicrew/hitlclaim"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"jayulabs.org/mugicrew/brook"
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/chopper"
+	"jayulabs.org/mugicrew/contexts/contextstest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/eventlog/eventlogtest"
@@ -29,10 +31,12 @@ import (
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/git/gittest"
 	"jayulabs.org/mugicrew/jinbe"
+	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
 	"jayulabs.org/mugicrew/luffy"
 	"jayulabs.org/mugicrew/nami"
+	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/rebase"
 	"jayulabs.org/mugicrew/session"
 	"jayulabs.org/mugicrew/withdraw"
@@ -221,6 +225,7 @@ func TestRequireGraphPinsBeadsActor(t *testing.T) {
 // Signal) and hands it the terminal. Asserted via the argv + cwd seam
 // (interactiveExec) with no real process.
 func TestRunInteractiveSetsCwdAndArgv(t *testing.T) {
+	stubCommonDir(t)
 	orig := interactiveExec
 	defer func() { interactiveExec = orig }()
 	noDrafts(t)
@@ -252,6 +257,7 @@ func TestRunInteractiveSetsCwdAndArgv(t *testing.T) {
 // records hitl.launched with the pre-assigned session id and hitl.exited with the
 // session's exit (Spec FR29).
 func TestRunInteractiveEmitsHitlEvents(t *testing.T) {
+	stubCommonDir(t)
 	origExec := interactiveExec
 	defer func() { interactiveExec = origExec }()
 	noDrafts(t)
@@ -289,6 +295,7 @@ func TestRunInteractiveEmitsHitlEvents(t *testing.T) {
 // A triage session whose transcript ends in a continued-in record puts
 // continued_in on hitl.exited and spawns the follower before it (Spec mc-11b8 FR21).
 func TestRunInteractiveSpawnsFollowerOnHandoff(t *testing.T) {
+	stubCommonDir(t)
 	origExec, origSpawn := interactiveExec, spawnFollower
 	defer func() { interactiveExec, spawnFollower = origExec, origSpawn }()
 	noDrafts(t)
@@ -339,8 +346,9 @@ func cwdAt(dir string) func() (string, func(), error) {
 func noDrafts(t *testing.T) {
 	t.Helper()
 	bdtest.New(t, bd.Bead{ID: "sig1", Kind: contract.KindSignal, Status: "open"})
-	origDrop, origPub := dropDrafts, publishDrafts
-	t.Cleanup(func() { dropDrafts, publishDrafts = origDrop, origPub })
+	origDrop, origPub, origSync := dropDrafts, publishDrafts, syncPublished
+	t.Cleanup(func() { dropDrafts, publishDrafts, syncPublished = origDrop, origPub, origSync })
+	syncPublished = func() {}
 	dropDrafts = func(bd.Bead, bd.Serializer) error { return nil }
 	publishDrafts = func(string, []any) error { return nil }
 }
@@ -718,6 +726,8 @@ func TestRunSurgeryNewUsage(t *testing.T) {
 		{"--title", "t", "--bogus"}, // unknown flag
 		{"--title", "t", "more"},    // stray positional
 		{"--title", "t", "--initiative", "x", "--checkpoint", "y"}, // a joined Checkpoint decides membership
+		{"--title", "t", "--context", "c", "--checkpoint", "y"},    // a join inherits its Checkpoint's context
+		{"--title", "t", "--context", "nope"},                      // unknown: refused before any fetch or create
 	} {
 		f := bdtest.New(t)
 		if err := runSurgeryNew(argv); err == nil {
@@ -1139,7 +1149,26 @@ func TestRunLoopStopForceWaitsWindow(t *testing.T) {
 
 // TestMain lets a test re-exec this binary as mugicrew itself: with
 // MUGICREW_TEST_MAIN set, the process runs main on its args instead of the tests.
+// stubCommonDir points git.CommonDir at a temp dir for one test. The launch lock and event
+// log live under the common dir, and the nix build sandbox has no enclosing repo.
+func stubCommonDir(t *testing.T) {
+	t.Helper()
+	common, was := t.TempDir(), git.CommonDir
+	git.CommonDir = func() (string, error) { return common, nil }
+	t.Cleanup(func() { git.CommonDir = was })
+}
+
 func TestMain(m *testing.M) {
+	hitlclaim.PinNoSyncRemote() // a HITL claim is bd's local CAS unless a test pins the referee
+	// The real checkout's marker, resolved before any test: a run that leaves it behind changes
+	// how this Device's Work log behaves, so it fails the suite below. Skipped when the common
+	// dir can't be resolved (the nix sandbox has no repo).
+	marker, markerBefore := "", false
+	if dir, err := git.CommonDir(); err == nil {
+		marker = filepath.Join(dir, "mugicrew", session.WorklogMarker)
+		_, serr := os.Stat(marker)
+		markerBefore = serr == nil
+	}
 	if os.Getenv("MUGICREW_TEST_MAIN") != "" {
 		version = os.Getenv("MUGICREW_TEST_VERSION") // the re-exec'd binary's stamps
 		sourceRoot = os.Getenv("MUGICREW_TEST_SOURCE_ROOT")
@@ -1181,6 +1210,12 @@ func TestMain(m *testing.M) {
 	if msg := bdtest.LeakVerdict("root", string(logged)); msg != "" {
 		fmt.Fprintln(os.Stderr, msg)
 		code = 1
+	}
+	if marker != "" && !markerBefore {
+		if _, err := os.Stat(marker); err == nil {
+			fmt.Fprintf(os.Stderr, "root: the suite left the Work log marker %s in the real checkout; a test reached worklogMarkUsed through the real git common dir\n", marker)
+			code = 1
+		}
 	}
 	os.RemoveAll(guardDir)
 	os.Exit(code)
@@ -2344,6 +2379,7 @@ func (c rootCtx) ForKind(k contract.Kind) (contract.Ctx, string, error) { return
 // built-in has no profile attr; an unrunnable mapping is refused with
 // profile.unusable {launch: hitl} and nothing exec'd.
 func TestTriageResolvesSignalProfile(t *testing.T) {
+	stubCommonDir(t)
 	// Luffy's best-effort adoption lookup warns when bd can't find the fake Signal.
 	first := func(capt *[]eventlogtest.Event) eventlogtest.Event {
 		for _, e := range *capt {
@@ -2524,12 +2560,12 @@ func TestRunInitiative(t *testing.T) {
 		called = append(called, "withdraw "+id)
 		return withdraw.Result{}, nil
 	}
-	for _, argv := range [][]string{nil, {"cancel"}, {"adopt", "x"}, {"withdraw", "a", "b"}} {
+	for _, argv := range [][]string{nil, {"cancel"}, {"adopt", "x"}} {
 		if err := runInitiative(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runInitiative(%q) = %v, want a usage error", argv, err)
 		}
 	}
-	for _, argv := range [][]string{nil, {}, {"a", "b"}, {""}} {
+	for _, argv := range [][]string{nil, {}, {""}} {
 		if err := runWithdraw(argv); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 			t.Errorf("runWithdraw(%q) = %v, want a usage error", argv, err)
 		}
@@ -2733,6 +2769,75 @@ func TestRunSurgeryNewFreshCheckpoint(t *testing.T) {
 		f := bdtest.New(t, bd.Bead{ID: "old", Kind: contract.KindInitiative, Status: "closed", Title: "Old", Container: true})
 		if _, err := captureSurgeryNew([]string{"--title", "Fix", "--initiative", "old"}); err == nil || len(f.CreatedByRun()) != 0 {
 			t.Errorf("err %v, created %d", err, len(f.CreatedByRun()))
+		}
+	})
+}
+
+// `mugicrew surgery new --context` over a Workspace declaring a repo = context passes the
+// context through: the filed Checkpoint carries context: and repo:, its branch is cut in the
+// child repo (not the root), and the Surgery is claimed under it.
+func TestRunSurgeryNewContextRepo(t *testing.T) {
+	ws, kid := contextstest.Workspace(t)
+	f := bdtest.New(t)
+	out, err := captureSurgeryNew([]string{"--title", "Fix", "--problem", "p", "--context", "kid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cp, sg bd.Bead
+	for _, b := range f.CreatedByRun() {
+		switch b.Kind {
+		case contract.KindCheckpoint:
+			cp = b
+		case contract.KindSurgery:
+			sg = b
+		}
+	}
+	if cp.ID == "" || out != sg.ID+"\n" || sg.Parent != cp.ID || sg.Status != "in_progress" || cp.Status != "open" {
+		t.Fatalf("out %q, checkpoint %+v, surgery %+v", out, cp, sg)
+	}
+	for _, l := range []string{"context:kid", "repo:kid"} {
+		if !slices.Contains(cp.Labels, l) {
+			t.Errorf("checkpoint labels %v lack %s", cp.Labels, l)
+		}
+	}
+	branch := "checkpoint/" + cp.ID
+	if got := contextstest.Git(t, kid, "rev-parse", branch); got != contextstest.Git(t, kid, "rev-parse", "main") {
+		t.Errorf("child branch at %s, want the child's main head", got)
+	}
+	if got := contextstest.Git(t, ws, "branch", "--list", branch); got != "" {
+		t.Errorf("root repo has branch %q, want none", got)
+	}
+}
+
+// A failure at any step of the fresh filing deletes what it made: the CLI says nothing was
+// filed and the graph holds no bead; a failing delete names the leftover ids.
+func TestRunSurgeryNewFailureCleansUp(t *testing.T) {
+	for _, tc := range []struct{ verb, id string }{{"Create", "*"}, {"AddLabels", "*"}, {"Batch", "*"}} {
+		t.Run(tc.verb, func(t *testing.T) {
+			surgeryRepo(t)
+			f := bdtest.New(t)
+			f.FailOn(tc.verb, tc.id, errors.New("boom"))
+			_, err := captureSurgeryNew([]string{"--title", "Fix"})
+			if err == nil || !strings.Contains(err.Error(), "nothing filed") {
+				t.Errorf("err = %v, want nothing filed", err)
+			}
+			if n := len(f.CreatedByRun()); n != 0 {
+				t.Errorf("%d beads left behind", n)
+			}
+		})
+	}
+	t.Run("a failing delete names the leftovers", func(t *testing.T) {
+		surgeryRepo(t)
+		f := bdtest.New(t)
+		f.FailOn("Batch", "*", errors.New("boom"))
+		f.FailOn("Delete", "*", errors.New("no delete"))
+		_, err := captureSurgeryNew([]string{"--title", "Fix"})
+		var ids []string
+		for _, b := range f.CreatedByRun() {
+			ids = append(ids, b.ID)
+		}
+		if err == nil || len(ids) != 2 || !strings.Contains(err.Error(), "left behind") || !strings.Contains(err.Error(), ids[0]) || !strings.Contains(err.Error(), ids[1]) {
+			t.Errorf("err = %v, ids = %v", err, ids)
 		}
 	})
 }
@@ -3673,15 +3778,6 @@ func TestRunRebaseExitCodes(t *testing.T) {
 	old := rebaseSeams
 	t.Cleanup(func() { rebaseSeams = old })
 	rebaseSeams = rebase.Seams{
-		Show: func(id string) (bd.Bead, error) {
-			if id == "mc-gone" {
-				return bd.Bead{}, errors.New("issue mc-gone not found")
-			}
-			if id == "mc-down" {
-				return bd.Bead{}, errors.New("dolt unreachable")
-			}
-			return bd.Bead{ID: id, Kind: contract.KindChart, Status: "open"}, nil
-		},
 		Repo:       func(bd.Bead) (git.Repo, string) { return "", "" },
 		Strategy:   func() (string, error) { return git.LandStrategyLocal, nil },
 		HasBranch:  func(git.Repo, string) bool { return true },
@@ -3689,8 +3785,9 @@ func TestRunRebaseExitCodes(t *testing.T) {
 		Base:       func(git.Repo) (string, error) { return "b4se", nil },
 		Head:       func(git.Repo, string) (string, error) { return "t1p", nil },
 		IsAncestor: func(_ git.Repo, a, _ string) bool { return false },
-		Spawn:      func(string, bd.Successor) (string, bool, error) { return "mc-new", true, nil },
 	}
+	f := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"}) // mc-gone is unseeded
+	f.FailOn("Show", "mc-down", errors.New("dolt unreachable"))
 	for _, tc := range []struct {
 		argv     []string
 		code     int
@@ -3721,10 +3818,8 @@ func TestRunRebaseExitCodes(t *testing.T) {
 func TestRunRebaseRefusesCrewmate(t *testing.T) {
 	old := rebaseSeams
 	t.Cleanup(func() { rebaseSeams = old })
-	rebaseSeams = rebase.Seams{Show: func(string) (bd.Bead, error) {
-		t.Error("filing seam reached")
-		return bd.Bead{}, errors.New("unreachable")
-	}}
+	rebaseSeams = rebase.Seams{}
+	f := bdtest.New(t, bd.Bead{ID: "mc-c", Kind: contract.KindChart, Status: "open"})
 	for _, env := range []string{eventlog.EffortEnv, "MUGICREW_HITL_PANE"} {
 		for _, argv := range [][]string{{"mc-c"}, nil, {"a", "b"}} {
 			t.Setenv(eventlog.EffortEnv, "")
@@ -3738,6 +3833,9 @@ func TestRunRebaseRefusesCrewmate(t *testing.T) {
 				t.Errorf("%s %v: code %d out %q err %q", env, argv, code, o.String(), e.String())
 			}
 		}
+	}
+	if i := f.CallIndex(func(c string) bool { return strings.HasPrefix(c, "Show") }); i >= 0 {
+		t.Errorf("Show reached by a crewmate refusal: %v", f.Calls())
 	}
 }
 
@@ -4405,5 +4503,196 @@ func TestBackgroundGraceAtResolvesFromTheSocket(t *testing.T) {
 	notGit := t.TempDir()
 	if got := backgroundGraceAt(filepath.Join(notGit, "mugicrew", "tmux.sock")); got != 5*time.Minute {
 		t.Errorf("unresolvable = %v, want 5m", got)
+	}
+}
+
+// A hand-run reconcile of a bead under a Checkpoint another Device stamped, and a hand-run
+// integrate of its effort, refuse with the one line before writing; this Device's stamp and
+// a graph without a sync remote do not.
+func TestHandRunVerbsForeignDeviceStamp(t *testing.T) {
+	for _, c := range []struct {
+		name, stamp string
+		sync, deny  bool
+	}{{"other", "other", true, true}, {"mine", "here", true, false}, {"no remote", "other", false, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Cleanup(bd.PinSyncRemote(c.sync))
+			cp := slices.Clone(nestedBuild)
+			cp[1].Labels = []string{"kind:checkpoint", "device:" + c.stamp}
+			host := nestedHost(t, "child")
+			f := bdtest.New(t, cp...)
+			t.Cleanup(bd.PinActor("me@here"))
+			before := len(f.Calls())
+			if c.deny { // a passing reconcile would launch a crewmate, so only the refusal runs here
+				err := runReconcile([]string{"b1"})
+				if err == nil || !strings.Contains(err.Error(), "branch on Device other") {
+					t.Errorf("reconcile err = %v, want the refusal", err)
+				}
+				for _, call := range f.Calls()[before:] {
+					if !strings.HasPrefix(strings.ToLower(call), "show") {
+						t.Errorf("a refused reconcile ran bd %v", call)
+					}
+				}
+			}
+			rc := runIntegrate(nil)
+			tip, _ := exec.Command("git", "-C", filepath.Join(host, "child"), "rev-list", "--count", "checkpoint/cp").Output()
+			if c.deny && rc != session.ExitOffPin { // a refusal that will not clear is not a transient 1
+				t.Errorf("integrate rc = %d, want %d", rc, session.ExitOffPin)
+			}
+			if c.deny && strings.TrimSpace(string(tip)) != "1" {
+				t.Errorf("a refused integrate moved checkpoint/cp: %s commits", tip)
+			}
+			if !c.deny && rc != 0 {
+				t.Errorf("integrate rc = %d, want 0", rc)
+			}
+		})
+	}
+}
+
+// A Build withdraw's flags reach Opts; --fr and --no-fr exclude each other and every
+// flag needs its value (Spec mc-3cnhf.86 FR 6, 7).
+func TestRunWithdrawBuildFlags(t *testing.T) {
+	ow, osn := withdrawChain, initiativeSessions
+	t.Cleanup(func() { withdrawChain, initiativeSessions = ow, osn })
+	initiativeSessions = func() (map[string]session.Info, error) { return nil, nil }
+	var got withdraw.Opts
+	var target string
+	withdrawChain = func(id string, o withdraw.Opts) (withdraw.Result, error) {
+		target, got = id, o
+		return withdraw.Result{Closed: []string{id}, BuildReleases: []string{"b2"}}, nil
+	}
+	if err := runWithdraw([]string{"b1", "--no-fr", "--why", "redundant", "--discard"}); err != nil {
+		t.Fatal(err)
+	}
+	if target != "b1" || !got.NoFR || got.Why != "redundant" || !got.Discard || len(got.FRs) != 0 {
+		t.Errorf("target %s opts %+v", target, got)
+	}
+	if err := runWithdraw([]string{"b1", "--fr", "2", "--fr", "5", "--why", "w"}); err != nil || !slices.Equal(got.FRs, []int{2, 5}) || got.NoFR {
+		t.Errorf("err %v opts %+v", err, got)
+	}
+	if err := runWithdraw([]string{"b1", "b2", "b3", "--no-fr", "--why", "w"}); err != nil || !slices.Equal(got.Also, []string{"b2", "b3"}) {
+		t.Errorf("err %v opts %+v", err, got)
+	}
+	target = ""
+	for _, argv := range [][]string{
+		{"b1", "--no-fr", "--fr", "1", "--why", "w"},
+		{"b1", "--no-fr", "--why"},
+		{"b1", "--fr", "x", "--why", "w"},
+		{"b1", "--bogus"},
+		{"b1", "", "--no-fr", "--why", "w"},
+		{"--no-fr", "--why", "w"},
+	} {
+		if err := runWithdraw(argv); err == nil || target != "" {
+			t.Errorf("%v: err %v, called %q", argv, err, target)
+		}
+	}
+}
+
+func TestPrintSweptNamesReleasedBuilds(t *testing.T) {
+	var sb strings.Builder
+	printSwept(&sb, "b1", withdraw.Result{BuildReleases: []string{"b2", "b3"}})
+	if want := "released: b2 b3\n"; sb.String() != want {
+		t.Errorf("output = %q, want %q", sb.String(), want)
+	}
+}
+
+func TestPrintSweptNamesReleasedErrandsDistinctly(t *testing.T) {
+	var sb strings.Builder
+	printSwept(&sb, "b1", withdraw.Result{BuildReleases: []string{"b2"}, ErrandReleases: []string{"er"}})
+	if got := sb.String(); !strings.Contains(got, "released: b2\n") || !strings.Contains(got, "released Errands (work dropped, left open: withdraw each too if unwanted): er\n") {
+		t.Errorf("output = %q", got)
+	}
+}
+
+// A Build withdraw's success output lists the Amendments it wrote.
+func TestPrintSweptListsAmendments(t *testing.T) {
+	var sb strings.Builder
+	printSwept(&sb, "b1", withdraw.Result{Amendments: []string{"AMENDMENT (b1): FR 1 — dropped: w"}})
+	if !strings.Contains(sb.String(), "amended: AMENDMENT (b1): FR 1 — dropped: w") {
+		t.Errorf("output = %q", sb.String())
+	}
+}
+
+// A CLI triage holds the bead's session lock across the exec and releases it on
+// return, with the launch lock already dropped (Spec D7).
+func TestRunInteractiveHoldsSessionLockAcrossExec(t *testing.T) {
+	stubCommonDir(t)
+	origExec := interactiveExec
+	defer func() { interactiveExec = origExec }()
+	noDrafts(t)
+	var sessionHeld, launchHeld bool
+	interactiveExec = func(*exec.Cmd) error {
+		sessionHeld, launchHeld = launchlock.SessionHeld("sig1"), launchlock.Held("sig1")
+		return nil
+	}
+	ac := contract.AgentCommand{Argv: []string{"claude"}}
+	if err := runInteractive(ac, cwdAt("/repo"), bd.Bead{ID: "sig1", Kind: contract.KindSignal}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !sessionHeld || launchHeld {
+		t.Errorf("during exec: session lock held=%v, launch lock held=%v; want true, false", sessionHeld, launchHeld)
+	}
+	if launchlock.SessionHeld("sig1") {
+		t.Error("session lock still held after runInteractive returned")
+	}
+}
+
+// `mugicrew recover <id>` on a Signal or Initiative another Device holds with no session
+// prints the confirmation and a [y/N]; only y or yes releases (Spec mc-wuaek.26 D5).
+func TestRunRecoverReleasesAnotherDevicesClaimAfterYes(t *testing.T) {
+	oa, orl, orb, oin := assessRelease, releaseAssessed, recoverBead, recoverIn
+	t.Cleanup(func() { assessRelease, releaseAssessed, recoverBead, recoverIn = oa, orl, orb, oin })
+	recoverBead = func(id string, _ chopper.Opts) (chopper.Report, error) {
+		t.Errorf("recover ran the same-actor path for %s", id)
+		return chopper.Report{}, nil
+	}
+	offer := &chopper.ReleaseAssessment{Bead: bd.Bead{ID: "mc-s"}, Holder: "a@desk", Device: "desk", Offer: true,
+		Reading: peerliveness.Result{State: peerliveness.NoSession, Device: "desk", Age: 3 * time.Minute, HasRecord: true},
+		Charts:  []string{"chart/mc-d on desk"}, Lose: []string{"mc-h"}}
+	assessRelease = func(string) (*chopper.ReleaseAssessment, error) { return offer, nil }
+	released := 0
+	releaseAssessed = func(*chopper.ReleaseAssessment) (chopper.Report, error) {
+		released++
+		return chopper.Report{Lines: []string{"released from desk", "deleted Drafts mc-d"}}, nil
+	}
+	for _, c := range []struct {
+		in   string
+		code int
+	}{{"n\n", 1}, {"\n", 1}, {"", 1}, {"y\n", 0}, {"YES\n", 0}} {
+		recoverIn = strings.NewReader(c.in)
+		before := released
+		var out, errw bytes.Buffer
+		code := runRecover([]string{"mc-s"}, &out, &errw)
+		if code != c.code {
+			t.Errorf("answer %q: exit %d, want %d (%q)", c.in, code, c.code, errw.String())
+		}
+		for _, want := range []string{"no session on desk, record 3m old", "chart/mc-d on desk", "mc-h will lose its Initiative", "[y/N]"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("answer %q: confirmation lacks %q:\n%s", c.in, want, out.String())
+			}
+		}
+		if got := released - before; (got == 1) != (c.code == 0) {
+			t.Errorf("answer %q: %d releases", c.in, got)
+		}
+		if c.code == 0 && !strings.Contains(out.String(), "released from desk\ndeleted Drafts mc-d\n") {
+			t.Errorf("no step lines:\n%s", out.String())
+		}
+	}
+}
+
+// A Live or Unknown reading, or another kind, refuses in one line with exit 1 and no prompt.
+func TestRunRecoverRefusesAnotherDevicesLiveClaim(t *testing.T) {
+	oa, orl, oin := assessRelease, releaseAssessed, recoverIn
+	t.Cleanup(func() { assessRelease, releaseAssessed, recoverIn = oa, orl, oin })
+	assessRelease = func(string) (*chopper.ReleaseAssessment, error) {
+		return &chopper.ReleaseAssessment{Refusal: "mc-s is claimed by a@desk (live on desk, record 1m old); nothing releases it"}, nil
+	}
+	releaseAssessed = func(*chopper.ReleaseAssessment) (chopper.Report, error) {
+		t.Error("released a live claim")
+		return chopper.Report{}, nil
+	}
+	recoverIn = strings.NewReader("y\n")
+	var out, errw bytes.Buffer
+	if code := runRecover([]string{"mc-s"}, &out, &errw); code != 1 || out.Len() != 0 || strings.Count(errw.String(), "\n") != 1 || !strings.Contains(errw.String(), "live on desk, record 1m old") {
+		t.Errorf("exit %d, out %q, err %q", code, out.String(), errw.String())
 	}
 }

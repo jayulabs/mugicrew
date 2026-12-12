@@ -1,0 +1,29 @@
+
+  No Pivots, Amendments, gate-build failures or Landing conflicts.
+
+  [1mApproval History[0m
+
+  This is the first Approval on this Checkpoint.
+
+  ---
+
+  You can ask me about any file in the change, ask for edits to the
+  packet, or tell me what's wrong if something needs rework. Approving
+  is what lands this Checkpoint; until you approve, the Approval stays
+  open and nothing ships.
+
+  Do you approve the Checkpoint "Go Bubble Tea to-do app saving to
+  versioned JSON in the XDG data dir" for landing?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCooked for 52s · done 3:26 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+[49m
+[38;2;215;119;87m·[39m [38;2;235;159;127mTop[38;2;215;119;87msy-turvying… [39m
+
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

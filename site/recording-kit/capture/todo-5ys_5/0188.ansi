@@ -1,0 +1,29 @@
+
+  [38;2;153;153;153mRead[39m [1m[38;2;153;153;153m1[0m[38;2;153;153;153m file[39m
+
+[38;2;78;186;101m●[39m [1mWrite[0m(]8;id=zz7x6s;file:///tmp/mugicrew-wt-526183905/wt/docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md\docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md]8;;\)
+[38;2;153;153;153m  ⎿  [39mWrote [1m37[0m lines to [1m]8;id=zz7x6s;file:///tmp/mugicrew-wt-526183905/wt/docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md\docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md[0m]8;;\
+     [2m  1 [0m# A failed save keeps the change on screen and warns until the next save succeeds
+     [2m  2 [0m
+     [2m  3 [0mWhen a save after an add, toggle or delete fails while the app is running (disk
+     [2m  4 [0mfull, permission lost, directory removed), the change stays on screen and the
+     [2m  5 [0mapp keeps running; it does not roll the change back or quit. Each save rewrites
+     [2m  6 [0mthe whole list (docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md),
+     [2m  7 [0mso the next save that succeeds also stores the change that failed. Rolling back
+     [2m  8 [0mwould throw away text the human just typed, and quitting would lose it too over
+     [2m  9 [0mwhat is often a moment's fix. The cost is that the screen can be ahead of the
+     [2m 10 [0mfile, so the app says so until it is not.
+     [38;2;153;153;153m… +27 lines [39m
+
+[38;2;153;153;153m [39m Recording notes, tend Chart, integrate
+[38;2;153;153;153m  ⎿  $ bd update todo-5ys.5 --notes "Answered by the human: (Q1) keep the change on screen and keep running; no [39m
+     [38;2;153;153;153mrollback, no quit. Rest taken as recommended: (Q2) error replaces the help line in red, 'save failed: <err> · [39m
+     [38;2;153;153;153mchanges not saved'; add input row wins while open. (Q3) stays until the next succe…[39m
+
+[38;2;215;119;87m✢[39m [38;2;218;124;92mSketching…[38;2;215;119;87m [38;2;153;153;153m(16s · ↓[39m [38;2;153;153;153m1.7k tokens)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

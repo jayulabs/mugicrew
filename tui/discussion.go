@@ -14,6 +14,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/session"
 )
 
@@ -143,7 +144,7 @@ func (m Model) discussionDrop(b bd.Bead) (tea.Model, tea.Cmd) {
 	}
 	title, closeIt := "Drop discussion?", func() error { return bd.Close(b.ID, "dropped") }
 	if b.Kind == contract.KindCheckup {
-		title, closeIt = "Drop Checkup?", func() error { return closeCheckup(b) }
+		title, closeIt = "Drop Checkup?", func() error { return launch.CloseDroppedCheckup(b) }
 	}
 	return m.push(promptDialog(title, func(w int) []string { return []string{confirmDropPrompt(b.Title, w)} }, b.ID,
 		func(m Model, d dialog) (Model, tea.Cmd) {

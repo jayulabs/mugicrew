@@ -9,7 +9,7 @@ const settings = fs.readFileSync(path.join(dir, '..', 'settings.tape'), 'utf8');
 const tapes = fs.readdirSync(dir).filter((f) => f.endsWith('.tape'));
 
 test('the kit holds a tape for every scene', () => {
-  const want = ['hero-loop', 'grilling', 'approval', 'install', 'first-signal'];
+  const want = ['hero-loop'];
   assert.deepEqual(tapes.map((f) => f.replace('.tape', '')).sort(), want.sort());
 });
 
@@ -18,7 +18,7 @@ for (const f of tapes) {
     const s = fs.readFileSync(path.join(dir, f), 'utf8');
     const name = f.replace('.tape', '');
     assert.ok(s.includes(`Output "/out/${name}.mp4"`), 'outputs /out/<name>.mp4');
-    assert.ok(s.includes('Source /kit/settings.tape'), 'sources the shared settings');
+    assert.ok(s.includes('Source "/kit/settings.tape"'), 'sources the shared settings');
     for (const set of ['Width 1280', 'Height 720', 'FontSize 16']) assert.ok(settings.includes(`Set ${set}`), set);
     assert.match(s, /^Hide$/m, 'setup runs under Hide');
     assert.match(s.slice(s.search(/^Show$/m)), /Sleep \d+(ms|s)?/, 'the shown part is paced by Sleeps');

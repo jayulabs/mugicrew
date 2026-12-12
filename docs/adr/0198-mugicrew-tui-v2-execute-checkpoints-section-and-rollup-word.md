@@ -1,6 +1,6 @@
 # ADR 0198: v2 Execute tab gains a Checkpoints section and a Rollup word on every open Checkpoint
 
-Status: Accepted; §6 (tree row bracket) withdrawn by Spec "Checkpoint tree rows without the Rollup bracket": the Checkpoints section is the one place the word shows. §2 amended by ADR 0226 (a-gitlab-landing-s-mr-iid…): a gitlab Landing adds `!<iid>` and an MR sub-state qualifier.
+Status: Accepted; §6 (tree row bracket) withdrawn by Spec "Checkpoint tree rows without the Rollup bracket": the Checkpoints section is the one place the word shows. §2 amended by ADR 0226 (a-gitlab-landing-s-mr-iid…): a gitlab Landing adds `!<iid>` and an MR sub-state qualifier. §1 amended by Spec "A Replace-integrated effort's cut ref follows its integrate, and a closed child's leftover effort branch is named in the Rollup and recover": `integrate due` joins the word list at rank 12, so `cut` is 13 and `idle ⚠` is 14.
 Date: 2026-10-15
 
 Chart mc-e3cc (Execute tab shows every open Checkpoint's rollup status).
@@ -36,8 +36,13 @@ is cycling through conflict and re-review.
        Landing yet
    11. `review due`: the members are drained, there is no open Pivot and no
        Approval at the tip
-   12. `cut`: no members yet
-   13. `idle ⚠`: there are members but no rule matched. This is a bug and is
+   12. `integrate due`: a closed child still holds its `effort/<id>` branch
+       (the `DrainBlockersOver` sense, the Chart word's sense in ADR 0204
+       §1.13). Its why line is `bd.HeldHint`, naming each held child, its
+       branch and both ways out. `review due` cannot match while a child
+       holds, so this rank hides no word.
+   13. `cut`: no members yet
+   14. `idle ⚠`: there are members but no rule matched. This is a bug and is
        worth a Signal.
 
    `approved` and `review due` last one loop tick while the loop runs. They

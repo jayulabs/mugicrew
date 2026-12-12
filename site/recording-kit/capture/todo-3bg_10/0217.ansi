@@ -1,0 +1,29 @@
+    list-state tests are table-driven. The screen tests cover the empty
+    message, help line, add/esc/blank input, keys typed while adding,
+    one save per change, the red error's lifecycle, a retry on quit,
+    truncation and paste. The entry-point tests check the exit code and
+    stderr on a bad file.
+
+  [1mMerge Danger[0m
+
+  - [1mDoor: two-way.[0m This is the Workspace's first code, and every file
+    is new. Reverting the land commit removes it cleanly, and no
+    existing behaviour changes.
+  - [1mBlast Radius: small.[0m It is a standalone binary. The only outside
+    effect is the user's [38;2;177;185;249mtodos.json[39m. The code writes that file only
+    through the atomic save, and never after a failed load. One known
+    limit is in scope by the Spec: two running instances can overwrite
+    each other's saves.
+
+  [1mExecution Notes[0m
+
+  The first Review, at [38;2;177;185;249m598422b[39m, raised two Critiques. Both cleared in
+  rework:
+
+  -
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

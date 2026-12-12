@@ -84,3 +84,36 @@ func TestAgentPaneKeepsFailureRealTmux(t *testing.T) {
 		return i.State == Exited && i.RC == 4
 	})
 }
+
+// Sessions reports the agent pane (the window's top-left) even when a pane split to its
+// right is the active one, against a real private tmux server.
+func TestSessionsAgentPaneNotActiveRealTmux(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not on PATH")
+	}
+	sock := filepath.Join(t.TempDir(), "s.sock")
+	t.Cleanup(func() { tmuxCmd(sock, "kill-server").Run() })
+	tm := func(args ...string) string {
+		t.Helper()
+		b, err := tmuxCmd(sock, append([]string{"-f", "/dev/null"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v: %s", args, err, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	b := bd.Bead{ID: "mc-q.1", Title: "Active"}
+	sess := tmuxName(b.ID)
+	tm(launchArgs(sess, t.TempDir(), []string{"sleep", "60"}, sessionTags{bead: b})...)
+	agent := tm("list-panes", "-t", exact(sess)+":", "-F", "#{pane_id}")
+	tm("split-window", "-h", "-t", exact(sess)+":", "sleep 60") // the new pane becomes active
+	if active := tm("display-message", "-p", "-t", exact(sess)+":", "#{pane_id}"); active == agent {
+		t.Fatalf("setup: the split pane %s should be active", active)
+	}
+	out, err := tmuxCmd(sock, "list-sessions", "-F", listFormat).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseList(string(out))[b.ID].Pane; got != agent {
+		t.Errorf("Pane = %q, want the agent pane %q", got, agent)
+	}
+}

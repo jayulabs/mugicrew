@@ -91,6 +91,19 @@ func (w *world) proc1(pid int, cwd string, argv []string, socks ...sock) {
 	}
 }
 
+// fdLink lays <proc>/<pid>/fd/<name> as a symlink to target, as an open file would be.
+func (w *world) fdLink(pid int, name, target string) {
+	dir := filepath.Join(w.proc, fmt.Sprint(pid), "fd")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) lockFile() string { return filepath.Join(w.doltDir(), "db", ".dolt", "noms", "LOCK") }
+
 func (w *world) flush() {
 	hdr := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 	w.write(filepath.Join(w.proc, "locks"), strings.Join(w.locks, "\n")+"\n")
@@ -200,6 +213,36 @@ func TestProbe(t *testing.T) {
 			w.proc1(holder, w.doltDir(), w.spawnArgv(), lo(4000))
 			w.files("999", "5555")
 		}, Stopped, "", false, nil, 0, ""},
+		{"dev skewed, holder has an fd to LOCK (btrfs)", func(w *world) {
+			w.lock(holder, 1)
+			w.proc1(holder, w.doltDir(), w.spawnArgv(), lo(4000))
+			w.fdLink(holder, "50", w.lockFile())
+			w.files("100", "4000")
+		}, Healthy, "", true, []int{4000}, 0, ""},
+		{"dev skewed, fd links only to another file", func(w *world) {
+			w.lock(holder, 1)
+			w.proc1(holder, w.doltDir(), w.spawnArgv(), lo(4000))
+			other := filepath.Join(w.beads, "other")
+			w.write(other, "")
+			w.fdLink(holder, "50", other)
+			w.files("100", "4000")
+		}, Stopped, "", false, nil, 0, ""},
+		{"dev skewed, fd directory unreadable", func(w *world) {
+			w.lock(holder, 1)
+			w.write(filepath.Join(w.proc, "100", "fd"), "not a directory")
+		}, CannotTell, "", false, nil, 0, "pid 100"},
+		{"dev skewed, holder's proc entry gone", func(w *world) {
+			w.lock(holder, 1)
+			w.files("100", "4000")
+		}, Stopped, "", false, nil, 0, ""},
+		{"two pids, matching dev and skewed dev confirmed by fd", func(w *world) {
+			w.lock(holder, 0)
+			w.lock(101, 1)
+			w.proc1(holder, w.doltDir(), w.spawnArgv(), lo(4000))
+			w.proc1(101, w.doltDir(), w.spawnArgv())
+			w.fdLink(101, "50", w.lockFile())
+			w.files("100", "4000")
+		}, CannotTell, "", false, nil, 0, "cannot tell: 2 processes"},
 		{"several owners", func(w *world) {
 			w.lock(holder, 0)
 			w.lock(101, 0)

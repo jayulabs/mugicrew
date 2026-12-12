@@ -126,6 +126,8 @@ export function beadGlossaryPage(md) {
     '---',
     'id: bead-glossary',
     'title: Bead glossary',
+    'pagination_prev: null',
+    'pagination_next: null',
     '---',
     '',
     '<!-- Generated from GLOSSARY.md by scripts/gen-glossary.mjs; do not edit. -->',

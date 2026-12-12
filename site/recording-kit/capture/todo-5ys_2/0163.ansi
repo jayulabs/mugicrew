@@ -1,0 +1,29 @@
+  ❓ [1mQ6: Missing file at startup.[0m What happens when the file doesn't exist?
+
+  ➡️ Start with an empty list silently, and create nothing until the first change.
+
+  ---
+
+  ❓ [1mQ7: Corrupt or unreadable file at startup.[0m What happens when the file exists but has bad JSON, can't be read, or
+  has a newer [38;2;177;185;249mversion[39m than the app knows? The options:
+  - Print an error and exit, leaving the file untouched.
+  - Rename the file aside and start empty.
+  - Overwrite it.
+
+  ➡️ Print the error, naming the path, to stderr, exit non-zero and leave the file untouched.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mSautéed for 10s · done 3:02 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mTake your recommended option for the rest.[39m
+
+[38;2;153;153;153m[49m [39m Getting the next ADR number
+[38;2;153;153;153m  ⎿  $ mugicrew sequence next docs/adr/0000-todos-saved-as-versioned-json-in-xdg-data-dir.md[39m
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mProcessi[38;2;235;159;127mng…[38;2;215;119;87m [38;2;153;153;153m(7s · ↓[39m [38;2;153;153;153m616 tokens)[39m
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

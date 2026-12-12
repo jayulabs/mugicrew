@@ -44,26 +44,3 @@ func (g graphData) branchWhy(b *bd.Bead) string {
 	}
 	return bd.BranchOnLine(owner)
 }
-
-// branchRefusal is the press-time form of branchWhy: it reads the graph, so it sees a
-// stamp written since the last refresh. Nil when b may launch.
-func branchRefusal(b bd.Bead) error {
-	owner, err := bd.BranchOwner(b, bd.DeviceName(), bd.BranchResolver{
-		Get: bd.Show,
-		Gates: func(p bd.Bead) (string, error) {
-			id, _, err := bd.PivotCheckpoint(p.ID)
-			return id, err
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if owner != "" {
-		return branchOn(owner)
-	}
-	return nil
-}
-
-type branchOn string
-
-func (e branchOn) Error() string { return bd.BranchOnLine(string(e)) }

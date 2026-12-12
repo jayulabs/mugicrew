@@ -1,6 +1,6 @@
 # ADR 0404: The landing page is a split hero, then a Learn band, then the lens doors
 
-Status: Accepted; §3 to §5 (doors, two-column sections, prerequisites and status) superseded by ADR 0422 (the-landing-page-is-the-human-s-own-copy…)
+Status: Accepted; §1 amended and §2 (Learn band) superseded by ADR 0506 (the-landing-page-is-a-crew-drafted-split-hero…); §3 to §5 (doors, two-column sections, prerequisites and status) superseded by ADR 0422 (the-landing-page-is-the-human-s-own-copy…)
 Date: 2026-10-29
 
 Chart mc-k6k1r.7 (landing page redesign of the mugicrew site). Settles

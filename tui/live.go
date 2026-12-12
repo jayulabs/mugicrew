@@ -33,6 +33,8 @@ import (
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/launch"
+	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/liveness"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/looplock"
@@ -67,6 +69,7 @@ var (
 	readLanded   = func(trailers []string) (map[string]string, error) {
 		return git.LandedAcross(trailers, cfglayer.Repos("."))
 	}
+	repoOf          = contexts.RepoOf
 	readContains    = func(cp bd.Bead, tip, sha string) (bool, error) { return contexts.RepoOf(cp).Contains(tip, sha) }
 	switchSession   = session.SwitchTo
 	watchRun        = session.Watch
@@ -74,11 +77,16 @@ var (
 	olderLog        = eventlog.ReadOlder
 	tailLog         = eventlog.ReadFrom
 	startSession    = session.Start
+	placeBound      = session.PlaceBound
+	releaseBound    = session.ReleaseBound
 	resumeSession   = session.Resume
 	dropSession     = session.Drop
+	resetSession    = session.Reset // dropSession keeping the Drafts
 	dropDrafts      = session.DropDrafts
+	publishDrafts   = session.PublishDrafts
 	finishSession   = session.Finish
 	dropOrphan      = session.DropOrphan
+	lockLaunch      = launchlock.Lock
 	treeDirty       = git.Dirty
 	abortEffort     = dispatch.Abort
 	assessRecover   = chopper.Assess
@@ -192,16 +200,19 @@ type runDoneMsg struct{ status string }
 
 // launchDoneMsg is a session start or resume's outcome (ADR 0107).
 type launchDoneMsg struct {
-	b       bd.Bead
-	context bd.Bead // b's container, which carries the context: label a leaf lacks; zero when unresolved
-	resume  bool
-	refused bool // an unrunnable Agent Profile refused it before anything ran (ADR 0123); err is the flash
-	reload  bool // refused on a stale snapshot: the view reloads
-	bg      bool // no switch on success
-	branch  string
-	err     error
-	afk     string // the live AFK effort holding the branch, when git refused it busy
-	afkErr  error
+	b         bd.Bead
+	context   bd.Bead // b's container, which carries the context: label a leaf lacks; zero when unresolved
+	resume    bool
+	refused   bool // an unrunnable Agent Profile refused it before anything ran (ADR 0123); err is the flash
+	reload    bool // refused on a stale snapshot: the view reloads
+	bg        bool // no switch on success
+	published bool // an exited bound Errand's Drafts were published and its session dropped: nothing to attach
+	branch    string
+	err       error
+	busy      *launch.Busy  // git refused the branch as held; the claim is released
+	hold      *launch.Hold  // the read under the launch lock found a hold nobody confirmed; nothing ran
+	already   bool          // the read under the launch lock found the session alive; nothing ran
+	in        launch.Inputs // the answers this launch ran with; a later confirm adds to them
 }
 
 // owner is the bead whose context: label picks the repo b's branch lives in.
@@ -665,6 +676,23 @@ func readLandedMap(beads []bd.Bead) map[string]string {
 // Checkpoint), and whether that sha is on the Checkpoint's cached tip. A failed read is empty:
 // no hold is shown, and the press-time read stays the gate.
 func readBehind(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]string) (map[string]string, map[string]bool) {
+	landed, contains, err := readBehindFacts(beads, extra, tips, false)
+	if err != nil {
+		return nil, nil
+	}
+	return landed, contains
+}
+
+// readBehindStrict is readBehind with a failed read an error, for the readers that refuse a
+// partial answer (the actionable verb).
+func readBehindStrict(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]string) (map[string]string, map[string]bool, error) {
+	return readBehindFacts(beads, extra, tips, true)
+}
+
+// readBehindFacts reads the behind-mainline facts. A container that landed in another repo than
+// its Checkpoint never holds (the leg's SameRepo test), so its pair is not read. strict makes a
+// failed ancestry read an error; otherwise that pair stays unread and the others keep their facts.
+func readBehindFacts(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]string, strict bool) (map[string]string, map[string]bool, error) {
 	byID := make(map[string]bd.Bead, len(beads)+len(extra))
 	maps.Copy(byID, extra)
 	for _, b := range beads {
@@ -690,7 +718,7 @@ func readBehind(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]strin
 				}
 				return bd.Bead{}, fmt.Errorf("bead %s not loaded", id)
 			})
-			if err != nil || !isCont || x.ID == cp.ID {
+			if err != nil || !isCont || x.ID == cp.ID || repoOf(x) != repoOf(cp) {
 				continue
 			}
 			pairs = append(pairs, pair{cp, x})
@@ -701,11 +729,11 @@ func readBehind(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]strin
 		}
 	}
 	if len(lines) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	got, err := readLanded(lines)
 	if err != nil {
-		return nil, nil
+		return nil, nil, fmt.Errorf("read blocker land trailers: %w", err)
 	}
 	landed := map[string]string{}
 	for t, sha := range got {
@@ -718,17 +746,31 @@ func readBehind(beads []bd.Bead, extra map[string]bd.Bead, tips map[string]strin
 		if _, read := contains[key]; !ok || read {
 			continue
 		}
-		if in, err := readContains(p.cp, tips[p.cp.ID], sha); err == nil {
-			contains[key] = in
+		in, err := readContains(p.cp, tips[p.cp.ID], sha)
+		if err != nil {
+			if strict {
+				return nil, nil, fmt.Errorf("read ancestry of %s in %s: %w", sha, p.cp.ID, err)
+			}
+			continue
 		}
+		contains[key] = in
 	}
-	return landed, contains
+	return landed, contains, nil
 }
 
 // readBehindBeads reads, with one ListByID per hop, the closed blocks blockers of open
 // Checkpoint Builds that beads lacks (a closed member of a landed Checkpoint is outside the
 // default closed set), then their missing parents. A failed read is empty: no hold is shown.
 func readBehindBeads(beads []bd.Bead) map[string]bd.Bead {
+	out, err := readBehindBeadsStrict(beads)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// readBehindBeadsStrict is readBehindBeads with a failed read an error.
+func readBehindBeadsStrict(beads []bd.Bead) (map[string]bd.Bead, error) {
 	byID := make(map[string]bd.Bead, len(beads))
 	for _, b := range beads {
 		byID[b.ID] = b
@@ -745,21 +787,21 @@ func readBehindBeads(beads []bd.Bead) map[string]bd.Bead {
 		}
 	}
 	out := map[string]bd.Bead{}
-	read := func(ids []string) bool {
+	read := func(ids []string) error {
 		if len(ids) == 0 {
-			return true
+			return nil
 		}
 		got, err := listByID(ids)
 		if err != nil {
-			return false
+			return err
 		}
 		for _, b := range got {
 			out[b.ID] = b
 		}
-		return true
-	}
-	if !read(slices.Sorted(maps.Keys(need))) {
 		return nil
+	}
+	if err := read(slices.Sorted(maps.Keys(need))); err != nil {
+		return nil, fmt.Errorf("read behind-mainline blockers: %w", err)
 	}
 	var parents []string
 	for _, b := range out {
@@ -768,10 +810,10 @@ func readBehindBeads(beads []bd.Bead) map[string]bd.Bead {
 		}
 	}
 	slices.Sort(parents)
-	if !read(slices.Compact(parents)) {
-		return nil
+	if err := read(slices.Compact(parents)); err != nil {
+		return nil, fmt.Errorf("read behind-mainline blocker parents: %w", err)
 	}
-	return out
+	return out, nil
 }
 
 // missingAncestors is the parent ids a loaded bead's parent chain reaches that beads lacks,

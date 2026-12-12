@@ -337,7 +337,9 @@ unparseable file fails the push. Keep it mode 0600 (doctor warns on anything wid
 
 ### Seeding a remotesapi destination
 
-A remotesapi push never creates its database. As the Dolt host's admin, run:
+A remotesapi push never creates its database. As the Dolt host's admin, run this in a
+local SQL session on the Dolt host (a shell on the host, or `kubectl exec` into its
+pod), not from the Device: the host's SQL listener is loopback-only (see below):
 
 ```sql
 CREATE DATABASE <graph-db>;
@@ -348,7 +350,80 @@ GRANT SUPER ON *.* TO 'mugicrew_backup'@'%';
 Use one destination database per machine's graph, named after the graph's
 database (here `<graph-db>`), adding `_<hostname>` only for a second machine
 backing up the same graph. A `file://` destination needs no seed: the push creates the
-directory (ADR 0368, a-backup-destination-is-seeded-by-hand…).
+directory (ADR 0368, a-backup-destination-is-seeded-by-hand…; ADR 0501,
+a-backup-or-sync-remote-s-dolt-user-holds-super…).
+
+`SUPER` on `*.*` is what Dolt's remotesapi checks on every push and forced push.
+`SUPER` also passes the fetch and clone check (`CLONE_ADMIN` or `SUPER`), so
+`CLONE_ADMIN` isn't granted. Dolt grants neither privilege per database, so this one
+global grant covers the backup database and the sync database alike. No
+`WITH GRANT OPTION`, no `ALL` and no per-database grant is needed.
+
+**Warning:** `~/.config/mugicrew/backup.env` is admin-equivalent wherever its Dolt
+server's SQL port is reachable with it: the user can `DROP DATABASE` (including this
+backup, the graph's only off-machine copy), `CREATE USER`, `GRANT` and
+`CREATE DATABASE`. With the setup in the next subsection, it can only push, fetch and
+clone the graph's two remotes (backup and sync), and can still delete or rewind their
+branches. Treat it as an admin credential either way.
+
+Note: the grant was measured on Dolt 2.3.4, and Dolt's source authorization is
+unchanged through 2.8.0. This is evidence, not a requirement.
+
+### Isolating the remotes' Dolt server
+
+The seeded user is admin-equivalent only where its SQL port is reachable. Isolation
+rests on the network, not on grants. Three requirements:
+
+1. The SQL listener is unreachable from every network `backup.env` travels on.
+2. Only the remotesapi port is exposed to those networks.
+3. The server hosts only this one graph's backup and sync databases, because a `SUPER`
+   credential reaches every database on its server over remotesapi.
+
+An example `config.yaml` for `dolt sql-server --config config.yaml`:
+
+```yaml
+listener:
+  host: 127.0.0.1
+  port: 3306
+remotesapi:
+  port: 50051
+```
+
+The same as flags: `dolt sql-server --host 127.0.0.1 --port 3306 --remotesapi-port 50051`.
+Measured on Dolt 2.3.4, with Dolt's source unchanged through 2.8.0. Leave `metrics`
+unset or on loopback.
+
+What Dolt does and doesn't let you set:
+
+- remotesapi binds every interface on its port and Dolt can't narrow it. Limiting
+  which networks reach it takes a host firewall or network policy.
+- The SQL listener can't be turned off, and a unix socket is only an extra listener.
+  Bind it to loopback.
+- The remotesapi port serves only chunk and table-file transfer: it runs no SQL.
+
+Scope the host's SQL admin account to loopback too (for example `'root'@'localhost'`),
+so a later mistake that exposes the SQL port doesn't also expose an admin login. The
+push user stays `'<user>'@'%'`, because remotesapi authenticates per source address.
+
+**Check, from the Device.** Load `backup.env` in a scratch subshell without printing
+the password:
+
+```bash
+( set -a; . ~/.config/mugicrew/backup.env; set +a
+  dolt --host <host> --no-tls -u "$DOLT_REMOTE_USER" sql -q 'select 1' )
+```
+
+The check passes only on an error ending `connect: connection refused`, or a connect
+timeout where a firewall drops packets. Any other result fails it, including
+`TLS requested but server does not support TLS` and any successful connect: the SQL
+port is reachable. `--no-tls` is required because the `dolt` CLI requests TLS by
+default and a default sql-server offers none; without it the check can't tell an
+exposed server from a refused one. Add `--port` if SQL isn't on 3306. Then confirm the
+remotes still work with `mugicrew backup push` and `mugicrew sync`.
+
+A leaked credential can still delete or rewind the remotes' branches through
+remotesapi. That is history protection, not covered here (`remotesapi.read_only` would
+block it, but blocks every push too).
 
 ### Adding the remote
 
@@ -383,11 +458,28 @@ mugicrew backup push
 
 A freshly created remotesapi database shares no ancestor with your graph, so that first
 push needs `mugicrew backup push --force`. `--force` only seeds: it pushes only when the
-destination has no `main`, and refuses before any push when it has one. The backup
+destination has no `main`, or when its `main` is only the empty starting commit that
+`CREATE DATABASE` leaves (one parentless commit with no tables). It refuses before any
+push when `main` holds anything else. On a bounded Device, `--force` first clones the
+sync database whole into the backup relay, using the same `backup.env` user that
+`mugicrew sync` uses. Until the next idle Bounding re-cuts the relay, that takes about
+twice the graph's full history on disk. The backup
 remote is the Work log's tamper evidence (ADR 0478,
 mugicrew-the-work-log-is-its-own-insert-only-table…), and no Dolt version can deny one
 remotesapi user force pushes, so the refusal lives in the client. Seed as a human: the
 loop and the schedulers below never force.
+
+A bounded graph with no sync remote has no sync database to seed from, so name a source:
+`mugicrew backup push --force --seed-from <url>`. The source is any full-history copy of
+the graph, such as the old backup database you moved away from, as a remotesapi
+`http(s)://` or `file://` URL. It is cloned whole as the `backup.env` user; a source that
+needs other credentials is cloned by hand to a local path first (`file://` ignores
+`backup.env`), and you seed from that. Two guards run before anything is pushed: the clone
+must be whole, and its `main` must hold the live store's boundary commit. The flag is
+refused without `--force`, with a sync remote, on a whole live store, when the relay
+already holds chunks, and when the destination already holds data. The disk cost is the
+same temporary doubling until the next idle Bounding re-cuts the relay. The loop never
+passes `--seed-from`.
 
 ### Rotation
 
@@ -441,17 +533,34 @@ Neither recipe passes `--force`, and neither sources the file: the verb reads it
 
 Resolve by hand; doctor does not probe the destination.
 
+- Seeding SQL or `dolt sql` from the Device failing with `connect: connection refused`:
+  this is the isolation working. Run it on the Dolt host.
 - `database not found`: the destination database does not exist. Seed it (above)
   and check the URL's database name.
-- `no common ancestor`: the destination database is empty. Do the one-time first
-  push with `mugicrew backup push --force`.
-- `--force only seeds a backup remote that has no main`: the destination already has
-  `main`, so `--force` refuses and pushes nothing. It never overwrites a backup.
+- `has not been granted CLONE_ADMIN access`: the Dolt user has no remotesapi grant at
+  all, so every operation, push included, hits this first. Fix: as the Dolt host's
+  admin, `GRANT SUPER ON *.*` to the user.
+- `has not been granted SuperUser access`: the user can read (it holds only
+  `CLONE_ADMIN`, for example) but can't push. Fix: `GRANT SUPER ON *.*`.
+- `Illegal GRANT/REVOKE command`: someone tried a `SUPER` or `CLONE_ADMIN` grant
+  scoped to `<db>.*`. Dolt allows these privileges only globally (`CLONE_ADMIN`'s
+  form adds `dynamic privileges may only operate at a global scope`). Fix:
+  `GRANT SUPER ON *.*`.
+- `no common ancestor`: the destination database is empty or holds only the empty
+  starting commit. Do the one-time first push with `mugicrew backup push --force`.
+- `--force seeds only a backup remote with no main or with only the empty starting
+  commit`: the destination's `main` holds more, so `--force` refuses and pushes
+  nothing. It never overwrites a backup.
+- `The backup remote <url> holds only Dolt's empty starting commit <hash>.` (a bounded
+  Device's relay seed): the destination was made by `CREATE DATABASE` and nothing has
+  seeded it. Run `mugicrew backup push --force` to seed it from the sync database. With
+  no sync remote the message says so instead (`This graph has no sync remote…`): seed
+  it with `--force --seed-from <url>` (see First push).
 - Non-fast-forward rejection: the backup has diverged (for example, a second
   machine pushed to it). Inspect it first (`dolt clone` it, or read
   `dolt_log`). `--force` will not overwrite it: switch the graph to a fresh
   destination database (a new URL; the old backup stays as evidence).
-- Reclaiming disk: the backup relay can be deleted at any time; the next push rebuilds it. On a bounded Device (a shallow live store) the rebuild first seeds the store from a `dolt clone` of the backup remote cut at the live depth (every commit main holds on the live server, with the oldest commit's file written), since Dolt refuses a push from a shallow store into an empty one; a backup remote with no data yet has nothing to seed from.
+- Reclaiming disk: the backup relay can be deleted at any time; the next push rebuilds it. On a bounded Device (a shallow live store) the rebuild first seeds the store from a `dolt clone` of the backup remote cut at the live depth (every commit main holds on the live server, with the oldest commit's file written), since Dolt refuses a push from a shallow store into an empty one; when the backup remote holds no data yet, or only the empty starting commit, only `mugicrew backup push --force` can rebuild it, from the sync database, or with `--seed-from <url>` for a graph with no sync remote (see First push).
 
 ### Restore drill
 
@@ -550,7 +659,9 @@ that keeps them: `bd backup restore --force <dir>`.
 
 Optional. One Bead Graph shared by the clones on two Devices (a laptop and a
 desktop, say), kept current by `mugicrew sync` through a Dolt remote named `sync`.
-It is its own database on the backup's Dolt host, never the backup's database
+It is its own database on the backup's Dolt host, never the backup's database, and
+that host is the dedicated, SQL-isolated server described in Backup,
+[Isolating the remotes' Dolt server](#isolating-the-remotes-dolt-server)
 (ADR 0445, mugicrew-sync-runs-its-own-commit-pull-and-push…). A graph with no `sync`
 remote pays nothing: no sync runs, and doctor shows no Sync row.
 
@@ -609,18 +720,23 @@ The sync uses the backup's `~/.config/mugicrew/backup.env` and the same Dolt use
 from a **sync relay**, a bare store and a CLI clone of it under the git common dir's
 `mugicrew/sync-relay/`, built and rebuilt by the verb as the backup relay is.
 
+Keep one credential for both remotes: `SUPER` is global, so a second user on the same
+dedicated server reaches the same two databases and buys no isolation.
+
 ### Seeding the sync remote
 
 Once per graph.
 
-1. The Dolt host's admin creates the database. A push never does (`database not
-   found`):
+1. The Dolt host's admin creates the database, in a local SQL session on the Dolt
+   host as in Backup's seeding. A push never does (`database not found`):
 
    ```sql
    CREATE DATABASE <sync-db>;
    ```
 
-   The Dolt user of the backup needs the same grant on it.
+   The backup user's `SUPER` on `*.*` already covers `<sync-db>`, so no further grant
+   is needed; the sync uses that same user (see Credentials, above). A Dolt grant
+   error from `mugicrew sync` is fixed as in Backup, Troubleshooting.
 
 2. On the first Device, add the remote. Use the `dolt` client, not `bd sql`:
 

@@ -2860,6 +2860,7 @@ func (r Repo) IntegrateReplace(container, pinned, trailer string) (sha string, r
 		// re-run refuses as rewritten off the pin (exit 1); loud, never a lost drop.
 		dropped := head != pinned && r.IsAncestor(head, pinned)
 		if head == tip || (!dropped && (r.IsAncestor(head, tip) || r.IsAncestor(head, pinned))) {
+			r.followCut(head, true) // nothing to publish: a branch with a cut ref reads integrated (ADR 0394)
 			return "", nil
 		}
 		base, err := r.replayedThrough(pinned, tip)
@@ -2880,8 +2881,29 @@ func (r Repo) IntegrateReplace(container, pinned, trailer string) (sha string, r
 		if head, err = r.stampTrailer(trailer); err != nil {
 			return "", err
 		}
-		return r.casLocked(container, tip, func() (string, error) { return head, nil })
+		sha, err := r.casLocked(container, tip, func() (string, error) { return head, nil })
+		if err == nil { // only a won CAS moves the cut ref, as squash does (ADR 0394 §3)
+			r.followCut(sha, false)
+		}
+		return sha, err
 	})
+}
+
+// followCut moves the tree's effort cut ref to sha. With onlyIfCut a bead with no cut
+// ref is left without one (a branch cut before ADR 0264). A tree not on an effort
+// branch, or a failed write, is ignored: the container already moved, so it is not
+// an integrate failure.
+func (r Repo) followCut(sha string, onlyIfCut bool) {
+	id, err := r.CurrentEffort()
+	if err != nil {
+		return
+	}
+	if onlyIfCut {
+		if _, err := r.run("rev-parse", "--verify", "--quiet", cutRefPrefix+id+"^{commit}"); err != nil {
+			return
+		}
+	}
+	_, _ = r.run("update-ref", cutRefPrefix+id, sha)
 }
 
 // stampTrailer returns HEAD with trailer as a whole line of its message: HEAD

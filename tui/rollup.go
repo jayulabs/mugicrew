@@ -11,7 +11,7 @@ import (
 )
 
 // rollupResult is a Checkpoint's Rollup (ADR 0198): the waterfall's word and its
-// rank (1–13, the section sort key). Qualifiers are round N, re-review, stale pin, a gitlab Landing's !<iid> and MR sub-state (ADR 0226), and retrying;
+// rank (1–14, the section sort key). Qualifiers are round N, re-review, stale pin, a gitlab Landing's !<iid> and MR sub-state (ADR 0226), and retrying;
 // Why names the driver, the re-review cause and a stale pin's shas. Also lists the
 // words of the other rules that matched, in rank order.
 type rollupResult struct {
@@ -108,7 +108,8 @@ func (g graphData) rollup(cp *bd.Bead) rollupResult {
 		}
 		return fmt.Sprintf("%s %s %s%s", b.ID, b.Kind, b.Status, extra)
 	}
-	rules := []struct{ word, why string }{ // rank 1–11; "" is no match
+	held := g.heldChildren(cp.ID)
+	rules := []struct{ word, why string }{ // rank 1–12; "" is no match
 		{boolWord(landedL != nil, "landed"), "Landing " + desc(landedL, "") + ": " + closeOf(landedL)},
 		{pause, desc(pauseL, " with "+pausedLabel(pauseL))},
 		{boolWord(openL != nil, "landing"), desc(openL, "")},
@@ -120,6 +121,7 @@ func (g graphData) rollup(cp *bd.Bead) rollupResult {
 		{boolWord(buildL != nil, "in build"), desc(buildL, "")},
 		{boolWord(approvedL != nil && !spawned, "approved"), "Approval " + desc(approvedL, "") + " at the tip"},
 		{boolWord(g.reviewDueOver(cp, kids), "review due"), "members drained, no Pivot open, no Approval at the tip"},
+		{boolWord(len(held) > 0, "integrate due"), bd.HeldHint(held)},
 	}
 	var r rollupResult
 	for i, rule := range rules {
@@ -131,12 +133,12 @@ func (g graphData) rollup(cp *bd.Bead) rollupResult {
 			r.Also = append(r.Also, rule.word)
 		}
 	}
-	switch { // ranks 12–13 are the fallbacks: they only ever drive
+	switch { // ranks 13–14 are the fallbacks: they only ever drive
 	case r.Word != "":
 	case members == 0:
-		r.Word, r.Rank, r.Why = "cut", 12, "no members yet"
+		r.Word, r.Rank, r.Why = "cut", 13, "no members yet"
 	default:
-		r.Word, r.Rank, r.Why = "idle ⚠", 13, "members exist but no rule matched"
+		r.Word, r.Rank, r.Why = "idle ⚠", 14, "members exist but no rule matched"
 	}
 	if r.Word == "approved" && approvedL != nil && bd.IsCarriedApproval(approvedL.Description) {
 		c := carriedRow(approvedL.Description)

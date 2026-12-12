@@ -1,0 +1,29 @@
+
+  ❓ [1mQ4 - Bad save file[0m: What happens at startup if the file is missing, or exists but can't be parsed?
+
+  ➡️ If it's missing, start with an empty list and create the file on the first save. If it's unreadable or corrupt,
+  print an error and exit without touching the file. It should never quietly overwrite real data with an empty list.
+
+  ---
+
+  ❓ [1mQ5 - Ready-made list component or draw the list yourself[0m: Should we use Bubble Tea's ready-made list component, or
+  draw a simple list ourselves?
+
+  ➡️ Draw it ourselves: a cursor, one line per to-do, and scrolling when the list is taller than the window. The
+  ready-made component brings filtering, pagination, a status bar and its own key bindings, and most of that would need
+  turning off. Drawing our own keeps the app small and fully under our control.
+
+  ---
+
+  ❓ [1mQ6 - Screen layout and keys[0m: How does adding a to-do work, and which keys do what?
+
+  ➡️ A list with a cursor (↑/↓ or k/j). The keys are:
+  - [38;2;177;185;249ma[39m: opens an input line at the bottom.
+  - Enter: adds the new to-do to the end of the list.
+  -
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

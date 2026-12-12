@@ -1,0 +1,29 @@
+[48;2;55;55;55m
+
+  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you finished your outcome and left the close to mugicrew),[39m
+  [38;2;255;255;255mprint exactly these four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this chat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[49m  [38;2;153;153;153mRead [1m3[0m[38;2;153;153;153m files, ran [1m4[0m[38;2;153;153;153m shell commands · [38;2;255;107;128m1 failed[38;2;153;153;153m [39m
+
+[38;2;255;255;255m●[39m Claimed the bead and read the Chart and research. I'm now building a throwaway Bubble Tea program with switchable
+  layout variants in a detached tree.
+
+  [38;2;153;153;153mRan [1m2[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m Now set up the detached tree and write the prototype.
+
+[38;2;153;153;153m●[39m Running [1m2[0m shell commands…
+[38;2;153;153;153m  ⎿  $ git worktree add --detach /tmp/mugicrew-wt-todo-5ys.4/wt chart/todo-5ys && mkdir -p [39m
+     [38;2;153;153;153m/tmp/mugicrew-wt-todo-5ys.4/wt/prototype/layout[39m
+
+[38;2;215;119;87m·[39m [38;2;215;119;87mNebulizing… [38;2;153;153;153m(1m 10s · ↓[39m [38;2;153;153;153m5.9k tokens)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

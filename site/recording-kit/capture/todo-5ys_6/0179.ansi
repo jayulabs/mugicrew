@@ -1,0 +1,29 @@
+    - Saved after every change, atomically (temp file, fsync, rename).
+    - A missing file means an empty list.
+    - A file that is corrupt or from a newer version gives an error on
+      stderr and a non-zero exit, and the file is left untouched.
+  - [1mWhether Bubble Tea's list component fits the to-do list:[0m
+    - bubbles/list v2.2.2 fits, with caveats: rebind [38;2;177;185;249md[39m away from
+      next-page, remove keys rather than disable them, reselect after a
+      delete, and pass resize to the list.
+    - It scrolls a whole page at a time, not line by line.
+    - Drawing the list directly takes about 65 lines, so the effort is
+      similar.
+  - [1mScreen layout the human can see and pick from[0m (layout A, picked
+    from a running prototype):
+    - The list fills the screen.
+    - [38;2;177;185;249ma[39m opens an add prompt at the bottom: [38;2;177;185;249menter[39m adds, [38;2;177;185;249mesc[39m cancels.
+    - Done to-dos show [38;2;177;185;249m[x][39m dimmed, with the text struck through.
+    - A single [38;2;177;185;249md[39m deletes without asking.
+    - The help line is always shown.
+    - Scrolling is line by line, so the list is drawn directly and does
+      not use bubbles/list.
+  - [1mWhat the screen does when a save fails mid-session:[0m
+    - The change stays on screen and the app keeps running.
+    -
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

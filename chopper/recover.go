@@ -167,12 +167,27 @@ type Inventory struct {
 	Files    int
 	Drafts   []string
 	Checkup  string // the open Checkup's id when paused:checkup stands
+	// HeldBranch is set when the bead is closed and effort/<id> still exists unintegrated
+	// (git.EffortSet.Held), read across the cwd repo and the declared repos. Display only:
+	// recover never deletes the branch (ADR 0394), and it does not make the bead stranded.
+	HeldBranch bool
+}
+
+// HeldHint is the held effort branch worded as bd.HeldHint, or "" when none is held.
+func (inv Inventory) HeldHint() string {
+	if !inv.HeldBranch {
+		return ""
+	}
+	return bd.HeldHint([]bd.Bead{inv.Bead})
 }
 
 // Take gathers id's inventory. The tree is whichever worktree holds effort/<id>,
 // or failing that one stopped mid-rebase on it (its HEAD detached), found in the
 // cwd repo first and then, only if none holds it, in each declared repo dir.
-func Take(id string) (Inventory, error) {
+func Take(id string) (Inventory, error) { return take(id, effortRefs) }
+
+// take is Take with the effort-branch set read through refs, so a listing reads it once.
+func take(id string, refs func() (*git.EffortSet, error)) (Inventory, error) {
 	b, err := bd.Show(id)
 	if err != nil {
 		return Inventory{Bead: bd.Bead{ID: id}}, err
@@ -199,6 +214,14 @@ func Take(id string) (Inventory, error) {
 			if err = inv.count(); err != nil {
 				return inv, err
 			}
+		}
+	}
+	if b.Status == "closed" {
+		// display only: a failed read must not refuse a closed bead's real repair
+		if set, err := refs(); err != nil {
+			slog.Warn("recover.held_branch_unread", append(eventlog.BeadAttrs(b), "reason", err.Error())...)
+		} else {
+			inv.HeldBranch = set.Held(id)
 		}
 	}
 	if bd.PausedBy(b, bd.PausedCheckup) {
@@ -262,6 +285,7 @@ type Report struct {
 	Verdict   string
 	Lines     []string
 	Remaining []string
+	Held      string // the closed bead's held effort branch and its ways out; "" when none
 }
 
 // Recover repairs bead id (ADR 0127 §1): check, fence with paused:recovering,
@@ -278,6 +302,7 @@ func Recover(id string, o Opts) (Report, error) {
 	if err != nil {
 		return r, failed(inv.Bead, stepCheck, err)
 	}
+	r.Held = inv.HeldHint()
 	if !inv.stranded() {
 		return r, nil
 	}
@@ -513,10 +538,12 @@ var (
 	// holderAcross finds effort/<id>'s holder; repoDirs is the declared repo = dirs,
 	// read only once the cwd repo holds nothing, and git-free when none is declared.
 	holderAcross = git.HolderAcross
-	repoDirs     = contexts.Repos
-	abortRebase  = git.AbortRebase
-	dirtyFiles   = git.DirtyFiles
-	sessions     = session.Sessions
+	// effortRefs is the effort-branch set across the cwd repo and the declared repos.
+	effortRefs  = bd.EffortRefsAcross
+	repoDirs    = contexts.Repos
+	abortRebase = git.AbortRebase
+	dirtyFiles  = git.DirtyFiles
+	sessions    = session.Sessions
 	// loopState is the loop lock's state through looplock.Read: off is free; on and
 	// draining both hold it.
 	loopState = func() (string, error) {

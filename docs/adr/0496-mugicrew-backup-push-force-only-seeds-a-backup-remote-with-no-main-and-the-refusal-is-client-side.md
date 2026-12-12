@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-11
+Amended by ADR 0503 (backup-push-force-seeds-a-destination-whose-main-is-only…) (§1: a destination whose main is only Dolt's empty starting commit is seeded too).
 Amends ADR 0455 (a-backup-push-reads-backup-env-itself…) §7 and ADR 0368 (a-backup-destination-is-seeded-by-hand…) §3.
 
 Chart "The Bead Graph's Dolt history stays bounded on each Device, in the backup

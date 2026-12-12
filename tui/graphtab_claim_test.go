@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"errors"
 	"fmt"
 	"jayulabs.org/mugicrew/peerliveness"
 	"strings"
@@ -426,34 +425,5 @@ func TestDraftHintAFKCreatorClaimedElsewhere(t *testing.T) {
 	d := &bd.Bead{ID: "d", Status: "deferred", Labels: []string{contract.DraftedBy("cr")}}
 	if w := g.draftWhy(d); !strings.Contains(w, "claimed by zz-not-me") || strings.Contains(w, "recover") {
 		t.Errorf("draftWhy = %q", w)
-	}
-}
-
-// handoverRefusal reloads the Graph only when the handover Lost the race; every other
-// refusal leaves the snapshot alone, and the Held line carries the lock wait through the TUI door.
-func TestHandoverRefusalFlagsReloadOnLostOnly(t *testing.T) {
-	now := time.Now()
-	peers := map[string]peerliveness.Record{"desk": {Device: "desk", WrittenAt: now.Add(-3 * time.Minute)}}
-	b := bd.Bead{ID: "er", Status: "in_progress", Assignee: "alice@desk", Started: now.Add(-time.Hour), Created: epoch}
-	oh, op := handoverClaim, readPeers
-	t.Cleanup(func() { handoverClaim, readPeers = oh, op })
-	readPeers = func() (map[string]peerliveness.Record, error) { return peers, nil }
-	for _, c := range []struct {
-		out        graphsync.HandoverOutcome
-		reload     bool
-		wantInLine string
-	}{
-		{graphsync.HandoverLost, true, "lost the race"},
-		{graphsync.HandoverHeld, false, "held sync.lock for 60 s"},
-		{graphsync.HandoverNoRemote, false, "no sync remote"},
-		{graphsync.HandoverFailed, false, "could not referee"},
-	} {
-		handoverClaim = func(string, bd.Bead, string) (graphsync.HandoverOutcome, error) {
-			return c.out, errors.New("boom")
-		}
-		msg := handoverRefusal(b)
-		if msg == nil || !msg.refused || msg.reload != c.reload || !strings.Contains(msg.err.Error(), c.wantInLine) {
-			t.Errorf("outcome %v: got %+v, want refused, reload %v, line containing %q", c.out, msg, c.reload, c.wantInLine)
-		}
 	}
 }

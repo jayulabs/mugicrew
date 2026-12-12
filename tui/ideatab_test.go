@@ -330,8 +330,8 @@ func TestIdeateRejectOnlyOpenUnclaimed(t *testing.T) {
 		t.Errorf("z not hinted: %s", ideaHints(o))
 	}
 	o = press(t, press(t, o, runeKey("z")), enterKey())
-	if b := graph(t).Bead("mc-1"); b.Status != "closed" || b.CloseReason != rejectDefault {
-		t.Errorf("mc-1 is %s %q, want closed: %s", b.Status, b.CloseReason, rejectDefault)
+	if b := graph(t).Bead("mc-1"); b.Status != "closed" || b.CloseReason != bd.RejectedReason {
+		t.Errorf("mc-1 is %s %q, want closed: %s", b.Status, b.CloseReason, bd.RejectedReason)
 	}
 	if b := graph(t).Bead("mc-long-22"); b.Status == "closed" {
 		t.Error("a refused reject closed mc-long-22")

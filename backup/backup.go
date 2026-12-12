@@ -44,6 +44,21 @@ func RemoteByName(beadsDir, name string) (url string, ok bool, err error) {
 	return rows[0][0], true, nil
 }
 
+// RemoteURLs is the url of every Dolt remote the graph has, whatever its name.
+func RemoteURLs(beadsDir string) ([]string, error) {
+	rows, err := Query(beadsDir, "select url from dolt_remotes")
+	if err != nil {
+		return nil, err
+	}
+	var urls []string
+	for _, r := range rows {
+		if len(r) > 0 && r[0] != "" {
+			urls = append(urls, r[0])
+		}
+	}
+	return urls, nil
+}
+
 // Unpushed is the count of commits on main the relay's pushed mark lacks, and
 // the date of the oldest (zero when count is 0). With no mark (no backup_relay
 // remote, or the tracking ref does not exist) every commit main reaches is
@@ -77,7 +92,12 @@ func Unpushed(beadsDir string) (count int, oldest time.Time, err error) {
 }
 
 // pushCall is the server's credential-free push of main to the relay's bare store.
-func pushCall() string {
+// force is only for the first push after the relay was seeded from the sync database, which
+// moves the relay's main back from another Device's unpulled commits onto live main.
+func pushCall(force bool) string {
+	if force {
+		return "CALL DOLT_PUSH('--force', " + Quote(RelayRemote) + ", " + Quote(Branch) + ")"
+	}
 	return "CALL DOLT_PUSH(" + Quote(RelayRemote) + ", " + Quote(Branch) + ")"
 }
 

@@ -85,6 +85,9 @@ Spec it waits for. Carry copies that edge onto the Checkpoint when it is cut:
     mugicrew errand new --drafted-by %[1]s --after %[1]s \
       --title "..." --description "<its ## Steps body>"
 
+Never pass `--on`: no Checkpoint exists yet, so an Errand is bound only by an `on: checkpoint`
+line on the Spec's `## Errands` entry, which slicing resolves.
+
 %[3]s
 
 ## Integrate before handing off

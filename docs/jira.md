@@ -56,7 +56,7 @@ key. The entry shows only when `[jira] site` is set.
 Triage never charts or fast-lanes a Jira Signal. If the item is worth doing,
 triage turns it into an Initiative that takes the Signal's title and its
 `jira-PROJ-123` ref; REJECT and DUPLICATE still apply. What follows is in
-[Organizing with Initiatives](../site/learn/organizing-with-initiatives.mdx).
+[Initiatives](../site/learn/going-further/initiatives.mdx).
 
 Filing the same item again keeps lineage instead of a second effort: the new
 Signal is superseded onto the live bead that already carries `jira-PROJ-123`,

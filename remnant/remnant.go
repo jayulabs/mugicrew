@@ -259,6 +259,21 @@ func holdAfterBuildErrands(rem bd.Bead, blockerID string) error {
 	return nil
 }
 
+// rebindBoundErrands re-points every open Errand bound to the stranded Checkpoint at the
+// respin Checkpoint, so it validates the re-spun work. Idempotent; closed ones are left.
+func rebindBoundErrands(landedID, respinID string) error {
+	es, err := bd.OpenBoundErrands(landedID)
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if err := bd.Rebind(e.ID, respinID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // refuseRespin refuses an exit other than respin while the Remnant holds a respin
 // Draft a crashed respin left: the exit would close the Remnant and strand the Draft,
 // which respin can no longer reach. Run before take, so a refusal sweeps nothing.

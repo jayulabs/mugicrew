@@ -2,7 +2,8 @@ name: publish
 
 on:
   push:
-    # no paths filter: a site-only push must run the full suite too, or its required
+    # no paths filter: a site-only push (only site/** and the
+    # rendered docs install, configuration, gitlab, jira and GLOSSARY.md) must run the full suite too, or its required
     # checks stay pending and the push to main is refused (the Workspace's root ADRs on
     # lineage site-only publish and on relaying a refused main push decide this)
     branches: [main, candidate]

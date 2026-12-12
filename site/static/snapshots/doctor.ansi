@@ -1,0 +1,30 @@
+[32mok[39m  old-form specs: no open Spec uses ## Tasks or task: <id>
+[32mok[39m  agent profiles: none declared (read .git/mugicrew/config.toml, .git/agent-profiles.toml, .mugicrew/config.toml, agen
+t-profiles.toml)
+[32mok[39m  md renderer: built-in (mugicrew doc-pane)
+[32mok[39m  browser: browser-open on PATH
+
+[1mTo fix[0m
+
+[1m1.[0m [33mwarn[39m [1mbinary[0m
+   Expected: the running mugicrew is the first one on PATH.
+   Manual — do it yourself:
+     • the first mugicrew on PATH is /home/tester/.npm-global/bin/mugicrew, a
+       different file
+     • put the running binary first on PATH, or remove the other
+
+[1m2.[0m [33mwarn[39m [1moff-machine backup[0m
+   Expected: the Bead Graph has a Dolt remote named backup.
+   Manual — do it yourself:
+     • follow install.md's Backup section to add the "backup" remote
+   [2mMore: docs/install.md#backup[0m
+
+[1m3.[0m [33mwarn[39m [1mworkspace setup[0m
+   Expected: the shared config sets land_strategy and [initiatives] required.
+   Manual — do it yourself:
+     • run mugicrew init workspace
+     • until then the Workspace runs on defaults
+   [2mMore: docs/install.md#first-human-in-a-workspace[0m
+
+[33m3 warn[39m, 21 ok
+$

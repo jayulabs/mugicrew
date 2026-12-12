@@ -1,0 +1,29 @@
+
+  ❓ [1mQ3: Override.[0m Can the path be overridden?
+  - (a) No override in this Spec.
+  - (b) An env var, e.g. [38;2;177;185;249mTODO_FILE=/path/to/file.json[39m.
+  - (c) A flag, e.g. [38;2;177;185;249mtodo --file path[39m.
+
+  Note: with no override, tests or manual experiments that shouldn't touch your real list would set [38;2;177;185;249mXDG_DATA_HOME[39m to a
+  temp dir. That works without any extra feature.
+
+  ➡️ (a) no override. [38;2;177;185;249mXDG_DATA_HOME[39m already gives an escape hatch.
+
+  ---
+
+  ❓ [1mQ4: When it's written.[0m When does the list hit disk?
+  - (a) After every change (add, toggle, delete), so nothing is lost if the terminal is killed.
+  - (b) Only on clean quit. It's simpler, but a crash or a closed terminal window loses the whole session.
+
+  ➡️ (a) after every change. A tiny file makes it free.
+
+  ---
+
+  ❓ [1mQ5: Atomic write.[0m How is each save written?
+  -
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

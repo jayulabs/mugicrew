@@ -1,0 +1,29 @@
+
+  ➡️ They stay in the list, shown as done, until you delete them one by one. No bulk clear or archive in this Spec. How
+  they [3mlook[0m is layout fog for Nami.
+
+  ---
+
+  ❓ [1mQ3[0m - [1mWho uses it and on what[0m: Is this just for you on one machine (Linux), with no syncing between machines and no
+  concurrent use from two terminals?
+
+  ➡️ Single user, one machine, Linux first, no sync, and nothing guards against two instances running at once.
+
+  ---
+
+  ❓ [1mQ4[0m - [1mWhether it's worth doing, and priority[0m: Is this worth building now, and how urgent is it? P0 is critical and
+  P4 is backlog.
+
+  ➡️ Worth doing, at [1mP2[0m: it's the repo's whole purpose, but nothing is waiting on it.
+
+  ---
+
+  ❓ [1mQ5[0m - [1mWho decides the three open questions[0m: Storage format and location, list component versus drawing the list
+  yourself, and screen layout. Should Nami map these in the Chart, or do you already have answers for any of them?
+
+
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-wp4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)[0m
+

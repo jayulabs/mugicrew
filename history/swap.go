@@ -211,6 +211,42 @@ func swapLive(beadsDir, mugicrewDir string, rl backup.Relay, depth int, idle fun
 		se := &swapError{step: step, err: cause}
 		bdRun(beadsDir, "dolt", "stop") // a no-op when the failure was before the start
 		if moved {
+			// under bd's start mutex, so no bd call can autostart a server on the re-cut while it
+			// is deleted; a mutex still held from before our start is kept
+			var held []int
+			for try := 0; try < rollbackHolderTries; try++ {
+				if unlock == nil {
+					u, e := holdStart(beadsDir)
+					if e != nil {
+						se.err = fmt.Errorf("%w (and the rollback failed: %v)", cause, e)
+						se.setAside = aside
+						return se
+					}
+					unlock = u
+				}
+				pids, e := storeHolders(live)
+				if errors.Is(e, bdserver.ErrUnsupported) { // no holder known
+					held = nil
+					break
+				}
+				if e != nil {
+					se.err = fmt.Errorf("%w (and the rollback failed: check the live store for a server: %v)", cause, e)
+					se.setAside = aside
+					return se
+				}
+				if held = pids; len(held) == 0 {
+					break
+				}
+				if try < rollbackHolderTries-1 { // a server autostarted between the stop and the lock
+					release()
+					bdRun(beadsDir, "dolt", "stop")
+				}
+			}
+			if len(held) > 0 {
+				se.err = fmt.Errorf("%w (and the rollback failed: a server (pid %v) held the live store)", cause, held)
+				se.setAside = aside
+				return se
+			}
 			if e := os.RemoveAll(live); e != nil {
 				se.err = fmt.Errorf("%w (and the rollback failed: %v)", cause, e)
 				se.setAside = aside
@@ -226,6 +262,19 @@ func swapLive(beadsDir, mugicrewDir string, rl backup.Relay, depth int, idle fun
 		release()
 		if _, e := bdRun(beadsDir, "dolt", "start"); e != nil {
 			se.err = fmt.Errorf("%w (and the server did not restart: %v)", cause, e)
+			return se
+		}
+		if e := servesLive(live); e != nil { // one more stop and start
+			bdRun(beadsDir, "dolt", "stop")
+			_, e2 := bdRun(beadsDir, "dolt", "start")
+			if e2 == nil {
+				e = servesLive(live)
+			} else {
+				e = e2
+			}
+			if e != nil {
+				se.err = fmt.Errorf("%w (and the server did not restart on the restored store: %v)", cause, e)
+			}
 		}
 		return se
 	}
@@ -283,6 +332,24 @@ func swapLive(beadsDir, mugicrewDir string, rl backup.Relay, depth int, idle fun
 	if err := os.RemoveAll(asideDir(beadsDir)); err != nil {
 		// the new store is proven and serving: only the disk is not yet reclaimed
 		return &swapError{step: StepCommit, err: err}
+	}
+	return nil
+}
+
+// rollbackHolderTries is how many times the rollback checks the live store for a server.
+const rollbackHolderTries = 3
+
+// servesLive is nil when a server holds the store at live, or when the OS cannot tell.
+func servesLive(live string) error {
+	pids, err := storeHolders(live)
+	if errors.Is(err, bdserver.ErrUnsupported) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(pids) == 0 {
+		return errors.New("no server holds the live store")
 	}
 	return nil
 }

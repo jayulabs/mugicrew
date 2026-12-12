@@ -313,3 +313,78 @@ func TestRaiseFromErrandForeignDeviceStamp(t *testing.T) {
 		})
 	}
 }
+
+// boundErrand is openErrand bound to boundID, a Checkpoint distinct from the held hostID.
+const boundID = "ws-bound"
+
+func bindRaiseGraph(t *testing.T, cp bd.Bead) *raiseGraph {
+	t.Helper()
+	e := openErrand
+	e.Labels = []string{"checkpoint:" + boundID}
+	g := stubRaiseSeams(t, e)
+	cp.ID = boundID
+	cp.Kind = contract.KindCheckpoint
+	g.seed(cp)
+	g.seed(bd.Bead{ID: "ws-spec-of-bound", Kind: contract.KindSpec, Status: "closed"})
+	g.f.Mutate(boundID, func(b *bd.Bead) { b.CausedBy = "ws-spec-of-bound" })
+	return g
+}
+
+func TestProbeRaiseBoundWinsOverHeld(t *testing.T) {
+	bindRaiseGraph(t, bd.Bead{Status: "in_progress"})
+	var out strings.Builder
+	if err := ProbeRaise(openErrand.ID, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{boundID, "ws-spec-of-bound", "checkpoint/" + boundID} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output %q lacks %q", out.String(), want)
+		}
+	}
+	if strings.Contains(out.String(), hostID+"\n") {
+		t.Errorf("output %q names the held Checkpoint", out.String())
+	}
+}
+
+func TestProbeRaiseBoundToClosedFallsBackToHeld(t *testing.T) {
+	bindRaiseGraph(t, bd.Bead{Status: "closed"})
+	var out strings.Builder
+	if err := ProbeRaise(openErrand.ID, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "checkpoint: "+hostID+"\n") {
+		t.Errorf("output %q does not name the held Checkpoint", out.String())
+	}
+}
+
+func TestProbeRaiseBoundToLandedFallsBackToHeld(t *testing.T) {
+	bindRaiseGraph(t, bd.Bead{Status: "in_progress"})
+	swap(t, &repoLanded, func(_ git.Repo, tr string) (string, error) {
+		if tr == "Checkpoint: "+boundID {
+			return "landedsha", nil
+		}
+		return "", git.ErrNotLanded
+	})
+	var out strings.Builder
+	if err := ProbeRaise(openErrand.ID, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "checkpoint: "+hostID+"\n") {
+		t.Errorf("output %q does not name the held Checkpoint", out.String())
+	}
+}
+
+func TestProbeRaiseBoundRefusals(t *testing.T) {
+	g := bindRaiseGraph(t, bd.Bead{Status: "in_progress"})
+	g.f.Mutate(boundID, func(b *bd.Bead) { b.CausedBy = "" })
+	err := ProbeRaise(openErrand.ID, &strings.Builder{})
+	if err == nil || !strings.Contains(err.Error(), "no Spec") || !strings.Contains(err.Error(), boundID) {
+		t.Errorf("no-Spec: err = %v", err)
+	}
+	g = bindRaiseGraph(t, bd.Bead{Status: "in_progress"})
+	g.seed(bd.Bead{ID: "ws-bl", Kind: contract.KindLanding, Status: "open", Parent: boundID})
+	err = ProbeRaise(openErrand.ID, &strings.Builder{})
+	if err == nil || !strings.Contains(err.Error(), "landing") || !strings.Contains(err.Error(), boundID) {
+		t.Errorf("landing: err = %v", err)
+	}
+}

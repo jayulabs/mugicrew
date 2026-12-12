@@ -1,0 +1,29 @@
+      prompt.
+
+  [1mEvidence[0m
+
+  - Pinned SHA: [38;2;177;185;249m147b461a41e16a8a6550e0f5d5e5ab41b285a6e9[39m, which is the
+    tip of [38;2;177;185;249mchart/todo-5ys[39m.
+  - Survey: [1mTerminal to-do list that persists between runs[0m: closed
+    after seeding the defog beads.
+  - Grilling: [1mHow and where to-dos are saved[0m: answered by the human.
+  - Research: [1mWhether Bubble Tea's list component fits the to-do list[0m:
+    verdict backed by the v2.2.2 source and a probe program.
+  - Prototype: [1mScreen layout the human can see and pick from[0m: the human
+    ran three variants and picked A. The throwaway is kept on
+    [38;2;177;185;249mrefs/mugicrew/prototypes/todo-5ys[39m and does not land.
+  - Grilling: [1mWhat the screen does when a save fails mid-session[0m:
+    answered by the human.
+
+  [1mMerge Danger[0m
+
+  - [1mDoor: two-way.[0m Only docs land, and no code depends on them yet.
+    Each ADR can be superseded by a later one. ADR 0001
+    (todos-saved-as-versioned-json…) only becomes expensive to reverse
+    after the app ships and real [38;2;177;185;249mtodos.json[39m files exist. That cost
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

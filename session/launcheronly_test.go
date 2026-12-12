@@ -150,3 +150,75 @@ func TestRealTmuxServerDropsLauncherOnlyEnv(t *testing.T) {
 		t.Errorf("pane environment carries: %s", strings.Fields(string(b)))
 	}
 }
+
+// The handoff drops the launcher's CLAUDE* variables outside claudeenv's keep-list
+// on every writer (start and resume share the base form; the TUI pane has its
+// own), keeps a kept name and a non-CLAUDE name, and a profile entry naming a
+// dropped or a kept variable comes last and so wins. TMUX stays absent and
+// MUGICREW_* is untouched.
+func TestHandoffScrubsLauncherClaudeEnv(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sid")
+	t.Setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg")
+	t.Setenv("PLAIN_VAR", "p")
+	t.Setenv("MUGICREW_X", "m")
+	t.Setenv("TMUX", "/tmp/t,1,0")
+	profile := map[string]string{"CLAUDE_CODE_SESSION_ID": "prof", "CLAUDE_CONFIG_DIR": "/prof"}
+	for name, write := range map[string]func() (string, error){
+		"base": func() (string, error) { return writeEnvFile(profile) },
+		"tui":  func() (string, error) { return writeEnvFileWithout(profile, NestedEnv) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, err := write()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := os.ReadFile(path)
+			last := map[string]int{}
+			count := map[string]int{}
+			entries := strings.Split(string(b), "\x00")
+			for i, kv := range entries {
+				k, _, _ := strings.Cut(kv, "=")
+				last[k] = i
+				count[k]++
+			}
+			for _, k := range []string{"CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "TMUX"} {
+				if count[k] != 0 {
+					t.Errorf("handoff carries %s", k)
+				}
+			}
+			m := handoffEnv(t, path)
+			if m["CLAUDE_CODE_SESSION_ID"] != "prof" || m["CLAUDE_CONFIG_DIR"] != "/prof" {
+				t.Error("profile entries did not win")
+			}
+			for _, k := range []string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"} {
+				if last[k] < len(entries)-2 {
+					t.Errorf("%s: last at %d of %d; want it among the profile's trailing entries", k, last[k], len(entries))
+				}
+			}
+			if m["PLAIN_VAR"] != "p" || m["MUGICREW_X"] != "m" {
+				t.Error("handoff lost a non-CLAUDE variable")
+			}
+		})
+	}
+}
+
+// Without a profile, a kept CLAUDE* name passes through unchanged.
+func TestHandoffKeepsKeptClaudeEnv(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sid")
+	path, err := writeEnvFile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := handoffEnv(t, path)
+	if m["CLAUDE_CONFIG_DIR"] != "/cfg" {
+		t.Error("handoff lost CLAUDE_CONFIG_DIR")
+	}
+	if _, ok := m["CLAUDE_CODE_SESSION_ID"]; ok {
+		t.Error("handoff carries CLAUDE_CODE_SESSION_ID")
+	}
+}

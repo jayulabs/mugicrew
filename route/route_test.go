@@ -52,6 +52,21 @@ func TestRouteCoversEveryKindInTable(t *testing.T) {
 			want: Destination{Placement: Worktree, Branch: "effort/ws-proto", Ref: "refs/mugicrew/prototypes/ws-chart", Container: "chart/ws-chart"},
 		},
 		{
+			name: "unbound errand → repo root",
+			bead: bd.Bead{ID: "ws-er", Kind: contract.KindErrand},
+			want: Destination{Placement: RepoRoot},
+		},
+		{
+			name: "errand with ordering but no checkpoint: label → repo root",
+			bead: bd.Bead{ID: "ws-er", Kind: contract.KindErrand, Parent: "ws-init", Labels: []string{"order:before-land"}},
+			want: Destination{Placement: RepoRoot},
+		},
+		{
+			name: "bound errand → detached at its Checkpoint's branch, no container, a reader of it",
+			bead: bd.Bead{ID: "ws-er", Kind: contract.KindErrand, Labels: []string{"checkpoint:ws-cp"}},
+			want: Destination{Placement: Detached, Branch: "checkpoint/ws-cp", Reads: true},
+		},
+		{
 			name: "build → worktree of its own effort branch, integrating onto its PARENT checkpoint",
 			bead: bd.Bead{ID: "ws-build", Kind: contract.KindBuild, Parent: "ws-cp"},
 			want: Destination{Placement: Worktree, Branch: "effort/ws-build", Container: "checkpoint/ws-cp"},

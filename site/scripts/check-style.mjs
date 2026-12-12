@@ -14,7 +14,7 @@ const CSS_LOAD = /url\(\s*["']?(?:https?:)?\/\/[^)]+\)|@import\s+["']?(?:https?:
 const NPM_PACKAGE = 'https://www.npmjs.com/package/@jayulabs/mugicrew';
 const NPM_LINK = new RegExp(`href="${NPM_PACKAGE.replace(/[./]/g, '\\$&')}"`);
 
-const LEFT_NAV = ['Learn', 'Try it'];
+const LEFT_NAV = ['Learn', 'Install'];
 
 // Labels of the navbar links before the right-hand items group, in order.
 function leftNavLabels(head) {

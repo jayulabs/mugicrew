@@ -1,0 +1,29 @@
+  ❓ [1mQ1 - Overall response to a failed save[0m: An add, toggle or delete has just happened, and the atomic save from ADR
+  0001 (todos-saved-as-versioned-json…) failed. Remember that this is the whole list, rewritten after every change.
+  Which of these does the app do?
+
+  - [1m(a) Keep and warn:[0m the change stays on screen and the app keeps running. Memory is now ahead of the file, and the
+    app shows an error.
+  - [1m(b) Roll back and warn:[0m the change is undone on screen so the screen always matches the file. The app shows an error
+    and keeps running.
+  - [1m(c) Quit:[0m the app leaves the screen, prints the path and the error to stderr, and exits non-zero. The change that
+    failed is lost. This mirrors how a bad file is handled at startup.
+
+  ➡️ I recommend [1m(a)[0m. A save failure is usually temporary (for example, the disk fills up and you free some space).
+  Because each save rewrites the whole list, the next successful save stores everything, including the change that
+  failed. Rolling back (b) throws away the text you just typed. Quitting (c) also loses it and closes the app over
+  something you may be able to fix in a moment. The cost of (a) is that the screen and the file can differ for a while,
+  so the app must make that obvious. The next round decides how.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCogitated for 17s · done 3:08 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mRest as recommended.[39m
+[49m
+[38;2;215;119;87m✽[39m [38;2;215;119;87mComposing… [39m
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

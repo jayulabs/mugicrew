@@ -1,0 +1,29 @@
+  Do you approve this Chart, so that closing its Approval lands the
+  three ADRs and the research doc on mainline?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 45s · done 3:10 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+[49m
+  [38;2;153;153;153mRan [1m1[0m[38;2;153;153;153m shell command [39m
+
+[38;2;255;255;255m●[39m I've closed the Approval for [1mTerminal to-do list that persists [0m
+  [1mbetween runs[0m as approved. That triggers the land: the land gate now
+  moves the three ADRs and the research doc from [38;2;177;185;249mchart/todo-5ys[39m onto
+  mainline as one commit. The Chart Packet is saved as the Approval's
+  description, with the [38;2;177;185;249mCommit:[39m and [38;2;177;185;249mPatch-id:[39m lines unchanged at the
+  top.
+
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ [1mThe work for this session is finished.[0m You may close this chat.
+  [38;2;177;185;249m/exit[39m or hit Ctrl+C twice to close.
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[38;2;215;119;87m✽[39m [38;2;228;144;112mTomfoolering…[38;2;215;119;87m [38;2;153;153;153m(running Stop hook · 5s · ↓[39m [38;2;153;153;153m168 tokens · thought for 2s
+)[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

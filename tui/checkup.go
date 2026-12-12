@@ -63,13 +63,3 @@ func (m Model) checkupFiled(msg checkupFiledMsg) (tea.Model, tea.Cmd) {
 	next, cmd := m.launchAs(m.gateData(), msg.ck, false)
 	return next, tea.Batch(cmd, next.(Model).load())
 }
-
-// closeCheckup drops b through the chopper closer: closed dropped, then paused:checkup
-// lifted from each related bead no other open Checkup still holds.
-func closeCheckup(b bd.Bead) error {
-	return chopper.CloseCheckup(chopper.CheckupClosing{
-		Close:   bd.Close,
-		OpenOn:  bd.OpenCheckupOn,
-		Unpause: bd.Unpause,
-	}, b, chopper.ReasonDropped)
-}

@@ -1321,3 +1321,52 @@ func TestRenameBranchMovesAnEffortBranchAndItsCutRef(t *testing.T) {
 		t.Errorf("rerun = (%v, %v), want (false, nil)", moved, err)
 	}
 }
+
+// ---- replace mode moves the cut ref (ADR 0394 §3) ----
+
+// A winning replace moves the cut ref to the stamped head it published, so the
+// branch reads integrated.
+func TestIntegrateReplaceWinMovesTheCutRef(t *testing.T) {
+	pin := replaceRepo(t)
+	mustGit(t, "update-ref", cutRefPrefix+"b1", pin)
+
+	sha, _, err := replaceB1(pin)
+	if err != nil || sha == "" {
+		t.Fatalf("IntegrateReplace = (%q, %v)", sha, err)
+	}
+	if cut := mustGit(t, "rev-parse", cutRefPrefix+"b1"); cut != sha {
+		t.Errorf("cut ref %s, want the published %s", cut, sha)
+	}
+	if tip := mustGit(t, "rev-parse", EffortBranch("b1")); tip != sha {
+		t.Errorf("effort tip %s, want %s", tip, sha)
+	}
+}
+
+// A re-run with nothing ahead moves an existing cut ref to HEAD.
+func TestIntegrateReplaceNothingAheadMovesTheCutRef(t *testing.T) {
+	pin := replaceRepo(t)
+	if sha, _, err := replaceB1(pin); err != nil || sha == "" {
+		t.Fatalf("first replace = (%q, %v)", sha, err)
+	}
+	mustGit(t, "update-ref", cutRefPrefix+"b1", pin)
+	if again, _, err := replaceB1(pin); err != nil || again != "" {
+		t.Fatalf("re-run = (%q, %v), want nothing", again, err)
+	}
+	if cut, head := mustGit(t, "rev-parse", cutRefPrefix+"b1"), mustGit(t, "rev-parse", "HEAD"); cut != head {
+		t.Errorf("cut ref %s, want effort HEAD %s", cut, head)
+	}
+}
+
+// A refused (held) replace leaves the cut ref where it was.
+func TestIntegrateReplaceRefusedLeavesTheCutRef(t *testing.T) {
+	pin := replaceRepo(t)
+	mustGit(t, "update-ref", cutRefPrefix+"b1", pin)
+	hand := filepath.Join(t.TempDir(), "hand")
+	mustGit(t, "worktree", "add", hand, integCP)
+
+	_, _, err := replaceB1(pin)
+	wantIntegrateConflict(t, err, "held")
+	if cut := mustGit(t, "rev-parse", cutRefPrefix+"b1"); cut != pin {
+		t.Errorf("cut ref moved to %s on a refusal, want %s", cut, pin)
+	}
+}

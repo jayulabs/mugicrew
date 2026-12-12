@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { check, LEARN_ROUTES } from './check-build.mjs';
 import { scan } from './denylist.mjs';
 import { checkStyle } from './check-style.mjs';
-import { checkLearn, DIAGRAMS } from './check-learn.mjs';
-import { checkTry } from './check-try.mjs';
+import { calloutErrors, checkLearn, landingErrors, stepperErrors, CALLOUT_FIGS, STEPPERS, STILL_STEPPERS, DIAGRAMS } from './check-learn.mjs';
 
+const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'recording-kit', 'snapshots.json'), 'utf8'));
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'site-'));
 const put = (d, f, s = '') => {
   fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true });
@@ -18,7 +19,7 @@ const put = (d, f, s = '') => {
 test('check flags a missing route and an extra page', () => {
   const d = tmp();
   const learn = LEARN_ROUTES.map((r) => r.replace(/\.html$/, ''));
-  for (const f of ['index', 'try', ...learn, '404']) put(d, f + '.html');
+  for (const f of ['index', ...learn, '404']) put(d, f + '.html');
   put(d, 'README.html');
   const errs = check(d);
   assert.deepEqual(errs.sort(), ['missing route page try/install.html', 'unexpected page README.html']);
@@ -38,69 +39,62 @@ test('checkStyle wants header, footer and favicon on every route and no third-pa
   const NPM = 'https://www.npmjs.com/package/@jayulabs/mugicrew';
   const link = (l) => `<a class="navbar__item navbar__link" href="/mugicrew/x">${l}</a>`;
   const nav = (left) => `<nav class="navbar"><div class="navbar__items">${left.map(link).join('')}</div><div class="navbar__items navbar__items--right"><a class="navbar__item navbar__link" href="${NPM}">npm</a></div></nav>`;
-  const page = (extra = '', left = ['Learn', 'Try it']) => `<html><head><link rel="icon" href="/mugicrew/img/compass-rose.svg">${extra}</head><body>${nav(left)}<footer class="footer"><a href="https://github.com/jayulabs/mugicrew">GitHub</a><a href="${NPM}">npm</a></footer></body></html>`;
-  for (const f of ['index', 'try', 'try/install', 'learn', 'learn/working-the-spine', 'learn/failure-modes', 'learn/bead-glossary', 'learn/cli-verbs']) put(d, f + '.html', page());
+  const page = (extra = '', left = ['Learn', 'Install']) => `<html><head><link rel="icon" href="/mugicrew/img/compass-rose.svg">${extra}</head><body>${nav(left)}<footer class="footer"><a href="https://github.com/jayulabs/mugicrew">GitHub</a><a href="${NPM}">npm</a></footer></body></html>`;
+  for (const f of ['index', 'try/install', 'learn', 'learn/tutorial/triage', 'learn/troubleshooting', 'learn/bead-glossary', 'learn/cli-verbs']) put(d, f + '.html', page());
   assert.deepEqual(checkStyle(d), []);
   put(d, 'try/install.html', page('<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces">'));
   put(d, 'assets/a.css', '@font-face{src:url(https://cdn.example.com/f.woff2)}');
-  put(d, 'try.html', '<html><head></head><body></body></html>');
+  put(d, 'learn.html', '<html><head></head><body></body></html>');
   const errs = checkStyle(d);
   assert.ok(errs.some((e) => e.startsWith('try/install.html: third-party load')));
   assert.ok(errs.some((e) => e.startsWith('assets/a.css: third-party load')));
-  assert.ok(errs.includes('try.html: no header'));
+  assert.ok(errs.includes('learn.html: no header'));
   put(d, 'index.html', page().replaceAll(NPM, 'https://www.npmjs.com/package/mugicrew'));
   const wrong = checkStyle(d);
   assert.ok(wrong.some((e) => e.startsWith('index.html: header has no link')));
   assert.ok(wrong.some((e) => e.startsWith('index.html: footer has no link')));
-  assert.ok(errs.includes('try.html: no footer'));
-  assert.ok(errs.includes('try.html: favicon is not the compass rose'));
+  assert.ok(errs.includes('learn.html: no footer'));
+  assert.ok(errs.includes('learn.html: favicon is not the compass rose'));
 });
 
-test('checkStyle wants the left header items to be exactly Learn then Try it', () => {
+test('checkStyle wants the left header items to be exactly Learn then Install', () => {
   const d = tmp();
   const NPM = 'https://www.npmjs.com/package/@jayulabs/mugicrew';
   const nav = (left) => `<nav class="navbar"><div class="navbar__items">${left.map((l) => `<a class="navbar__item navbar__link" href="/x">${l}</a>`).join('')}</div><div class="navbar__items navbar__items--right"><a class="navbar__item navbar__link" href="${NPM}">npm</a></div></nav>`;
   const page = (left) => `<html><head><link rel="icon" href="/mugicrew/img/compass-rose.svg"></head><body>${nav(left)}<footer class="footer"><a href="https://github.com/jayulabs/mugicrew">GitHub</a><a href="${NPM}">npm</a></footer></body></html>`;
-  put(d, 'try.html', page(['Learn', 'Try it']));
+  put(d, 'try/install.html', page(['Learn', 'Install']));
   assert.deepEqual(checkStyle(d), []);
-  put(d, 'try.html', page(['Workspace', 'Learn', 'Try it']));
-  assert.ok(checkStyle(d).some((e) => e.startsWith('try.html: header left items')));
-  put(d, 'try.html', page(['Try it', 'Learn']));
-  assert.ok(checkStyle(d).some((e) => e.startsWith('try.html: header left items')));
+  put(d, 'try/install.html', page(['Workspace', 'Learn', 'Install']));
+  assert.ok(checkStyle(d).some((e) => e.startsWith('try/install.html: header left items')));
+  put(d, 'try/install.html', page(['Install', 'Learn']));
+  assert.ok(checkStyle(d).some((e) => e.startsWith('try/install.html: header left items')));
+  put(d, 'try/install.html', page(['Learn', 'Try it']));
+  assert.ok(checkStyle(d).some((e) => e.startsWith('try/install.html: header left items')));
 });
 
-test('checkTry wants the commands, recording spots and Where next links in order', () => {
-  const d = tmp();
-  const gh = 'https://github.com/jayulabs/mugicrew/blob/main/';
-  const page = (links) =>
-    '<code>npm i -g @jayulabs/mugicrew</code><code>mugicrew init</code><code>mugicrew doctor</code><code>mugicrew doctor fix</code>' +
-    '<aside data-recording="install"></aside><code>mugicrew init workspace</code><aside data-recording="first-signal"></aside>' +
-    `<h2 id="where-next"></h2>${links}`;
-  const all =
-    '<a href="/mugicrew/try/install">i</a>' +
-    `<a href="${gh}README.md">r</a><a href="${gh}GLOSSARY.md">g</a>` +
-    '<a href="https://www.npmjs.com/package/@jayulabs/mugicrew">n</a>';
-  put(d, 'try.html', page(all));
-  assert.deepEqual(checkTry(d), []);
-  put(d, 'try.html', page(all.replace(/<a href="https:\/\/www[^>]*>n<\/a>/, '')));
-  assert.deepEqual(checkTry(d), ['try.html: Where next has no npm package link']);
-  put(d, 'try.html', '<code>mugicrew init</code>');
-  assert.ok(checkTry(d).includes('try.html: no install command'));
-});
+const landingHtml = ({ doors = true, cols = true } = {}) => {
+  const a = (to, c = '') => `<a ${c ? `class="${c}" ` : ''}href="/mugicrew${to}">x</a>`;
+  const route = (r) => '/' + r.replace(/\.html$/, '');
+  const group = (name, rs) => `<section class="learn-columns__col"><h3>${name}</h3><ul>${rs.map((r) => `<li>${a(route(r))}</li>`).join('')}</ul></section>`;
+  const learn = LEARN_ROUTES.filter((r) => r !== 'learn.html');
+  return (doors ? a('/learn/tutorial/set-up-to-follow-along', 'learn-door') + a('/learn/tutorial/meet-the-tui', 'learn-door') : '') +
+    (cols ? group('Tutorial', learn.filter((r) => r.startsWith('learn/tutorial/'))) + group('Going further', learn.filter((r) => r.startsWith('learn/going-further/'))) + group('Reference', learn.filter((r) => !/^learn\/(tutorial|going-further)\//.test(r))) : '');
+};
 
 test('checkLearn wants a sidebar on Learn, none on explainers, a Learn item everywhere and no ADR links', () => {
   const d = tmp();
   const nav = '<a class="navbar__item navbar__link" href="/mugicrew/learn">Learn</a>';
   const side = '<div class="theme-doc-sidebar-container x"></div>';
+  const next = '<a class="pagination-nav__link pagination-nav__link--next" href="/mugicrew/learn/tutorial/set-up-to-follow-along">x</a>';
   const page = (extra = '') => `<html><body>${nav}${extra}</body></html>`;
-  for (const f of ['index', 'try', 'try/install']) put(d, f + '.html', page());
-  put(d, 'learn.html', page(side));
+  for (const f of ['index', 'try/install']) put(d, f + '.html', page());
+  put(d, 'learn.html', page(side + next + landingHtml()));
   assert.deepEqual(checkLearn(d), []);
-  put(d, 'learn.html', page());
+  put(d, 'learn.html', page(next + landingHtml()));
   assert.deepEqual(checkLearn(d), ['learn.html: no sidebar']);
-  put(d, 'learn.html', page(side + '<a href="/mugicrew/adr/0001-x">adr</a>'));
+  put(d, 'learn.html', page(side + next + landingHtml() + '<a href="/mugicrew/adr/0001-x">adr</a>'));
   assert.ok(checkLearn(d).some((e) => e.startsWith('learn.html: links to an ADR')));
-  put(d, 'learn.html', page(side));
+  put(d, 'learn.html', page(side + next + landingHtml()));
   put(d, 'try/install.html', page(side));
   assert.deepEqual(checkLearn(d), ['try/install.html: explainer page carries the Learn sidebar']);
   put(d, 'try/install.html', '<html></html>');
@@ -116,43 +110,103 @@ test('checkGlossary wants an anchored entry per kind, no ADR citation, and a bui
   assert.deepEqual(checkGlossary('### Signal {#signal}\n', md, '<h3>'), ['built bead glossary has no anchor #signal']);
 });
 
-test('checkLearn wants each diagram under its heading with a name and caption, no lens links, and the spine link', () => {
+test('checkLearn flags SurfaceTabs markup, a TUTORIAL- link and pagination out of order', () => {
   const d = tmp();
   const nav = '<a class="navbar__item navbar__link" href="/mugicrew/learn">Learn</a>';
   const side = '<div class="theme-doc-sidebar-container x"></div>';
-  const fig = (t, cap = '<figcaption>c</figcaption>', svg = '<svg aria-labelledby="t">') => `<figure>${svg}<title id="t">${t}: x</title></svg>${cap}</figure>`;
-  const headings = {
-    'learn/basic-concepts.html': ['The spine', 'Beads, kinds and crewmates', 'Land'],
-    'learn/working-the-spine.html': ['3. Defog the Chart', '6. The Checkpoint and its Builds'],
-  };
-  const build = ({ skip, extra = {}, link = '<a href="/mugicrew/learn/basic-concepts#the-spine">Basic concepts</a>', cap, svg } = {}) => {
-    for (const [page, hs] of Object.entries(headings)) {
-      const body = hs.map((h) => {
-        const dg = DIAGRAMS.find((x) => x.page === page && x.heading === h);
-        return `<h2 class="anchor" id="x">${h}<a href="#x">#</a></h2><p>prose</p>` + (dg === skip ? '' : fig(dg.title, cap, svg));
-      }).join('');
-      put(d, page, `<html><body>${nav}${side}${body}${page.includes('spine') ? link : ''}${extra[page] ?? ''}</body></html>`);
+  const link = (kind, to) => `<a class="pagination-nav__link pagination-nav__link--${kind}" href="/mugicrew${to}">x</a>`;
+  const order = LEARN_ROUTES.filter((r) => r === 'learn.html' || /^learn\/(tutorial|going-further)\//.test(r)).map((r) => '/' + r.replace(/\.html$/, ''));
+  const stillList = JSON.parse(fs.readFileSync(new URL('../recording-kit/stills.json', import.meta.url), 'utf8')).stills;
+  const build = ({ extra = {}, pag = {}, noCallouts = false } = {}) => {
+    for (const f of ['index', 'try/install']) put(d, f + '.html', `<html><body>${nav}</body></html>`);
+    for (const r of LEARN_ROUTES) {
+      if (r === 'learn.html') extra[r] = (extra[r] ?? '') + landingHtml();
+      for (const x of DIAGRAMS) if (r === x.page) extra[r] = (extra[r] ?? '') + `<h2>${x.heading}</h2><figure><svg aria-labelledby="a"><title id="a">${x.title}</title></svg><figcaption>c</figcaption></figure>`;
+      for (const x of STEPPERS) {
+        if (r !== x.page) continue;
+        const n = manifest.figures.filter((f) => f.stepper === x.stepper).length;
+        extra[r] = (extra[r] ?? '') + `<div class="stp-stacked" data-stepper="${x.stepper}">${Array.from({ length: n }, (_, i) => `<figure class="snap"><div class="snap-frame"><div>x</div></div><figcaption><span class="stp-num">${i + 1}/${n}</span> c</figcaption></figure>`).join('')}</div>`;
+      }
+      for (const x of CALLOUT_FIGS) {
+        if (r === x.page && !noCallouts) extra[r] = (extra[r] ?? '') + manifest.figures.find((f) => f.name === x.figure).callouts.map((c) => `<span data-callout="${c.label}">c</span>`).join('');
+      }
+      for (const x of STILL_STEPPERS) {
+        if (r !== x.page) continue;
+        const n = stillList.filter((f) => f.stepper === x.stepper).length;
+        extra[r] = (extra[r] ?? '') + `<div class="stp-stacked" data-stepper="${x.stepper}">${Array.from({ length: n }, (_, i) => `<figure class="snap"><div class="snap-frame"><div>x</div></div><figcaption><span class="stp-num">${i + 1}/${n}</span> c</figcaption></figure>`).join('')}</div>`;
+      }
+      const at = order.indexOf('/' + r.replace(/\.html$/, ''));
+      const links = r in pag ? pag[r] : at < 0 ? '' : (at > 0 ? link('prev', order[at - 1]) : '') + (at < order.length - 1 ? link('next', order[at + 1]) : '');
+      put(d, r, `<html><body>${nav}${side}${extra[r] ?? ''}<nav class="pagination-nav">${links}</nav></body></html>`);
     }
+    put(d, '404.html', '<html></html>');
   };
   build();
   assert.deepEqual(checkLearn(d), []);
-  for (const dg of DIAGRAMS) {
-    build({ skip: dg });
-    assert.deepEqual(checkLearn(d), [`${dg.page}: no ${dg.title} diagram under ${dg.heading}`]);
+  build({ noCallouts: true });
+  assert.deepEqual(checkLearn(d), ['learn/tutorial/track-your-checkpoint-to-its-land.html: figure exec-landing lacks callouts Actionable, Live, Specs, Checkpoints, Initiatives, No Initiative']);
+  build({ extra: { 'learn/tutorial/triage.html': '<div role="tablist"></div>' } });
+  assert.deepEqual(checkLearn(d), ['learn/tutorial/triage.html: carries SurfaceTabs markup']);
+  build({ extra: { 'learn/cli-verbs.html': '<a href="/mugicrew/learn/tutorial/TUTORIAL-6">x</a>' } });
+  assert.deepEqual(checkLearn(d), ['learn/cli-verbs.html: links to a TUTORIAL- placeholder']);
+  build({ extra: { 'learn/tutorial/triage.html': '<p>Usopp reads what he found.</p><pre>he</pre>' } });
+  assert.deepEqual(checkLearn(d), ['learn/tutorial/triage.html: refers to a crewmate with the pronoun "he"']);
+  build({ extra: { 'learn/tutorial/triage.html': '<p>[snapshot: the Graph tab]</p>' } });
+  assert.ok(checkLearn(d).some((e) => e.startsWith('learn/tutorial/triage.html: carries an unfilled placeholder')));
+  for (const bad of ['[recording: Robin]', '[diagram: x]', '[measured time]', '[session stepper: x]']) {
+    build({ extra: { 'learn/going-further/initiatives.html': `<p>${bad}</p>` } });
+    assert.ok(checkLearn(d).some((e) => e.startsWith('learn/going-further/initiatives.html: carries an unfilled placeholder')), bad);
   }
-  build({ cap: '' });
-  assert.equal(checkLearn(d).length, 5);
-  assert.ok(checkLearn(d).every((e) => e.endsWith('diagram without caption')));
-  build({ svg: '<svg>' });
-  assert.ok(checkLearn(d).every((e) => e.endsWith('diagram without title/aria-label')));
-  build();
-  // a figure under the wrong heading does not count
-  put(d, 'learn/basic-concepts.html', `<html><body>${nav}${side}<h2>The spine</h2>${fig('Chain of succession')}<h2>Beads, kinds and crewmates</h2><h2>Land</h2></body></html>`);
-  assert.ok(checkLearn(d).includes('learn/basic-concepts.html: no Membership versus ordering diagram under Beads, kinds and crewmates'));
-  for (const l of ['workspace', 'framework', 'game']) {
-    build({ extra: { 'learn/basic-concepts.html': `<a href="/mugicrew/${l}">x</a>` } });
-    assert.deepEqual(checkLearn(d), ['learn/basic-concepts.html: links to a lens page']);
-  }
-  build({ link: '<a href="/mugicrew/framework">x</a>' });
-  assert.deepEqual(checkLearn(d), ['learn/working-the-spine.html: links to a lens page', 'learn/working-the-spine.html: no link to learn/basic-concepts#the-spine']);
+  build({ extra: { 'learn/tutorial/triage.html': '<div class="stp-stacked"><figure><figcaption><span class="stp-num">1/1</span> c</figcaption></figure></div>' } });
+  assert.ok(checkLearn(d).some((e) => e.includes('learn/tutorial/triage.html: stepper')));
+  build({ extra: { 'learn/tutorial/the-spec-and-the-checkpoint.html': '<p>[snapshot: later section]</p>' } });
+  assert.equal(checkLearn(d).length, 1);
+  build({ extra: { 'learn/tutorial/run-what-you-built.html': '<p>[snapshot: the finished app]</p>' } });
+  assert.equal(checkLearn(d).length, 1); // section 10 is filled by the reference run too
+  build({ pag: { 'learn/troubleshooting.html': link('next', '/learn/tutorial/triage') } });
+  assert.equal(checkLearn(d).length, 1);
+  assert.match(checkLearn(d)[0], /^learn\/troubleshooting\.html: pagination is /);
+  build({ pag: { 'learn/going-further/third-party-support.html': link('prev', order.at(-2)) + link('next', '/learn/troubleshooting') } });
+  assert.equal(checkLearn(d).length, 1);
+  build({ pag: { 'learn.html': '' } });
+  assert.match(checkLearn(d)[0], /^learn\.html: pagination is /);
+});
+
+test('landingErrors wants both doors and the three page columns', () => {
+  assert.deepEqual(landingErrors(landingHtml()), []);
+  assert.deepEqual(landingErrors(landingHtml({ doors: false })), ['learn.html: no Follow along door to section 0', 'learn.html: no Just read door to section 1']);
+  assert.ok(landingErrors(landingHtml({ cols: false })).includes('learn.html: 0 page columns, want 3'));
+  assert.ok(landingErrors(landingHtml().replace('<li><a href="/mugicrew/learn/troubleshooting">x</a></li>', '')).includes('learn.html: Reference column does not list /learn/troubleshooting'));
+});
+
+test('checkLearn wants each to-do diagram under its heading with title, aria-label and caption, and no [diagram: placeholder', () => {
+  const d = tmp();
+  const nav = '<a class="navbar__item navbar__link" href="/mugicrew/learn">Learn</a>';
+  const side = '<div class="theme-doc-sidebar-container x"></div>';
+  const fig = (t, cap = '<figcaption>c</figcaption>', aria = ' aria-labelledby="a"') => `<figure><svg${aria}><title id="a">${t} x</title></svg>${cap}</figure>`;
+  const put1 = (x, figure) => put(d, x.page, `<html><body>${nav}${side}<h2>${x.heading}</h2>${figure}<h2>Next</h2></body></html>`);
+  for (const x of DIAGRAMS) put1(x, fig(x.title));
+  const diag = (errs) => errs.filter((e) => /diagram|heading/.test(e));
+  assert.deepEqual(diag(checkLearn(d)), []);
+  put1(DIAGRAMS[0], fig(DIAGRAMS[0].title, ''));
+  assert.deepEqual(diag(checkLearn(d)), [`${DIAGRAMS[0].page}: ${DIAGRAMS[0].title} diagram without caption`]);
+  put1(DIAGRAMS[0], fig(DIAGRAMS[0].title, undefined, ''));
+  assert.deepEqual(diag(checkLearn(d)), [`${DIAGRAMS[0].page}: ${DIAGRAMS[0].title} diagram without title/aria-label`]);
+  put1(DIAGRAMS[0], '<p>[diagram: the spine]</p>');
+  assert.ok(checkLearn(d).some((e) => /unfilled placeholder/.test(e)));
+});
+
+test('stepperErrors wants every step as a numbered figure with a caption', () => {
+  const fig = (k, n, cap) => `<figure class="snap"><div class="snap-frame"><div>x</div></div><figcaption><span class="stp-num">${k}<!-- -->/<!-- -->${n}</span> <!-- -->${cap}</figcaption></figure>`;
+  const ok = `<div class="stp-stacked">${fig(1, 2, 'a')}${fig(2, 2, 'b')}</div>`;
+  assert.deepEqual(stepperErrors(ok, 'p.html'), []);
+  assert.deepEqual(stepperErrors(`<div class="stp-stacked">${fig(1, 2, 'a')}${fig(1, 2, 'b')}</div>`, 'p.html'), ['p.html: stepper step 2 is not numbered 2/2']);
+  assert.deepEqual(stepperErrors(`<div class="stp-stacked">${fig(1, 2, 'a')}${fig(2, 2, '').replace('</span> ', '</span>')}</div>`, 'p.html'), ['p.html: stepper step 2 has no caption']);
+});
+
+test('calloutErrors wants every callout of an annotated figure in the built page', () => {
+  const co = [{ row: 4, label: 'Actionable' }, { row: 7, label: 'Live' }];
+  const html = '<span data-callout="Actionable">a</span><span data-callout="Live">b</span>';
+  assert.deepEqual(calloutErrors(html, 'p.html', 'f', co), []);
+  assert.deepEqual(calloutErrors('<span data-callout="Live">', 'p.html', 'f', co), ['p.html: figure f lacks callouts Actionable']);
 });

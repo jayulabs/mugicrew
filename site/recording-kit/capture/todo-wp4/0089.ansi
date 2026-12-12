@@ -1,0 +1,29 @@
+  ---
+
+  ❓ [1mQ4[0m - [1mWhether it's worth doing, and priority[0m: Is this worth building now, and how urgent is it? P0 is critical and
+  P4 is backlog.
+
+  ➡️ Worth doing, at [1mP2[0m: it's the repo's whole purpose, but nothing is waiting on it.
+
+  ---
+
+  ❓ [1mQ5[0m - [1mWho decides the three open questions[0m: Storage format and location, list component versus drawing the list
+  yourself, and screen layout. Should Nami map these in the Chart, or do you already have answers for any of them?
+
+  ➡️ Leave all three to Nami's charting. They are the Chart's fog, and storage likely gets an ADR.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mSautéed for 16s · done 2:59 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mAgree with all four, accept it and chart it at P2[39m
+
+[38;2;153;153;153m[49m●[39m Spawning the Chart and finding it
+[38;2;153;153;153m  ⎿  $ mugicrew reconcile todo-wp4 && bd dep list todo-wp4 --direction=up -t caused-by --json[39m
+
+[38;2;215;119;87m·[39m [38;2;223;134;102mZigzagging…[38;2;215;119;87m [38;2;153;153;153m(3s · ↓[39m [38;2;153;153;153m187 tokens · thought for 1s)[39m
+
+
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-wp4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)[0m
+

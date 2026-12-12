@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { checkHero, VERB_HEADINGS, DISCLOSURE } from './check-hero.mjs';
+import { checkHero, ONE_LINER_HEADINGS, VERB_HEADINGS, DISCLOSURE } from './check-hero.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'site-'));
 const put = (d, f, s = '') => {
@@ -15,15 +15,25 @@ const GOOD_VIDEO_ATTRS = 'autoplay loop muted playsinline poster="/mugicrew/reco
 const MP4 = '/mugicrew/recordings/hero-loop.mp4';
 const video = (attrs = GOOD_VIDEO_ATTRS, src = MP4) =>
   `<div data-recording="hero-loop"><video ${attrs}><source src="${src}" type="video/mp4"></video></div>`;
-const INSTALL = '<code>npm i -g @jayulabs/mugicrew</code>';
-const LINKS = '<a href="/mugicrew/try/install">Full install guide</a><a href="/mugicrew/try">Try it</a>';
-const LEARN = '<a href="/mugicrew/learn"><span>First time with mugicrew?</span><strong>Start learning</strong></a>';
-const verbs = (headings = VERB_HEADINGS) => headings.map((h) => `<section><h2>${h}</h2></section>`).join('');
+const DESCRIPTION = '<p>mugicrew helps you build in your repository with a well-defined process.</p>';
+const OPEN_SOURCE = '<p>Free and open-source forever.</p>';
+const LEARN = '<a href="/mugicrew/learn">Start learning &rarr;</a>';
+const INSTALL_LINK = '<a href="/mugicrew/try/install">or install it now &rarr;</a>';
+const CTAS = `<div>${LEARN}${INSTALL_LINK}</div>`;
+const strip = (headings = ONE_LINER_HEADINGS) =>
+  `<ul>${headings.map((h) => `<li><strong>${h}</strong><span>x</span></li>`).join('')}</ul>`;
 const DISCLOSURE_LINE = `<p>${DISCLOSURE}</p>`;
 
 // One hero page; each part can be swapped to build a broken variant.
-const page = ({ hero = INSTALL + LINKS, recording = video(), learn = LEARN, sections = verbs() + DISCLOSURE_LINE, extra = '' } = {}) =>
-  `<nav><a href="/mugicrew/workspace">Workspace</a></nav><div class="main-wrapper"><main><p id="what-it-is">Build</p><p>Free and open-source forever.</p>${hero}${recording}${learn}${sections}${extra}</main></div><footer><a href="/mugicrew/game">Game</a></footer>`;
+const page = ({
+  description = DESCRIPTION,
+  openSource = OPEN_SOURCE,
+  ctas = CTAS,
+  recording = video(),
+  oneLiners = strip(),
+  extra = '',
+} = {}) =>
+  `<nav><a href="/mugicrew/workspace">Workspace</a><a href="/mugicrew/try/install">Install</a></nav><div class="main-wrapper"><main><h1>mugicrew</h1><p id="what-it-is">Build</p>${description}${openSource}${ctas}${recording}${oneLiners}${extra}</main></div><footer><a href="/mugicrew/game">Game</a></footer>`;
 
 function site(html, { built = true } = {}) {
   const d = tmp();
@@ -61,17 +71,30 @@ test('checkHero wants a main landmark around the page body', () => {
 });
 
 test('checkHero fails on a missing or misplaced Learn link', () => {
-  assert.ok(checkHero(site(page({ learn: '' }))).includes('index.html: no Learn band link'));
-  const afterRecording = page({ recording: '', learn: LEARN + video() });
-  assert.ok(checkHero(site(afterRecording)).includes('index.html: Learn band link is out of order'));
+  assert.ok(checkHero(site(page({ ctas: INSTALL_LINK }))).includes('index.html: no link to Start learning'));
+  const afterRecording = page({ ctas: '', recording: video() + CTAS });
+  assert.ok(checkHero(site(afterRecording)).includes('index.html: recording spot is out of order'));
 });
 
-test('checkHero wants the hero parts, the verb headings and the disclosure in order', () => {
-  assert.ok(checkHero(site(page({ hero: LINKS + INSTALL }))).some((e) => e.includes('out of order')));
-  assert.ok(checkHero(site('<p id="what-it-is"></p>')).includes('index.html: no install line'));
-  const reversed = page({ sections: verbs([...VERB_HEADINGS].reverse()) + DISCLOSURE_LINE });
+test('checkHero wants the hero parts and the five one-liners in order', () => {
+  assert.ok(checkHero(site(page({ ctas: INSTALL_LINK + LEARN }))).some((e) => e.includes('out of order')));
+  assert.ok(checkHero(site(page({ description: '' }))).includes('index.html: no short description'));
+  assert.ok(checkHero(site(page({ openSource: '' }))).includes('index.html: no open-source line'));
+  assert.ok(checkHero(site(page({ ctas: LEARN }))).includes('index.html: no link to the full install guide'));
+  assert.ok(checkHero(site(page({ oneLiners: strip(ONE_LINER_HEADINGS.slice(1)) }))).some((e) => e.startsWith('index.html: no one-liner')));
+  const reversed = page({ oneLiners: strip([...ONE_LINER_HEADINGS].reverse()) });
   assert.ok(checkHero(site(reversed)).some((e) => e.includes('is out of order')));
-  assert.ok(checkHero(site(page({ sections: verbs() }))).includes('index.html: no AI content disclosure line'));
-  const disclosureFirst = page({ sections: DISCLOSURE_LINE + verbs() });
-  assert.ok(checkHero(site(disclosureFirst)).some((e) => e.includes('AI content disclosure line is out of order')));
+  assert.ok(checkHero(site('<p id="what-it-is"></p>')).includes('index.html: no short description'));
+});
+
+test('checkHero fails when a retired element comes back', () => {
+  const install = checkHero(site(page({ extra: '<code>npm i -g @jayulabs/mugicrew</code>' })));
+  assert.ok(install.includes('index.html: install line is back'));
+  const tryLink = checkHero(site(page({ extra: '<a href="/mugicrew/try">Try it &rarr;</a>' })));
+  assert.ok(tryLink.includes('index.html: link to /try is back'));
+  assert.ok(checkHero(site(page({ extra: DISCLOSURE_LINE }))).includes('index.html: AI content disclosure line is back'));
+  for (const h of VERB_HEADINGS) {
+    assert.ok(checkHero(site(page({ extra: `<h2>${h}</h2>` }))).includes(`index.html: verb heading "${h}" is back`));
+  }
+  assert.deepEqual(checkHero(site(page())), []); // /try/install alone is fine, and the navbar's Install is outside the body
 });

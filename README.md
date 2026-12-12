@@ -42,6 +42,10 @@ shared `.mugicrew/config.toml`; see
 - [Developing mugicrew](docs/development.md): build and test
 - [Releasing](docs/release.md): cutting an npm release
 
+## Reporting a problem
+
+`mugicrew report search <terms>` lists the jayulabs/mugicrew issues, open and closed, that match, so you can add a thumbs-up or a comment instead of filing a duplicate. `mugicrew report file <draft.md>` reads a draft (`kind: bug|feature`, `title:`, then one `## <field id>` section per form field), appends your mugicrew, bd and Claude Code versions, platform, install method and failing `mugicrew doctor` rows, scans it for secrets, home paths, git emails, remote hosts and bead IDs, and opens GitHub's issue form prefilled with it. You read the form and press Submit; mugicrew never posts, holds no GitHub login and writes nothing to your Bead Graph. A scan hit blocks the URL until you edit the draft or pass `--allow <rule>` for that rule. In a HITL session, ask your crewmate to file a report for you.
+
 ## Contributing
 
 `mugicrew` does not accept external pull requests, but is open to feature requests and bug reports. Power users are also encouraged to fork `mugicrew` and customize it to suit their own needs (you can even use `mugicrew` to modify itself to great effect).

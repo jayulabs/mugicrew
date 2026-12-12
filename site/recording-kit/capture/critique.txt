@@ -1,0 +1,1 @@
+Add input silently drops pasted text

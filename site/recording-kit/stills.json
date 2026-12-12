@@ -1,0 +1,185 @@
+{
+  "app": { "name": "todo-app", "file": "todo-app.ansi" },
+  "stills": [
+    {
+      "name": "triage-question",
+      "session": "todo-wp4",
+      "frame": 73,
+      "file": "session-triage-question.ansi",
+      "stepper": "triage-stepper",
+      "step": 1,
+      "label": "Luffy's question",
+      "caption": "Luffy asks what the Signal is about."
+    },
+    {
+      "name": "triage-answer",
+      "session": "todo-wp4",
+      "frame": 76,
+      "file": "session-triage-answer.ansi",
+      "stepper": "triage-stepper",
+      "step": 2,
+      "label": "Your answer",
+      "caption": "You answer in your own words."
+    },
+    {
+      "name": "triage-accept",
+      "session": "todo-wp4",
+      "frame": 155,
+      "file": "session-triage-accept.ansi",
+      "stepper": "triage-stepper",
+      "step": 3,
+      "label": "Accept",
+      "caption": "Luffy proposes Accept, with the Destination."
+    },
+    {
+      "name": "survey-question",
+      "session": "todo-5ys_1",
+      "frame": 101,
+      "file": "session-survey-question.ansi",
+      "stepper": "survey",
+      "step": 1,
+      "label": "Nami's question",
+      "caption": "Nami asks the first question of the Survey."
+    },
+    {
+      "name": "survey-answer",
+      "session": "todo-5ys_1",
+      "frame": 104,
+      "file": "session-survey-answer.ansi",
+      "stepper": "survey",
+      "step": 2,
+      "label": "Your answer",
+      "caption": "You answer."
+    },
+    {
+      "name": "survey-readback",
+      "session": "todo-5ys_1",
+      "frame": 278,
+      "file": "session-survey-readback.ansi",
+      "stepper": "survey",
+      "step": 3,
+      "label": "Read back",
+      "caption": "The three defog beads, read back."
+    },
+    {
+      "name": "grilling-question",
+      "session": "todo-5ys_2",
+      "frame": 86,
+      "file": "session-grilling-question.ansi",
+      "stepper": "grilling-session",
+      "step": 1,
+      "label": "Nami's question",
+      "caption": "Nami asks where the to-dos are stored."
+    },
+    {
+      "name": "grilling-answer",
+      "session": "todo-5ys_2",
+      "frame": 89,
+      "file": "session-grilling-answer.ansi",
+      "stepper": "grilling-session",
+      "step": 2,
+      "label": "Your answer",
+      "caption": "You answer."
+    },
+    {
+      "name": "grilling-decision",
+      "session": "todo-5ys_2",
+      "frame": 171,
+      "file": "session-grilling-decision.ansi",
+      "stepper": "grilling-session",
+      "step": 3,
+      "label": "The decision",
+      "caption": "The decision, written down."
+    },
+    {
+      "name": "prototype-layouts",
+      "session": "todo-5ys_4",
+      "frame": 653,
+      "file": "session-prototype-layouts.ansi",
+      "stepper": "prototype",
+      "step": 1,
+      "label": "Two layouts",
+      "caption": "Sanji shows two layouts."
+    },
+    {
+      "name": "prototype-pick",
+      "session": "todo-5ys_4",
+      "frame": 657,
+      "file": "session-prototype-pick.ansi",
+      "stepper": "prototype",
+      "step": 2,
+      "label": "Your pick",
+      "caption": "You pick one."
+    },
+    {
+      "name": "prototype-verdict",
+      "session": "todo-5ys_4",
+      "frame": 891,
+      "file": "session-prototype-verdict.ansi",
+      "stepper": "prototype",
+      "step": 3,
+      "label": "The verdict",
+      "caption": "The verdict."
+    },
+    {
+      "name": "chart-approval-packet",
+      "session": "todo-5ys_6",
+      "frame": 204,
+      "file": "session-chart-approval-packet.ansi",
+      "stepper": "chart-approval",
+      "step": 1,
+      "label": "The Packet",
+      "caption": "Luffy presents the Chart Packet."
+    },
+    {
+      "name": "chart-approval-reply",
+      "session": "todo-5ys_6",
+      "frame": 207,
+      "file": "session-chart-approval-reply.ansi",
+      "stepper": "chart-approval",
+      "step": 2,
+      "label": "Your question",
+      "caption": "You ask a question about it."
+    },
+    {
+      "name": "chart-approval-approved",
+      "session": "todo-5ys_6",
+      "frame": 225,
+      "file": "session-chart-approval-approved.ansi",
+      "stepper": "chart-approval",
+      "step": 3,
+      "label": "Approved",
+      "caption": "Approved."
+    },
+    {
+      "name": "checkpoint-approval-packet",
+      "session": "todo-3bg_10",
+      "frame": 230,
+      "file": "session-checkpoint-approval-packet.ansi",
+      "stepper": "checkpoint-approval",
+      "step": 1,
+      "label": "The Packet",
+      "caption": "Luffy presents the Packet."
+    },
+    {
+      "name": "checkpoint-approval-reply",
+      "session": "todo-3bg_10",
+      "frame": 233,
+      "file": "session-checkpoint-approval-reply.ansi",
+      "stepper": "checkpoint-approval",
+      "step": 2,
+      "label": "Your question",
+      "caption": "You ask a question about it; Luffy answers and offers the approve action."
+    },
+    {
+      "name": "checkpoint-approval-approved",
+      "session": "todo-3bg_10",
+      "frame": 250,
+      "file": "session-checkpoint-approval-approved.ansi",
+      "stepper": "checkpoint-approval",
+      "step": 3,
+      "label": "Approved",
+      "caption": "Approved."
+    }
+  ]
+}

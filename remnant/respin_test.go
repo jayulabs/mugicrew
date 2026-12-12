@@ -694,3 +694,31 @@ func TestRespinBlocksAnAfterBuildErrandByTheRespin(t *testing.T) {
 		t.Errorf("re-run: e2 blocked by %v", got)
 	}
 }
+
+// A respin re-binds each open Errand bound to the stranded Checkpoint, ordered or not; a
+// closed one is untouched and a re-run leaves one checkpoint: label.
+func TestRespinRebindsBoundErrands(t *testing.T) {
+	g := respinGraph(t, remnantBody+"\n"+bd.FormatAfterBuildErrand("e2", "Walk it"))
+	g.Seed(bd.Bead{ID: "e2", Kind: contract.KindErrand, Title: "Walk it", Status: "open", Labels: []string{"checkpoint:cp"}})
+	g.Seed(bd.Bead{ID: "e3", Kind: contract.KindErrand, Title: "Free", Status: "open", Labels: []string{"checkpoint:cp"}})
+	g.Seed(bd.Bead{ID: "e4", Kind: contract.KindErrand, Title: "Done", Status: "closed", Labels: []string{"checkpoint:cp"}})
+	res, err := Respin(newRespinGit().seams(), "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "checkpoint:" + res.Checkpoint
+	for _, id := range []string{"e2", "e3"} {
+		if got := g.Bead(id).Labels; !slices.Equal(got, []string{want}) {
+			t.Errorf("%s labels %v, want [%s]", id, got, want)
+		}
+	}
+	if got := g.Bead("e4").Labels; !slices.Equal(got, []string{"checkpoint:cp"}) {
+		t.Errorf("closed e4 labels %v, want untouched", got)
+	}
+	if err := rebindBoundErrands("cp", res.Checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.Bead("e3").Labels; !slices.Equal(got, []string{want}) {
+		t.Errorf("re-run: e3 labels %v", got)
+	}
+}

@@ -103,3 +103,31 @@ func TestTaskVerbRefusesAndNamesErrandNew(t *testing.T) {
 		t.Error("the retired task verb filed an Errand")
 	}
 }
+
+// --on files the Errand carrying checkpoint:<id>, with the ordering placement as without it.
+func TestErrandNewOnBindsWithoutEdges(t *testing.T) {
+	f := errandGraph(t)
+	var out bytes.Buffer
+	if err := runErrandNew([]string{"--drafted-by", "me", "--on", "cp", "--before", "later", "--title", "T", "--description", "D"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	b := filedOffshoot(t, f)
+	if !slices.Contains(b.Labels, "checkpoint:cp") || !slices.Contains(b.Labels, "drafted-by:me") || b.Parent != "init" {
+		t.Errorf("filed %+v", b)
+	}
+	if heldType(t, f, b.ID, "cp") == "blocks" || strings.Contains(b.Description, "checkpoint") {
+		t.Error("the binding became an edge or leaked into the body")
+	}
+}
+
+// --on naming a non-Checkpoint, a closed Checkpoint or an unknown id is refused and files nothing.
+func TestErrandNewOnRefused(t *testing.T) {
+	for _, on := range []string{"me", "other", "ghost"} {
+		f := errandGraph(t)
+		var out bytes.Buffer
+		err := runErrandNew([]string{"--drafted-by", "me", "--on", on, "--title", "T", "--description", "D"}, &out)
+		if err == nil || !strings.Contains(err.Error(), on) || len(f.CreatedByRun()) != 0 {
+			t.Errorf("--on %s: err = %v, %d filed", on, err, len(f.CreatedByRun()))
+		}
+	}
+}

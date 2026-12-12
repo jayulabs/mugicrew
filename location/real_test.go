@@ -1,6 +1,7 @@
 package location
 
 import (
+	"jayulabs.org/mugicrew/internal/reap"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,7 @@ func TestRealRecordSurvivesTheStoreLifecycle(t *testing.T) {
 	sh(t, home, nil, "dolt", "config", "--global", "--add", "user.email", "t@t")
 
 	ws := t.TempDir()
+	reap.Reap(t, ws)
 	beads := filepath.Join(ws, ".beads")
 	sh(t, ws, nil, "git", "init", "-q", ".")
 	sh(t, ws, nil, "git", "config", "beads.role", "maintainer")

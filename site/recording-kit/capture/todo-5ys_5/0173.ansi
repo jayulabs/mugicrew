@@ -1,0 +1,29 @@
+
+  [38;2;153;153;153mRead[39m [1m[38;2;153;153;153m1[0m[38;2;153;153;153m file[39m
+
+[38;2;78;186;101m●[39m [1mWrite[0m(]8;id=zz7x6s;file:///tmp/mugicrew-wt-526183905/wt/docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md\docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md]8;;\)
+[38;2;153;153;153m  ⎿  [39mWrote [1m37[0m lines to [1m]8;id=zz7x6s;file:///tmp/mugicrew-wt-526183905/wt/docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md\docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md[0m]8;;\
+     [2m  1 [0m# A failed save keeps the change on screen and warns until the next save succeeds
+     [2m  2 [0m
+     [2m  3 [0mWhen a save after an add, toggle or delete fails while the app is running (disk
+     [2m  4 [0mfull, permission lost, directory removed), the change stays on screen and the
+     [2m  5 [0mapp keeps running; it does not roll the change back or quit. Each save rewrites
+     [2m  6 [0mthe whole list (docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md),
+     [2m  7 [0mso the next save that succeeds also stores the change that failed. Rolling back
+     [2m  8 [0mwould throw away text the human just typed, and quitting would lose it too over
+     [2m  9 [0mwhat is often a moment's fix. The cost is that the screen can be ahead of the
+     [2m 10 [0mfile, so the app says so until it is not.
+     [38;2;153;153;153m… +27 lines [39m
+
+[38;2;153;153;153m●[39m Committing the ADR on the effort branch
+[38;2;153;153;153m  ⎿  $ git add docs/adr/0003-*.md && git commit -q -m "docs(todo-5ys.5): A failed save keeps the change on screen and [39m
+     [38;2;153;153;153mwarns until the next save[39m
+     [38;2;153;153;153mCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline chart/todo-5ys..HEAD[39m
+
+[38;2;215;119;87m✢[39m [38;2;235;159;127mS[38;2;215;119;87mketching… [38;2;153;153;153m(13s · ↓[39m [38;2;153;153;153m1.4k tokens · [38;2;158;158;158mthinking[38;2;153;153;153m)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

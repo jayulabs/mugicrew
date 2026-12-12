@@ -10,6 +10,7 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/session"
 )
@@ -41,36 +42,68 @@ func verbKey(k, label string) key.Binding {
 
 // busyWhy is why a write, a launch or a close holds b, "" when none does.
 func (g graphData) busyWhy(b *bd.Bead) string {
+	if why := g.localBusyWhy(b); why != "" {
+		return why
+	}
+	if g.closing(b.ID) {
+		return closingLine(b)
+	}
+	return ""
+}
+
+// localBusyWhy is why a write or a launch of this TUI holds b: process-local gates
+// that stay ahead of the shared launch gate.
+func (g graphData) localBusyWhy(b *bd.Bead) string {
 	switch _, w := g.pending[b.ID]; {
 	case w:
 		return b.ID + ": write in flight, wait"
 	case g.launching[b.ID]:
 		return "still launching " + cmp.Or(b.Title, b.ID) + "…"
-	case g.closing(b.ID):
-		return b.ID + " is closing — wait"
 	}
 	return ""
 }
 
+func closingLine(b *bd.Bead) string { return b.ID + " is closing — wait" }
+
+// gateFacts is the launch gate's facts for b from this snapshot.
+func (g graphData) gateFacts(b *bd.Bead) launch.Facts {
+	return launch.Facts{Bead: *b, Session: g.sessions[b.ID], Blockers: g.heldCopies(b), PausedAncestor: g.inheritedPause(b)}
+}
+
+// launchVerdict is the shared launch gate's answer for b.
+func (g graphData) launchVerdict(b *bd.Bead) launch.Verdict { return launch.Decide(g.gateFacts(b)) }
+
 // launchWhy is "" when enter may launch, attach or resume b, else why not (FR26). A
 // session is attached or resumed whatever the bead, even a closed one (ADR 0038 §3, kept by FR34); a new
-// launch needs an open HITL leaf.
+// launch needs an open HITL leaf. The decision is package launch's; the lines are the TUI's.
 func (g graphData) launchWhy(b *bd.Bead) string {
-	busy, branch := g.busyWhy(b), g.branchWhy(b)
-	switch {
-	case busy != "":
-		return busy
-	case g.sessions[b.ID].Has():
-		return ""
-	case b.Status == "closed":
+	if why := g.localBusyWhy(b); why != "" {
+		return why
+	}
+	return g.refusalLine(b, g.launchVerdict(b))
+}
+
+// refusalLine is the TUI's wording of a gate refusal, "" for none.
+func (g graphData) refusalLine(b *bd.Bead, v launch.Verdict) string {
+	switch v.Refusal {
+	case launch.RefuseClosing:
+		return closingLine(b)
+	case launch.RefuseClosed:
 		return b.ID + " is closed — nothing to launch or run"
-	case branch != "": // another Device holds the branch: nothing to claim here
-		return branch
-	case g.handoverWhy(b) != "":
-		return g.handoverWhy(b)
-	case strandable(b): // a stranded claim's worktree may be live: never launch afresh
+	}
+	if v.Action == launch.Reattach || v.Action == launch.Resume {
+		return ""
+	}
+	// Another Device's branch or claim: Device-local readings the shared gate does not take.
+	if why := cmp.Or(g.branchWhy(b), g.handoverWhy(b)); why != "" {
+		return why
+	}
+	switch v.Refusal {
+	case launch.RefuseDraft:
+		return g.draftWhy(b)
+	case launch.RefuseClaimedElsewhere, launch.RefuseStranded: // a stranded claim's worktree may be live: never launch afresh
 		return g.claimLine(b)
-	case (b.Container && b.Kind != contract.KindInitiative) || !isHITL(b): // an open Initiative head launches Luffy's cut session
+	case launch.RefuseNotHITL:
 		return "b is HITL-only — enter runs it"
 	}
 	return ""
@@ -89,7 +122,7 @@ func (g graphData) claimLine(b *bd.Bead) string {
 		}
 		return g.holderLine(b, "launch")
 	}
-	return b.ID + "'s claim has no session here — x recovers it if it's stranded"
+	return launch.StrandedLine(b.ID)
 }
 
 // releaseDoors is, for a foreign Signal or Initiative claim reading no session, the doors
@@ -144,17 +177,11 @@ func (g graphData) holderLine(b *bd.Bead, verb string) string {
 	return b.ID + " is claimed by " + who + " — not yours to " + verb + "; bd unclaim " + b.ID + " --force once " + b.Assignee + " is gone"
 }
 
-// strandable is whether b is an in_progress HITL bead whose claim may be stranded: not
-// one of the restsClaimed kinds, which keep their at-rest handling (D6).
-func strandable(b *bd.Bead) bool {
-	return b.Status == "in_progress" && isHITL(b) && !restsClaimed(b.Kind)
-}
+// strandable is whether b is an in_progress HITL bead whose claim may be stranded.
+func strandable(b *bd.Bead) bool { return launch.Strandable(*b) }
 
-// restsClaimed is whether an idle in_progress bead of kind k is at rest, not
-// stranded: a Surgery keeps its filing claim and an Errand waits claimed (ADR 0170 §9).
-func restsClaimed(k contract.Kind) bool {
-	return k == contract.KindSurgery || k == contract.KindErrand || k == contract.KindDiscussion || k == contract.KindCheckup
-}
+// restsClaimed is whether an idle in_progress bead of kind k is at rest, not stranded.
+func restsClaimed(k contract.Kind) bool { return launch.RestsClaimed(k) }
 
 // launches is whether enter launches or attaches b, else it runs b: a session, or an
 // open HITL leaf or Initiative head.

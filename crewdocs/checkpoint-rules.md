@@ -1,4 +1,4 @@
-<!-- hand-kept · summarises ADR 0005 (the pivot), ADR 0043 (pivot raise contract and Checkpoint gate), ADR 0044 (the amend outcome and its AMENDMENT comment), ADR 0045 (concurrent pivots: one FR, one pivot), ADR 0018 and ADR 0019 (critiques as Checkpoint members), ADR 0059 (Drafts), ADR 0088 (this doc's split) -->
+<!-- hand-kept · summarises ADR 0005 (the pivot), ADR 0043 (pivot raise contract and Checkpoint gate), ADR 0044 (the amend outcome and its AMENDMENT comment), ADR 0045 (concurrent pivots: one FR, one pivot), ADR 0018 and ADR 0019 (critiques as Checkpoint members), ADR 0059 (Drafts), ADR 0088 (this doc's split), ADR 0499 (`after: build`), ADR 0507 (`before: build`) -->
 
 # Checkpoint rules
 
@@ -85,6 +85,13 @@ blocked by one of the Checkpoint's Builds (an `after: build` Errand), beside the
 Errands that hold the Checkpoint's land. An adopted one is re-declared in the
 corrected Spec with an `after: build <work>` line. The sweep releases it until the
 corrected slice re-adds its edges.
+A held Errand whose `blocks` dependents include a Build of the Checkpoint gated Builds
+(`before: build`, which implies `before: land`, so it is listed with no new source):
+an adopted one is written with `before: land` and `before: build <work>` naming the
+corrected Spec's decision that now needs it, plus its `after: build` line if it had
+one, and the escalate evidence names it. The sweep closes the old Builds obsolete and
+their edges go with them. ADR 0507 (a-before-build-errand-gates-every-build-…) records
+`before: build`.
 
 A Signal reroute raises a pivot too, but Go closes the Signal `rerouted: <ids>`
 in the publish (not `pivoted:`), and the pivot is caused-by the Signal. The

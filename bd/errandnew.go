@@ -16,6 +16,7 @@ type ErrandFiling struct {
 	After                  []string   // the Errand is blocked by each: after a land, or after another Errand
 	Before                 []string   // each is blocked by the Errand: before a land
 	Outside                bool       // keep the Errand outside any Initiative
+	On                     string     // the open Checkpoint to bind the Errand to (a checkpoint:<id> label); "" binds none
 	Serializer             Serializer // the create's exclusion for the placement read (ADR 0459 §3); nil is a plain insert
 }
 
@@ -25,6 +26,11 @@ type ErrandFiling struct {
 // the body's first fact line. A refused order edge returns bd's error and files nothing:
 // there is no unordered retry.
 func NewErrand(f ErrandFiling) (id, line string, err error) {
+	if f.On != "" {
+		if err := checkOpenCheckpoint(f.On); err != nil {
+			return "", "", err
+		}
+	}
 	parent, line, err := errandPlacement(f)
 	if err != nil {
 		return "", "", err
@@ -33,7 +39,7 @@ func NewErrand(f ErrandFiling) (id, line string, err error) {
 	for _, a := range f.After {
 		deps = append(deps, Edge{Type: "blocks", To: a}) // blocked-by:<a> on the cli
 	}
-	s := Successor{Kind: contract.KindErrand, DraftedBy: f.DraftedBy, Parent: parent, Title: stripTitle(f.Title, "kind", string(contract.KindErrand)), Description: withFactLine(f.Body, line), Serializer: f.Serializer}
+	s := Successor{Kind: contract.KindErrand, DraftedBy: f.DraftedBy, Parent: parent, Title: stripTitle(f.Title, "kind", string(contract.KindErrand)), Description: withFactLine(f.Body, line), Bound: f.On, Serializer: f.Serializer}
 	spec, err := successorSpec("", s, deps...)
 	if err != nil {
 		return "", "", err

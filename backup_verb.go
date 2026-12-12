@@ -11,22 +11,26 @@ import (
 	"jayulabs.org/mugicrew/location"
 )
 
-const backupUsage = "usage: mugicrew backup push [--force]"
+const backupUsage = "usage: mugicrew backup push [--force [--seed-from <url>]]"
 
 // runBackup is `mugicrew backup push` (ADR 0370): one push of the Bead Graph's
 // unpushed commits to its backup remote. A held lock, a nothing-to-push run and
-// a success exit 0 (--force only seeds a backup remote that has no main); no backup remote, a refused push (a copy) and a failed push exit 1.
+// a success exit 0 (--force seeds only a backup remote with no main or only the empty starting commit; --seed-from <url>, only with --force, names the full-history copy a bounded graph with no sync remote seeds its relay from); no backup remote, a refused push (a copy) and a failed push exit 1.
 func runBackup(argv []string, w, errw io.Writer) int {
-	force := len(argv) == 2 && argv[1] == "--force"
-	if len(argv) == 0 || argv[0] != "push" || len(argv) > 2 || len(argv) == 2 && !force {
-		fmt.Fprintln(errw, backupUsage)
+	force, seedFrom, ok := parseBackupFlags(argv, errw)
+	if !ok {
 		return 1
 	}
-	sync := backup.Sync
-	if force {
-		sync = backup.SyncForce // seeds a backup remote with no main; the loop calls Sync
+	var (
+		out                 backup.Outcome
+		overwritten, source string
+		err                 error
+	)
+	if force { // seeds a backup remote with no main or only the empty starting commit; the loop calls Sync
+		out, overwritten, source, err = backup.SyncForce(os.Getenv("BEADS_DIR"), eventlog.BackupCLI, seedFrom)
+	} else {
+		out, err = backup.Sync(os.Getenv("BEADS_DIR"), eventlog.BackupCLI)
 	}
-	out, err := sync(os.Getenv("BEADS_DIR"), eventlog.BackupCLI)
 	switch {
 	case out == backup.Held:
 		fmt.Fprintln(w, "backup: another push is running; skipped")
@@ -40,5 +44,45 @@ func runBackup(argv []string, w, errw io.Writer) int {
 		fmt.Fprintln(errw, "backup:", err)
 		return 1
 	}
+	line := "backup: seeded"
+	if overwritten != "" {
+		line += " over the destination's empty starting commit " + overwritten
+	}
+	if source != "" {
+		line += " from " + source
+	}
+	if overwritten != "" || source != "" {
+		fmt.Fprintln(w, line)
+	}
 	return 0
+}
+
+// parseBackupFlags reads `push [--force] [--seed-from <url>]` (either order). Anything else,
+// a repeated flag, an empty URL or --seed-from without --force prints the usage to errw and
+// returns ok false, before anything runs.
+func parseBackupFlags(argv []string, errw io.Writer) (force bool, seedFrom string, ok bool) {
+	bad := func(extra string) (bool, string, bool) {
+		fmt.Fprintln(errw, backupUsage+extra)
+		return false, "", false
+	}
+	if len(argv) == 0 || argv[0] != "push" {
+		return bad("")
+	}
+	seen := false
+	for i := 1; i < len(argv); i++ {
+		switch {
+		case argv[i] == "--force" && !force:
+			force = true
+		case argv[i] == "--seed-from" && !seen && i+1 < len(argv) && argv[i+1] != "":
+			seen = true
+			i++
+			seedFrom = argv[i]
+		default:
+			return bad("")
+		}
+	}
+	if seen && !force {
+		return bad("; --seed-from needs --force")
+	}
+	return force, seedFrom, true
 }

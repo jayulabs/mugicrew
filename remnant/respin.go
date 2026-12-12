@@ -323,6 +323,9 @@ func Respin(s RespinSeams, id string) (RespinResult, error) {
 	if err = holdAfterBuildErrands(rem, cpID); err != nil {
 		return res, err
 	}
+	if err = rebindBoundErrands(landed.ID, cpID); err != nil {
+		return res, err
+	}
 	if err = carryErrands(rem, cpID); err != nil {
 		return res, err
 	}

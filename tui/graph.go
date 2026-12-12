@@ -14,15 +14,15 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/peerliveness"
-	"jayulabs.org/mugicrew/registry"
 	"jayulabs.org/mugicrew/session"
 )
 
 // isHITL reports whether a bead is human-in-the-loop; the registry is the one
 // AFK/HITL source. It reads the snapshot the refresh stamped, never the config.
 func isHITL(b *bd.Bead) bool {
-	return registry.IsMode(b.ID, b.Kind, b.Labels, registry.HITL)
+	return launch.IsHITL(*b)
 }
 
 // unparentedSel is the selection key of the Unparented group header, which has no

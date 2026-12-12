@@ -1,0 +1,29 @@
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m The prototype is running in the pane beside this chat, with three
+  layouts (A, B, C) and F1–F4 to switch layouts, scrolling style and
+  sample data. Press Enter in the pane to restart it if you've quit.[38;2;153;153;153m [39m
+  [38;2;153;153;153m· summary[39m
+
+───────────────────────────────────────────────────────────────────────
+  [1mAsk[0m  Input ✔   Done look ✔   Delete ✔   Help+scroll ✔  [1;7m Submit [0m
+
+  [1mInput:[0m        A: bottom line on `a`
+  [1mDone look:[0m    [x] dimmed + struck
+  [1mDelete:[0m       d at once
+  [1mHelp+scroll:[0m  Full help, line scroll
+
+  [38;2;177;185;249m❯[39m [38;2;153;153;153m1. [38;2;177;185;249mSubmit answers[39m
+    [38;2;153;153;153m2. [39mCancel
+
+  [38;2;153;153;153m↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel[39m
+
+
+
+
+
+
+
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─

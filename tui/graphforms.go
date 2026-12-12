@@ -35,28 +35,6 @@ var (
 // The rebase request seam, a var so tests file nothing.
 var requestRebase = func(id string) (rebase.Outcome, error) { return rebase.Request(rebase.Real, id) }
 
-// rejectDefault is the close reason a blank z reason writes.
-const rejectDefault = bd.RejectedReason
-
-// rejectReason is z's close reason: bare rejected for a blank input, rejected: <typed>
-// otherwise, and a typed text already starting with rejected as given.
-func rejectReason(typed string) string {
-	typed = strings.TrimSpace(typed)
-	switch {
-	case typed == "":
-		return rejectDefault
-	case strings.HasPrefix(strings.ToLower(typed), rejectDefault):
-		return typed
-	}
-	return rejectDefault + ": " + typed
-}
-
-// rejectable is z's gate: an open, unclaimed Signal. A claimed or in-progress one is
-// a live session's or another actor's to close.
-func rejectable(b bd.Bead) bool {
-	return b.Kind == contract.KindSignal && b.Status == "open" && b.Assignee == ""
-}
-
 // canAdopt is a's gate: an unclosed non-Initiative with an open Initiative to join.
 func canAdopt(beads []bd.Bead, b *bd.Bead) bool {
 	return b != nil && b.Unclosed() && b.Kind != contract.KindInitiative && len(adoptTargets(beads)) > 0
@@ -155,7 +133,7 @@ func adoptTargets(beads []bd.Bead) []bd.Bead {
 // set centrally, ADR 0229).
 func formBindings(beads []bd.Bead, b *bd.Bead) []key.Binding {
 	var bs []key.Binding
-	if b != nil && rejectable(*b) {
+	if b != nil && bd.Rejectable(*b) {
 		bs = append(bs, keyReject)
 	}
 	if b != nil {
@@ -254,7 +232,7 @@ func (m Model) graphKey(k tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 		next, cmd := m.checkupKey(*b)
 		return next, cmd, true
 	case "z":
-		d := inputDialog("Reject "+cmp.Or(b.Title, b.ID), []string{"reason (blank: " + rejectDefault + ")"}, b.ID, reject)
+		d := inputDialog("Reject "+cmp.Or(b.Title, b.ID), []string{"reason (blank: " + bd.RejectedReason + ")"}, b.ID, reject)
 		return m.push(d), nil, true
 	case "e":
 		return m.push(editSignalForm(*b)), nil, true
@@ -445,11 +423,11 @@ func (m Model) fileSurgery(pend, title string, d dialog, join, ini, context stri
 // current snapshot so a stale dialog can't close one someone just claimed.
 func reject(m Model, d dialog) (Model, tea.Cmd) {
 	b, ok := m.pinned(d.id)
-	if !ok || !rejectable(b) {
+	if !ok || !bd.Rejectable(b) {
 		m.setStatus(d.id + " not rejected: no longer an open, unclaimed Signal")
 		return m, m.load()
 	}
-	reason := rejectReason(d.inputs[0].text)
+	reason := bd.RejectReason(d.inputs[0].text)
 	next, cmd := m.startAct(b.ID, "rejecting", func() writeDoneMsg {
 		err := bd.Close(b.ID, reason)
 		return writeDoneMsg{b.ID, func(m Model) (tea.Model, tea.Cmd) {

@@ -1,6 +1,6 @@
 # ADR 0403: mugicrew The site gains a Learn section for operators, built from the operator docs
 
-Status: Accepted; §2 and §5's sidebar-less explainer pages superseded by ADR 0427 (the-lens-pages-are-retired…); §5's sidebar shape amended by ADR 0488 (learn-is-a-landing-page-with-two-doors…)
+Status: Accepted; §2 and §5's sidebar-less explainer pages superseded by ADR 0427 (the-lens-pages-are-retired…); §5's sidebar shape amended by ADR 0488 (learn-is-a-landing-page-with-two-doors…); §4 superseded and §1's page list amended by ADR 0493 (learn-is-one-tui-only-tutorial…)
 Date: 2026-10-29
 Supersedes: ADR 0366 (explainer-is-five-pages-for-the-deciding-stranger…) §1 (audience) and §3 (content boundary). Its §2, §4, §5 and §6 stand, amended below for `/learn`.
 

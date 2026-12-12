@@ -4,17 +4,38 @@ title: Learn mugicrew
 slug: /
 ---
 
-import SurfaceTabs from '@site/src/components/SurfaceTabs';
+import Link from '@docusaurus/Link';
+import { AppFig } from '@site/src/figures/Fig';
+import LearnPages from '@site/src/components/LearnPages';
 
 # Learn mugicrew
 
-Operator guides for working a Workspace with mugicrew. Each guide shows the TUI and the CLI side by side; pick the one you work in and every guide follows your choice.
+Learn mugicrew by building a terminal to-do list from an empty repo. One [Signal](/learn/bead-glossary#signal) goes all the way to the land: you file it, the crew charts it, builds it and reviews it, and you approve each step until the change reaches `main`.
 
-## Pick your surface
+## What you'll build
 
-<SurfaceTabs
-  tui={<p>Run <code>mugicrew</code> with no arguments. The screen shows your Workspace's bead graph; keys act on the bead under the cursor.</p>}
-  cli={<pre><code className="language-bash">mugicrew --help</code></pre>}
-/>
+<AppFig>The finished to-do app, from the reference run.</AppFig>
 
-Start with [Basic concepts](/learn/basic-concepts); the outline in the sidebar runs from there.
+## Follow along or just read
+
+The tutorial works either way.
+
+- **Follow along** if you can run the crew. You set up an empty repo, then run each step with real agents and see your own screen match the tutorial's. Expect it to take real time and spend plan usage on Claude Code.
+- **Just read** if you can't, or don't want to, run anything. Every step shows a snapshot of the TUI or a still from a real recorded session, so you see what a follower would see. Skip the setup: it holds nothing you need to read along.
+
+Pick a door. You can switch at any time; the sections are the same.
+
+<div className="learn-doors">
+  <Link className="learn-door" to="/learn/tutorial/set-up-to-follow-along">
+    <span className="learn-door__title">Follow along</span>
+    Start at section 0 and set up the empty repo.
+  </Link>
+  <Link className="learn-door" to="/learn/tutorial/meet-the-tui">
+    <span className="learn-door__title">Just read</span>
+    Start at section 1 and meet the TUI.
+  </Link>
+</div>
+
+## Every page
+
+<LearnPages />

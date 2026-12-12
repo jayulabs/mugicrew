@@ -2,6 +2,7 @@
 
 Status: Accepted
 Amended by ADR 0499 (an-errand-ordered-after-build…) (the ordering-lines row gains `after: build <work>`).
+Amended by ADR 0507 (a-before-build-errand-gates…) (the ordering-lines row gains `before: build <work>`).
 Date: 2026-10-22
 Supersedes: the naming (not the behavior) in ADR 0113 (task-production-and-ordering-against-checkpoint-lands) and kin: ADR 0114–0118, 0335, 0336, 0337, 0342, 0350, 0352.
 

@@ -3,27 +3,12 @@ package tui
 import (
 	"cmp"
 	"strings"
-	"sync"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
-	"jayulabs.org/mugicrew/git"
 	"jayulabs.org/mugicrew/loop"
 )
-
-// memoEfforts wraps read so the first call per press pays for the git and config reads; a
-// failed read yields nil, which the view reads afresh and so surfaces as an error.
-func memoEfforts(read func() (*git.EffortSet, error)) func() *git.EffortSet {
-	once := sync.OnceValues(read)
-	return func() *git.EffortSet {
-		set, err := once()
-		if err != nil {
-			return nil
-		}
-		return set
-	}
-}
 
 // holderBeads is the verdict's holders as plain beads.
 func holderBeads(hs []loop.Holder) []bd.Bead {

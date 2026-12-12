@@ -1,6 +1,6 @@
 # ADR 0457: a mugicrew actionable --json row names its container, an Initiative row takes its state word from its band arm, and the Merge Requests status word reads the event log
 
-Status: Accepted
+Status: Accepted; §5 corrected for ADR 0456 (mugicrew-push-is-a-third-land-strategy…): push reads as local
 Date: 2026-11-29
 
 Chart mc-gufqi.9 (a CLI verb prints the beads waiting on the human that the
@@ -82,12 +82,21 @@ read.
 ### 5. `merge_requests` is always an array
 
 Two top-level fields sit beside the four arrays: `land_strategy` (`local`,
-`gitlab`, or `null` when unusable) and `land_error` (the error text when
-unusable, else `null`). Under local `merge_requests` is `[]`. Under an unusable
-strategy it is `[]`, `land_error` is set and the verb still exits 0, because
-the Actionable rows were read and the tabs print them too. Text output follows
-the tabs: no Merge Requests section under local, the section with the error
-line under an unusable strategy.
+`push`, `gitlab`, or `null` when unusable) and `land_error` (the error text
+when unusable, else `null`). Under local or push `merge_requests` is `[]`,
+because neither strategy opens a Merge Request. The event log is read only under
+gitlab, and only for the open Landings of Merge Requests rows; never under local
+or push. Under an unusable strategy `merge_requests` is `[]`, `land_error` is
+set and the verb still exits 0, because the Actionable rows were read and the
+tabs print them too. Text output follows the tabs: no Merge Requests section
+under local or push, the section with the error line under an unusable
+strategy.
+
+Under push, a Landing whose push the remote refuses (ADR 0456 §3) shows as its
+`Push refused: <remote>` Hold Errand, an Execute row related `before land` to
+the held Checkpoint. A Landing whose remote gives no answer (ADR 0456 §2) does
+not show in the verb: it waits on no human, and shows only as the rollup
+qualifier `remote not answering` and as doctor's WARN.
 
 ## Considered options
 

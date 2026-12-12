@@ -60,6 +60,10 @@ type Destination struct {
 	Container string
 	Mode      Mode
 	Tip       string
+	// Reads marks a Detached tree that only reads Branch: a bound Errand's guide runs
+	// in a tree cut at its Checkpoint's tip and never holds, integrates onto or is a
+	// step on that container, so no busy, holder or stranded reading counts it.
+	Reads bool
 }
 
 // ParentKind resolves a Landing's parent container kind; a var so tests of Route
@@ -130,6 +134,14 @@ func Route(b bd.Bead) (Destination, error) {
 			d.Ref = prototypeRef(b.Parent)
 		}
 		return d, nil
+	case contract.KindErrand:
+		// A bound Errand (a checkpoint:<id> label, never ordering) runs Brook's guide
+		// in a tree detached at its Checkpoint's tip; the guide never integrates, so
+		// no Container. Unbound, it stays at the repo root.
+		if cp, ok := bd.BoundCheckpoint(b); ok {
+			return Destination{Placement: Detached, Branch: git.BranchName(string(contract.KindCheckpoint), cp), Reads: true}, nil
+		}
+		return Destination{Placement: RepoRoot}, nil
 	default:
 		// signal triage, spec slicing, an Initiative (branchless, no land, ADR
 		// 0135) — bead ops plus non-checkout git only — run from the repo root (FR5).

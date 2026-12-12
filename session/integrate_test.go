@@ -327,3 +327,13 @@ func TestIntegrateReplaceOfABasePinnedCritiqueLeavesItsTrailerForNotBuilt(t *tes
 		t.Errorf("trailer count after re-run = %d, want 1", n)
 	}
 }
+
+// A human's Replace integrate prints the same ADR 0394 §6 clause a squash does.
+func TestIntegrateReplaceByHumanPrintsTheNoLongerHoldsClause(t *testing.T) {
+	stubReplace(t, "rw1", nil)
+	var out strings.Builder
+	Integrate(replaceBead, "human", &out)
+	if got := out.String(); !strings.Contains(got, "bd close mc-c") || !strings.Contains(got, "effort/mc-c no longer holds checkpoint/ws-cp") {
+		t.Errorf("human output = %q, want the close hint with the no-longer-holds clause", got)
+	}
+}

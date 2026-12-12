@@ -21,6 +21,7 @@ import (
 	"jayulabs.org/mugicrew/chopper"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/loop"
+	"jayulabs.org/mugicrew/session"
 )
 
 // Every Logs scan descends from stopScansCtx; stopScans cancels them and waits for
@@ -44,11 +45,17 @@ func pinLocal(t *testing.T, loc *time.Location) {
 	t.Cleanup(func() { stopScans(); time.Local = prev })
 }
 
+// mirrorSessions is the model's session table as of the last send: the stubbed session
+// read the launch makes under its lock agrees with what the Model shows.
+var mirrorSessions map[string]session.Info
+
 func send(t *testing.T, m Model, msg tea.Msg) (Model, tea.Cmd) {
 	t.Helper()
 	beads := m.beads // send mirrors the model into the test's graph, so a Graph-entry reload keeps a fixture
+	mirrorSessions = m.sessions
 	if l, ok := msg.(loadedMsg); ok {
 		beads = l.beads
+		mirrorSessions = l.sessions
 		if l.frontier == nil { // a fixture that names no frontier gets bd ready's reading of its beads
 			l.frontier = fixtureReady(l.beads)
 			msg = l

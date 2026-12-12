@@ -38,6 +38,9 @@ Spec it waits for. Carry copies that edge onto the Checkpoint when it is cut:
     mugicrew errand new --drafted-by %[1]s --after %[4]s \
       --title "..." --description "<its ## Steps body>"
 
+Never pass `--on`: no Checkpoint exists yet, so an Errand is bound only by an `on: checkpoint`
+line on the Spec's `## Errands` entry, which slicing resolves.
+
 ## The Chart
 
 The Chart is one bead on the beads graph, labelled kind:chart: an index of

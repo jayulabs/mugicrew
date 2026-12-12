@@ -90,12 +90,13 @@ If the human exits while the current step still fails, leave the Errand claimed
 
     bd comments add %[1]s "step N (<title>) stuck: <what failed and what was tried>"
 
-If the stuck step's cause lies in an open Checkpoint this Errand holds (the
-Checkpoint is blocked by it), offer a direct raise on that Checkpoint first, in
-this order:
+If the stuck step's cause lies in an open Checkpoint, offer a direct raise on it
+first: the Checkpoint this Errand is bound to (a `checkpoint:<id>` label, the one
+your tree was cut from), else an open Checkpoint this Errand holds (the
+Checkpoint is blocked by it). In this order:
 
 1. **Probe.** Run `mugicrew pivot raise %[1]s` with no flags. It writes nothing:
-   it names the held Checkpoint, its Spec and branch, and any warning, or prints
+   it names the target Checkpoint (bound first, else held), its Spec and branch, and any warning, or prints
    why a raise is refused. A refusal goes straight to the offshoot Signal below.
 2. **Classify, read-only.** Read `bd show <spec>`, including its AMENDMENT
    comments, and the code with `git diff main...checkpoint/<id>` and

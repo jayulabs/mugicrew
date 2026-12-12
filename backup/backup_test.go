@@ -74,7 +74,7 @@ func TestUnpushed(t *testing.T) {
 }
 
 func TestPushCallIsCredentialFreeToTheRelay(t *testing.T) {
-	if got := pushCall(); got != "CALL DOLT_PUSH('backup_relay', 'main')" {
+	if got := pushCall(false); got != "CALL DOLT_PUSH('backup_relay', 'main')" {
 		t.Errorf("pushCall = %q", got)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,15 +22,12 @@ import (
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/chopper"
-	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
-	"jayulabs.org/mugicrew/graphsync"
-	"jayulabs.org/mugicrew/hitlclaim"
-	"jayulabs.org/mugicrew/launchlock"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/loop"
-	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/route"
+	"jayulabs.org/mugicrew/runnow"
 	"jayulabs.org/mugicrew/session"
 )
 
@@ -112,23 +108,14 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if s := m.sessions[b.ID]; s.Has() {
-		// Reattach an alive session, resume an exited one in its kept worktree, whatever
-		// the bead's status and with no blocked confirm: nothing new is launched (ADR 0038 §3).
+		// Reattach an alive session; an exited one resumes in its kept worktree, whatever
+		// the bead's status and with no blocked confirm (ADR 0038 §3). A bound Errand is
+		// the exception: its tree went with the session and its old transcript names it
+		// and its sha, so the guide is launched afresh, told the new placement or the
+		// landed note (Spec FR 13, 15, 18). Every launch refusal runs before the old
+		// session goes, and its Drafts stay for the new guide's clean exit to publish.
 		if s.State == session.Exited {
-			ctx := m.ctx
-			return m.startLaunch(b, bg, func() launchDoneMsg {
-				return underLaunchLock(b, true, func() launchDoneMsg {
-					m.beforeLaunch()
-					if err := bd.RefuseLegacyTasks(""); err != nil {
-						return launchDoneMsg{b: b, resume: true, refused: true, err: err}
-					}
-					pctx, err := resumeCtx(ctx, b, s.Profile)
-					if err != nil {
-						return launchDoneMsg{b: b, resume: true, refused: true, err: err}
-					}
-					return launchDoneMsg{b: b, resume: true, err: resumeSession(b, s, pctx.Harness())}
-				})
-			})
+			return m.launchNow(b, bg) // the locked launch resumes it, or finds it alive by then
 		}
 		if bg {
 			m.setStatus("already running — enter attaches")
@@ -138,12 +125,24 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 		next, cmd := m.attach(b.ID)
 		return next, tea.Batch(cmd, m.recordRecent(b.ID))
 	}
-	blocked, pause := g.blocked(&b), g.pauseLine(&b)
-	paused := pause != ""
+	hold := g.launchVerdict(&b).Hold // the gate decides; the lines below are the TUI's
+	blocked, paused := hold != nil && hold.Blocked, hold != nil && hold.Paused()
+	pause := ""
+	if paused {
+		pause = g.pauseLine(&b)
+	}
 	dev := g.idleOn(&b) // another Device's idle claim: a y/N, then the handover (Spec mc-wuaek.26 D6)
 	if !blocked && !paused && dev == "" {
 		return m.launchNow(b, bg)
 	}
+	return m.holdDialog(b, bg, launch.Inputs{}, g.heldBy(&b), pause, dev, blocked, paused), nil
+}
+
+// holdDialog is the blocked-or-paused confirm (ADR 0142 §7), and the take-over y/N of
+// another Device's idle claim dev (Spec mc-wuaek.26 D6); its y launches with the hold
+// and the takeover acknowledged on top of the answers already given (prior), and the
+// read under the launch lock still decides.
+func (m Model) holdDialog(b bd.Bead, bg bool, prior launch.Inputs, blockers []*bd.Bead, pause, dev string, blocked, paused bool) tea.Model {
 	title := "Launch blocked bead?"
 	switch {
 	case dev != "":
@@ -153,7 +152,6 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 	case paused:
 		title = "Launch paused bead?"
 	}
-	blockers := g.heldBy(&b)
 	prompt := func(w int) []string {
 		var body []string
 		if dev != "" {
@@ -175,173 +173,54 @@ func (m Model) launchAs(g graphData, b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
 				m.setStatus("launch cancelled: " + d.id + " no longer available")
 				return m, nil
 			}
-			if dev != "" {
-				if m.gateData().idleOn(&cur) == "" {
-					m.setStatus("take over cancelled: " + d.id + " no longer idle on another Device")
-					return m, nil
-				}
-				return into(m.launchTaking(cur, bg, true))
+			if dev != "" && m.gateData().idleOn(&cur) == "" {
+				m.setStatus("take over cancelled: " + d.id + " no longer idle on another Device")
+				return m, nil
 			}
-			return into(m.launchNow(cur, bg))
-		})), nil
+			return into(m.launchWith(cur, bg, launch.Inputs{AllowHold: true, DropOrphan: prior.DropOrphan, Takeover: prior.Takeover || dev != ""}))
+		}))
 }
 
-// launchNow is the launch path proper: owner routing, then a detached tmux session
-// (worktree cwd, busy interlock) the TUI attaches to unless bg. The command is
-// resolved inside the Cmd: a crewmate's Launch may read bd (ADR 0101 §3).
+// launchNow is the launch path proper: the locked launch (launch.Run) in the
+// background command, so a wait on the launch lock leaves the UI responsive. Run
+// reads fresh under the lock and decides; this Model's snapshot only chose to get here.
 func (m Model) launchNow(b bd.Bead, bg bool) (tea.Model, tea.Cmd) {
-	return m.launchTaking(b, bg, false)
+	return m.launchWith(b, bg, launch.Inputs{})
 }
 
-// launchTaking is launchNow, taking over another Device's idle claim first when takeover
-// (the y/N was answered): the handover runs under the launch lock, then the usual resume.
-func (m Model) launchTaking(b bd.Bead, bg, takeover bool) (tea.Model, tea.Cmd) {
-	ctx, crew := m.ctx, m.crew
+// launchWith is launchNow with the caller's answers to the hold and orphan confirms.
+func (m Model) launchWith(b bd.Bead, bg bool, in launch.Inputs) (tea.Model, tea.Cmd) {
+	ctx, crew, g := m.ctx, m.crew, m.gateData()
 	return m.startLaunch(b, bg, func() launchDoneMsg {
-		return underLaunchLock(b, false, func() launchDoneMsg { return m.launchLocked(ctx, crew, b, takeover) })
+		msg := launchMsg(g, b, launch.Run(m.syncedLaunchIO(), ctx, crew, b.ID, in))
+		msg.in = in // each later confirm adds its y to the answers already given
+		return msg
 	})
 }
 
-// underLaunchLock runs a launch under the bead's launch lock (ADR 0440 §1, §3): a
-// launcher that finds it held waits, and past the budget is refused with one line
-// naming the lock file. Once it holds the lock it re-reads the sessions: a session
-// the holder started is reattached (a success, so the attach slot attaches), an
-// exited one resumes. The lock is released when run returns, before any attach.
-func underLaunchLock(b bd.Bead, resume bool, run func() launchDoneMsg) launchDoneMsg {
-	msg := launchDoneMsg{b: b, resume: resume, refused: true, reload: true}
-	err := launchlock.With(b.ID, func() error {
-		if sess, err := readSessions(); err == nil && !resume && sess[b.ID].State == session.Alive {
-			msg = launchDoneMsg{b: b}
-			return nil
-		}
-		msg = run()
-		return nil
-	})
-	if err != nil {
-		msg.err = err
+// launchMsg is the TUI's message for the locked launch's result. A refusal under
+// the lock is worded here, from the fresh bead; the snapshot is stale, so it reloads.
+func launchMsg(g graphData, b bd.Bead, r launch.Result) launchDoneMsg {
+	if r.Outcome.Bead.ID == "" {
+		r.Outcome.Bead = b
 	}
-	return msg
-}
-
-// launchLocked is launchNow's body, run under the launch lock.
-func (m Model) launchLocked(ctx contract.Ctx, crew map[string]contract.Crewmate, b bd.Bead, takeover bool) launchDoneMsg {
-	if fresh, err := bd.Show(b.ID); err == nil { // the bead as it is now, not as the snapshot read it
-		b = fresh
-	}
-	// The bead is claimed first, as AFK dispatch does: a failed claim starts
-	// nothing, and a failed start releases the claim (ADR 0034). A Surgery's
-	// filing already claimed it, and an idle in_progress Errand is resumed.
-	resume := (b.Kind == contract.KindErrand || b.Kind == contract.KindDiscussion || b.Kind == contract.KindCheckup) && b.Status == "in_progress"
-	claim := b.Kind != contract.KindSurgery && !resume
-	if !claim { // a claiming launch's claim cycle is its sync (Spec mc-wuaek.21 D4)
-		// before the refusals: a stamp the other Device just pushed counts
-		m.beforeLaunch()
-		if fresh, err := bd.Show(b.ID); err == nil { // the sync may have brought another Device's claim
-			b = fresh
-		}
-	}
-	if err := bd.RefuseLegacyTasks(""); err != nil { // before the claim: a refusal acts on nothing
-		return launchDoneMsg{b: b, refused: true, err: err}
-	}
-	if err := branchRefusal(b); err != nil { // before the claim: another Device's branch is never claimed onto
-		return launchDoneMsg{b: b, refused: true, err: err}
-	}
-	pctx, profile, err := launchCtx(ctx, b) // before the claim: a refusal neither claims nor pauses
-	if err != nil {
-		return launchDoneMsg{b: b, refused: true, err: err}
-	}
-	if resume && bd.ClaimedElsewhere(b.Assignee) { // always gated on the fresh bead, whatever the snapshot showed
-		if !takeover {
-			return *unaskedTakeoverRefusal(b)
-		}
-		if msg := handoverRefusal(b); msg != nil {
-			return *msg
-		}
-		if fresh, err := bd.Show(b.ID); err == nil {
-			b = fresh
-		}
-	}
-	lc, err := launchFor(pctx, crew, b)
-	if err != nil {
-		return launchDoneMsg{b: b, err: err}
-	}
-	c, ok := lc.(contract.AgentCommand)
+	fresh := r.Outcome.Bead
 	switch {
-	case !ok:
-		return launchDoneMsg{b: b, err: fmt.Errorf("unknown command %T", lc)}
-	case len(c.Argv) == 0:
-		return launchDoneMsg{b: b, err: errors.New("empty command")}
+	case r.Hold != nil:
+		return launchDoneMsg{b: fresh, hold: r.Hold, refused: true}
+	case r.Refusal != 0:
+		m := doneMsg(r.Outcome)
+		m.err = errors.New(g.refusalLine(&fresh, launch.Verdict{Refusal: r.Refusal, Holder: r.Holder}))
+		return m
+	case r.Action == launch.Reattach:
+		return launchDoneMsg{b: fresh, already: true}
 	}
-	c.Profile = profile
-	if claim {
-		if msg := claimRefusal(b); msg != nil {
-			return *msg
-		}
-	}
-	d, _ := route.Route(b) // startSession routes too: a route error never reaches the busy check
-	err = startSession(b, c)
-	if err != nil && claim {
-		_ = bd.Unclaim(b.ID) // ponytail: a failed release strands the claim; bd unclaim by hand
-	}
-	msg := launchDoneMsg{b: b, context: contexts.Owner(b, d.Container), branch: d.Branch, err: err}
-	if _, busy := contexts.Busy(msg.owner(), err, d.Branch); busy {
-		msg.afk, msg.afkErr = afkHolder(d.Branch)
-	}
-	return msg
+	return doneMsg(r.Outcome)
 }
 
-// unaskedTakeoverRefusal refuses a resume of another actor's claim that the Graph snapshot did not
-// show, so no y/N was asked: one line with the reading, and a reload. A no-session reading says to
-// press enter again, which asks.
-func unaskedTakeoverRefusal(b bd.Bead) *launchDoneMsg {
-	recs, err := readPeers()
-	if err != nil {
-		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s — not taken over: reading its Device's liveness: %w", b.ID, b.Assignee, err)}
-	}
-	res := peerliveness.Reading(b, recs, time.Now())
-	if res.State == peerliveness.NoSession {
-		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — press enter again to take over", b.ID, b.Assignee, res.Text())}
-	}
-	return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — not taken over", b.ID, b.Assignee, res.Text())}
-}
-
-// handoverRefusal takes b's claim from its holder through the refereed handover and answers
-// the launch it refuses, nil when the claim is won. It re-reads the holder's liveness under the
-// launch lock: only a fresh no-session reading is taken over (Spec mc-wuaek.26 D6).
-func handoverRefusal(b bd.Bead) *launchDoneMsg {
-	recs, err := readPeers()
-	if err != nil {
-		return &launchDoneMsg{b: b, refused: true, err: fmt.Errorf("%s is claimed by %s — not taken over: reading its Device's liveness: %w", b.ID, b.Assignee, err)}
-	}
-	if res := peerliveness.Reading(b, recs, time.Now()); res.State != peerliveness.NoSession {
-		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s (%s) — not taken over", b.ID, b.Assignee, res.Text())}
-	}
-	out, err := handoverClaim(os.Getenv("BEADS_DIR"), b, b.Assignee)
-	refusal := graphsync.HandoverRefusal(out, err, b.ID, b.Assignee)
-	if refusal == nil {
-		return nil
-	}
-	return &launchDoneMsg{b: b, refused: true, reload: out == graphsync.HandoverLost, err: refusal}
-}
-
-// claimRefusal takes b's HITL claim through the refereed seam and answers the launch
-// it refuses, nil when the claim is won (Spec mc-wuaek.21 D4).
-func claimRefusal(b bd.Bead) *launchDoneMsg {
-	err := hitlclaim.Take(b.ID)
-	if err == nil {
-		return nil
-	}
-	var held *bd.HeldError
-	var refusal *hitlclaim.Refusal
-	switch {
-	case errors.As(err, &refusal):
-		return &launchDoneMsg{b: b, refused: true, reload: refusal.Reload, err: refusal}
-	case errors.As(err, &held):
-		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s is claimed by %s — not launched", b.ID, held.Holder)}
-	case errors.Is(err, bd.ErrClaimedSince):
-		return &launchDoneMsg{b: b, refused: true, reload: true, err: fmt.Errorf("%s was claimed since the last refresh — not launched", b.ID)}
-	}
-	return &launchDoneMsg{b: b, err: fmt.Errorf("claim: %w", err)}
+// doneMsg is the TUI's message for a launch package outcome.
+func doneMsg(o launch.Outcome) launchDoneMsg {
+	return launchDoneMsg{b: o.Bead, context: o.Context, resume: o.Resume, refused: o.Refused, reload: o.Reload, published: o.Published, branch: o.Branch, err: o.Err, busy: o.Busy}
 }
 
 // launchDone handles a start/resume outcome: attach on success only if this launch
@@ -365,6 +244,28 @@ func (m Model) launchDone(msg launchDoneMsg) (tea.Model, tea.Cmd) {
 		m.attachTo = ""
 	}
 	switch {
+	case msg.published: // no session was started: nothing to attach
+		m.setStatus("published " + cmp.Or(msg.b.Title, msg.b.ID) + "'s drafts")
+		return m, m.load()
+	case msg.hold != nil: // a hold the snapshot missed: confirm, launch nothing
+		if len(m.modals) > 0 { // never stack it on a dialog the human is answering
+			m.setStatus(msg.b.ID + " is blocked or paused — not launched")
+			return m, m.load()
+		}
+		h := msg.hold
+		pause := pauseLineOf(msg.b, h.PausedAncestor)
+		blockers := make([]*bd.Bead, len(h.Blockers))
+		for i := range h.Blockers {
+			blockers[i] = &h.Blockers[i]
+		}
+		next := m.holdDialog(msg.b, msg.bg, msg.in, blockers, pause, "", h.Blocked, h.Paused())
+		return next, m.load()
+	case msg.already && (msg.bg || len(m.modals) > 0 || !slot):
+		m.setStatus("already running — enter attaches")
+		return m, m.load()
+	case msg.already:
+		m.setStatus("")
+		return m.attach(msg.b.ID)
 	case msg.err == nil && len(m.modals) > 0:
 		m.setStatus("started " + cmp.Or(msg.b.Title, msg.b.ID) + " — enter attaches")
 		return m, m.load()
@@ -392,8 +293,8 @@ func (m Model) launchDone(msg launchDoneMsg) (tea.Model, tea.Cmd) {
 		m.setStatus(s)
 		return m, m.load()
 	}
-	if h, busy := contexts.Busy(msg.owner(), msg.err, msg.branch); busy {
-		return m.onBusy(msg, h.Path)
+	if msg.busy != nil {
+		return m.onBusy(msg, msg.busy.Path)
 	}
 	m.setStatus(launchFailed(msg.b, msg.err))
 	return m, nil
@@ -413,26 +314,30 @@ func (m Model) attach(id string) (tea.Model, tea.Cmd) {
 // keeps the busy status, naming the holding bead where one is known. Any read that
 // fails keeps the plain busy status, never a dialog on a guess.
 func (m Model) onBusy(msg launchDoneMsg, wt string) (tea.Model, tea.Cmd) {
-	b, afk, afkErr := msg.b, msg.afk, msg.afkErr
+	b := msg.b
 	busy := func(holder string) (tea.Model, tea.Cmd) {
 		m.setStatus(b.ID + ": " + string(b.Kind) + " branch busy — held by " + holder + ", retry")
 		return m, nil
 	}
-	sessions, sessErr := readSessions()
-	if afk != "" {
-		return busy(afk + "'s AFK effort")
+	bz := msg.busy // the launch classified it; a caller with only the path classifies here
+	if bz == nil {
+		c := launch.Classify(launchIO(), wt, msg.branch)
+		bz = &c
 	}
-	if id := session.HolderBead(wt, sessions); id != "" {
-		return busy(id + "'s session")
+	switch bz.Holder {
+	case launch.HolderAFK:
+		return busy(bz.Bead + "'s AFK effort")
+	case launch.HolderSession:
+		return busy(bz.Bead + "'s session")
 	}
 	for id := range m.launching { // a tree an in-flight launch is still building is never an orphan (ADR 0107 §5)
 		if o, ok := m.pinned(id); ok {
-			if d, err := route.Route(o); err == nil && d.Branch == msg.branch {
+			if d, err := route.Route(o); err == nil && !d.Reads && d.Branch == bz.Branch {
 				return busy(id + "'s launch")
 			}
 		}
 	}
-	if afkErr != nil || sessErr != nil || !session.Orphan(wt, sessions) {
+	if bz.Holder != launch.HolderOrphan {
 		return busy("another session")
 	}
 	if len(m.modals) > 0 { // never stack the orphan dialog on one the human is answering
@@ -446,16 +351,7 @@ func (m Model) onBusy(msg launchDoneMsg, wt string) (tea.Model, tea.Cmd) {
 				m.setStatus("launch cancelled: " + d.id + " no longer available")
 				return m, nil
 			}
-			return into(m.startAct(cur.ID, "dropping orphan for", func() writeDoneMsg {
-				err := dropOrphan(wt)
-				return writeDoneMsg{cur.ID, func(m Model) (tea.Model, tea.Cmd) {
-					if err != nil {
-						m.setStatus("drop orphan: " + err.Error())
-						return m, nil
-					}
-					return m.launchNow(cur, bg)
-				}}
-			}))
+			return into(m.launchWith(cur, bg, launch.Inputs{AllowHold: msg.in.AllowHold, DropOrphan: true, Takeover: msg.in.Takeover})) // the shared drop re-reads under the lock
 		})), nil
 }
 
@@ -516,15 +412,16 @@ func (m Model) dropKey(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// drop kills id's session and releases its claim, off the event loop; the bead and
-// session are re-read inside so a refresh mid-dialog can't retarget y.
+// drop kills id's session and releases its claim, off the event loop; the shared drop
+// (launch.Drop) re-reads the bead and session under the launch lock so a refresh
+// mid-dialog can't retarget y.
 func (m Model) drop(id, sess string) (tea.Model, tea.Cmd) {
-	var b *bd.Bead
-	if p, ok := m.pinned(id); ok {
-		b = &p
+	if _, ok := m.pinned(id); !ok {
+		m.setStatus("drop cancelled: " + id + " is no longer listed")
+		return m, m.load() // like dropRun's DropBeadMissing: the list is stale
 	}
 	return m.startAct(id, "dropping", func() writeDoneMsg {
-		status, reload := dropRun(id, sess, b)
+		status, reload := dropRun(id, sess)
 		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
 			m.setStatus(status)
 			if !reload {
@@ -545,13 +442,21 @@ func (m Model) finish(id string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m.startAct(id, "finishing", func() writeDoneMsg {
-		armed, err := finishSession(p)
+		r, err := launch.Finish(finishIO(), p.ID)
 		return writeDoneMsg{id, func(m Model) (tea.Model, tea.Cmd) {
 			switch {
 			case err != nil:
 				m.setStatus("finish: " + err.Error())
 				return m, nil
-			case !armed:
+			case r.Refusal == launch.FinishLockBusy:
+				m.setStatus("finish: " + id + "'s launch lock is held (" + r.LockFile + ") — not finished")
+				return m, nil
+			case r.Refusal == launch.FinishBeadMissing:
+				m.setStatus("finish cancelled: " + id + " is no longer listed")
+				return m, nil
+			case r.Refusal == launch.FinishNoSession:
+				m.setStatus(id + " is no longer armed — not finished (x again to drop)")
+			case !r.Finished: // unarmed or disarmed in the window
 				m.setStatus(id + " is no longer armed — not finished (x again to drop)")
 			default:
 				m.setStatus("finishing " + id + "'s session")
@@ -595,7 +500,11 @@ func (m Model) openRecover(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 			case err != nil:
 				m.setStatus("recover: " + err.Error())
 			case v == "":
-				m.setStatus(id + ": nothing to recover")
+				msg := id + ": nothing to recover"
+				if h := inv.HeldHint(); h != "" {
+					msg += "; " + h
+				}
+				m.setStatus(msg)
 			case len(m.modals) > 0: // a dialog opened meanwhile keeps the keys
 				m.setStatus(id + ": recover read done; press x again")
 			default:
@@ -680,11 +589,18 @@ func (m Model) recoverDone(id string, r chopper.Report, err error) (tea.Model, t
 	case err != nil:
 		m.setStatus("recover: " + err.Error())
 	case r.Verdict == "":
-		m.setStatus(id + ": nothing to recover")
+		msg := id + ": nothing to recover"
+		if r.Held != "" {
+			msg += "; " + r.Held
+		}
+		m.setStatus(msg)
 	default:
 		s := "recovered " + id + ": " + strings.Join(r.Lines, "; ")
 		if len(r.Remaining) > 0 {
 			s += "; still paused " + strings.Join(r.Remaining, ", ")
+		}
+		if r.Held != "" {
+			s += "; " + r.Held
 		}
 		m.setStatus(s)
 	}
@@ -693,11 +609,12 @@ func (m Model) recoverDone(id string, r chopper.Report, err error) (tea.Model, t
 
 // runNow is enter on an AFK row: dispatch a ready AFK bead's owner effort through the same entry point
 // the loop uses, in the background. Eligibility is the loop's parity contract, so a
-// human can't force work through a side door; the one exception (which the CLI and loop lack) is a bead with open
-// blockers, whose confirmed y lets it skip the ready-frontier test (ADR 0142 §7).
+// human can't force work through a side door; the one exception (which the loop lacks) is a bead with open
+// blockers, whose confirmed y lets it skip the ready-frontier test (ADR 0142 §7); the CLI's run-now
+// reaches it with --allow-blocked.
 func (m Model) runNow(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
 	if b.Kind == contract.KindInitiative { // an Initiative has no effort to run (Spec D7)
-		m.setStatus(b.ID + " is an Initiative — a container with no effort to run")
+		m.setStatus(runnow.InitiativeRefusal(b.ID))
 		return m, nil
 	}
 	if why := g.runNowWhy(&b); why != "" {
@@ -754,14 +671,9 @@ func (m Model) transcript(id string) (tea.Model, tea.Cmd) {
 func (m Model) runNowGo(bead bd.Bead, force bool) (tea.Model, tea.Cmd) {
 	crews, ctx := m.crew, m.ctx
 	return m.startAct(bead.ID, "dispatching", func() writeDoneMsg {
-		if err := bd.RefuseLegacyTasks(""); err != nil {
-			return writeDoneMsg{bead.ID, func(m Model) (tea.Model, tea.Cmd) {
-				m.setStatus(err.Error())
-				return m, nil
-			}}
-		}
-		status, crew, r := claimRunNow(ctx, bead, crews, force)
-		if crew != nil { // claimed: hand the effort to a detached host (ADR 0330)
+		res := runnow.Run(runNowIO(), ctx, bead, crews, force)
+		status, r := res.Status, res.Effort
+		if res.Claimed() { // claimed: hand the effort to a detached host (ADR 0330)
 			cmd, outPath, err := spawnRunHost(r)
 			return writeDoneMsg{bead.ID, func(m Model) (tea.Model, tea.Cmd) {
 				if err != nil {
@@ -783,34 +695,18 @@ func (m Model) runNowGo(bead bd.Bead, force bool) (tea.Model, tea.Cmd) {
 // dialog (p reverses it). The status suffix is composed from the bead as seen at
 // press time.
 func (m Model) togglePause(g graphData, b bd.Bead) (tea.Model, tea.Cmd) {
-	if b.Status == "closed" {
-		m.setStatus(b.ID + ": closed beads are never dispatched")
+	anc := ""
+	if bd.PausedBy(b, bd.PausedManual) {
+		anc = g.inheritedPause(&b)
+	}
+	d := bd.DecidePause(b, anc, bd.PauseToggle)
+	if d.Refused != "" {
+		m.setStatus(d.Refused)
 		return m, nil
 	}
-	id, verb, doing, write, done, why := b.ID, "pause", "pausing", bd.Pause, "paused "+b.ID, ""
-	if bd.PausedBy(b, bd.PausedManual) {
+	id, verb, doing, write, done, why := b.ID, "pause", "pausing", bd.Pause, "paused "+b.ID, d.Suffix
+	if d.Unpause {
 		verb, doing, write, done = "unpause", "unpausing", bd.Unpause, "unpaused "+b.ID
-		if anc := g.inheritedPause(&b); anc != "" {
-			why = " — still paused via " + anc
-		} else if b.Kind == contract.KindInitiative {
-			why = " — its member chains resume"
-		} else if b.Container {
-			why = " — its members resume"
-		}
-	} else {
-		if bd.PausedBy(b, bd.PausedForeignHold) {
-			why = " — foreign-hold stays until the loop lifts it"
-		}
-		if b.Kind == contract.KindInitiative { // down every member chain, at any depth
-			why += " — its open member chains are out of dispatch too"
-		} else if b.Container { // the pause cascades through membership (ADR 0081)
-			why += " — its open members are out of dispatch too"
-			if b.Status == "in_progress" {
-				why += "; the running effort continues"
-			}
-		} else if b.Status == "in_progress" {
-			why += " — the running effort continues"
-		}
 	}
 	return m.startAct(id, doing, func() writeDoneMsg {
 		err := write(id, bd.PausedManual)

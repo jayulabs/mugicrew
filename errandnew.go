@@ -19,7 +19,7 @@ func (l *beadList) Set(v string) error { *l = append(*l, v); return nil }
 // born outside with the reason (ADR 0350). It prints the new id, then the placement
 // line; a refused order edge is an error and files nothing.
 func runErrandNew(argv []string, w io.Writer) error {
-	const usage = "usage: mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] --title T --description D"
+	const usage = "usage: mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] [--on <checkpoint>] --title T --description D"
 	fs := flag.NewFlagSet("errand new", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // main prints the error once
 	by := fs.String("drafted-by", "", "the filing crewmate's bead")
@@ -27,12 +27,13 @@ func runErrandNew(argv []string, w io.Writer) error {
 	fs.Var(&after, "after", "a bead the Errand is blocked by (repeatable)")
 	fs.Var(&before, "before", "a bead the Errand blocks (repeatable)")
 	outside := fs.Bool("outside", false, "keep the Errand outside any Initiative")
+	on := fs.String("on", "", "an open Checkpoint to bind the Errand to")
 	title := fs.String("title", "", "")
 	desc := fs.String("description", "", "")
 	if err := fs.Parse(argv); err != nil || fs.NArg() != 0 || *by == "" || *title == "" || *desc == "" {
 		return errors.New(usage)
 	}
-	id, line, err := bd.NewErrand(bd.ErrandFiling{Serializer: bd.AcceptedRace("0459", "3: errand new placement"), Title: *title, Body: *desc, DraftedBy: *by, After: after, Before: before, Outside: *outside})
+	id, line, err := bd.NewErrand(bd.ErrandFiling{Serializer: bd.AcceptedRace("0459", "3: errand new placement"), Title: *title, Body: *desc, DraftedBy: *by, After: after, Before: before, Outside: *outside, On: *on})
 	if err != nil {
 		return fmt.Errorf("errand new: %w", err)
 	}

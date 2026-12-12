@@ -1,0 +1,29 @@
+  open and nothing ships.
+
+  Do you approve the Checkpoint "Go Bubble Tea to-do app saving to
+  versioned JSON in the XDG data dir" for landing?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCooked for 52s · done 3:26 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+[49m
+  [38;2;153;153;153mRan [1m1[0m[38;2;153;153;153m shell command [39m
+
+[38;2;255;255;255m●[39m I closed the Approval as approved, so "Go Bubble Tea to-do app saving
+  to versioned JSON in the XDG data dir" is now cleared to land at
+  commit [38;2;177;185;249mdb6f7373[39m. I saved the Decision Packet to the Approval first,
+  with the commit pin unchanged as its first line. The land gate takes
+  it from here.
+
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ [1mThe work for this session is finished.[0m You may close this chat.
+  [38;2;177;185;249m/exit[39m or hit Ctrl+C twice to close.
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCogitated for 4s · done 3:26 AM[39m
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[39m❯ [2m/exit[0m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

@@ -112,3 +112,6 @@ func (x Relay) Mark() error { return x.r.mark() }
 
 // RemoteName is the graph's remote that points at the relay's store.
 func (x Relay) RemoteName() string { return x.r.remote }
+
+// BoundaryOf is boundaryOf for tests.
+func BoundaryOf(rows [][]string) []string { return boundaryOf(rows) }

@@ -1,0 +1,29 @@
+
+  ➡️ A list with a cursor (↑/↓ or k/j). The keys are:
+  - [38;2;177;185;249ma[39m: opens an input line at the bottom.
+  - Enter: adds the new to-do to the end of the list.
+  - Esc: cancels the input.
+  - Space: toggles the to-do under the cursor between done and undone.
+  - [38;2;177;185;249md[39m: deletes the to-do under the cursor.
+  - [38;2;177;185;249mq[39m or Ctrl+C: quits.
+
+  A help line at the bottom lists the keys.
+
+  ---
+
+  ❓ [1mQ7 - How done to-dos look[0m: How should done to-dos appear?
+
+  ➡️ [38;2;177;185;249m[x][39m followed by dimmed, struck-through text, with [38;2;177;185;249m[[39m [38;2;177;185;249m][39m for open to-dos. Done to-dos stay where they are instead of
+  moving to the bottom.
+
+  ---
+
+  ❓ [1mQ8 - Delete safety[0m: Should deleting ask for confirmation, or offer undo?
+
+  ➡️ No to both: [38;2;177;185;249md[39m deletes immediately. Undo would mean extra state to manage, and the list is small. If you want a
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

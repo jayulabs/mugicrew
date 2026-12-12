@@ -1,0 +1,29 @@
+
+[38;2;255;255;255m●[39m You chose [1m(a)[0m: the change stays on screen, the app keeps running, and it shows an error. My recommendations for the
+  other questions are below so you can approve them. Reply "ok" to take all of them, or name the ones you want changed.
+
+  ❓ [1mQ2 - Where the error shows[0m: The options are in place of the help line, as a banner above the list, or in the title
+  row.
+
+  ➡️ [1mIn[0m [1mplace[0m [1mof[0m [1mthe[0m [1mhelp[0m [1mline[0m, in red: [38;2;177;185;249msave[39m [38;2;177;185;249mfailed:[39m [38;2;177;185;249m<short[39m [38;2;177;185;249merror>[39m [38;2;177;185;249m·[39m [38;2;177;185;249mchanges[39m [38;2;177;185;249mnot[39m [38;2;177;185;249msaved[39m. This keeps the layout in ADR
+  0002 (todo-screen-bottom-prompt…) as it is, so no rows shift. While the add input is open, the input row wins. The
+  error comes back when the input closes, because the file is still out of date.
+
+  ---
+
+  ❓ [1mQ3 - How long the error stays[0m: Until the next successful save, or until a key is pressed?
+
+  ➡️ [1mUntil[0m [1mthe[0m [1mnext[0m [1msuccessful[0m [1msave.[0m If a keypress cleared it, you could hide the only sign that the file is out of
+  date. A successful save clears it, because the whole list is then written.
+
+  ---
+
+  ❓ [1mQ4 - Retrying[0m: Is the next change retried as normal, and is there a retry key?
+
+  ➡️ [1mEvery[0m [1mlater[0m [1mchange[0m [1mtries[0m [1ma[0m [1mfull[0m [1msave[0m [1mas[0m [1mnormal,[0m [1mand[0m [1mthere[0m [1mis[0m [1mno[0m [1mretry[0m [1mkey.[0m Toggling an item twice already forces a
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

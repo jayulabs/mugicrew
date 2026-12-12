@@ -403,7 +403,7 @@ tab's HITL sessions waiting on you and, after them in the same band, its Dead se
 start from that tab now; on Execute that includes every open, unblocked Errand, wherever
 it sits), then its paused band: leaves carrying their own paused:* label that are
 otherwise ready (not blocked, Live, waiting, launching or exited), HITL and AFK alike
-(on Execute, every open Checkpoint member; AFK beads join only this band); on every tab it lists every
+(on Execute, every open Checkpoint member; AFK beads join only this band, and so does an open Build held behind mainline by the verdict's computed behind-mainline cause, ADR 0420: it carries no own paused:* label, is not blocked and has no live, launching or exited session, wears the Checkpoints-section row's cause hint, and r on it requests the rebase); on every tab it lists every
 own-paused, otherwise-ready bead whose home tab is that tab (ADR 0183), whatever container it sits under; each tab's
 own container kind joins it when own-paused, open and unblocked: Ideate's P0–P2 Initiatives
 (as ADR 0180's combined row; a P3 or P4 one is Actionable only while its cut session waits or is dead, ADR 0314, ADR 0439), Defog's Charts and Execute's Checkpoints (as their
@@ -1158,12 +1158,26 @@ when the URL is unknown).
     value-free `passed` per step, `amended` for an approved rewrite, one
     `stuck` on a stuck exit.
     Ordered only by `blocks` edges: after a land (blocked by the Checkpoint),
-    before a land (the Checkpoint blocked by it), after another Errand, or
-    after a Build's work (blocked by each Build that delivers it).
+    before a land (the Checkpoint blocked by it), after another Errand,
+    after a Build's work (blocked by each Build that delivers it), or
+    before a Build's work (each Build that delivers it blocked by the Errand;
+    implies before a land) (ADR 0507).
     A Spec's `## Errands` entry may adopt an existing open Errand by id (`errand:
     <id>`): slicing files no duplicate and only adds its ordering edges.
+    An Errand may be **bound** to one open Checkpoint by a `checkpoint:<id>`
+    label: a link, never membership, independent of its ordering (ADR 0505).
   - _Operations:_ only a human launches or resumes it (`enter`/`b`); the loop never
-    does. The guide runs at the repo root, re-runs every Check to find where it
+    does. The guide runs at the repo root (a bound Errand's runs instead in a
+    tree Go cuts detached at its Checkpoint's current tip at every launch or
+    resume, told its path and sha, never committing in it; the tree holds no
+    branch, so integrate is never Held, and is force-removed when the session
+    ends. At every launch the binding's fate is read first: a Checkpoint that
+    **landed** cuts no tree and the guide runs at the repo root with one note
+    that mainline now carries the work; one **closed without landing**, or
+    **stranded** (it has a Remnant, open or exited by offshoot or drop, so
+    mainline lacks the stranded work), refuses the launch naming it and why,
+    before any claim or tree; a respin re-binds it to the respin Checkpoint),
+    re-runs every Check to find where it
     is, and closes the Errand itself, with reason `completed`, only after a final
     all-checks pass and the human's in-session yes. The one exception to "only
     the guide closes it" is Go's hold clearing step, for a Hold Errand only and
@@ -1187,7 +1201,7 @@ when the URL is unknown).
     0114, ADR 0115, ADR 0116, ADR 0117, ADR 0118, ADR 0335, ADR 0342, ADR 0350.
     Existing `kind:task` beads, closed included, are relabelled by `mugicrew
     doctor fix`; the loop refuses to start while any remain (ADR 0355).
-  - _History:_ named Task until ADR 0354.
+  - _History:_ named Task until ADR 0354; gained the Checkpoint binding in ADR 0505.
   - _Avoid:_ "Task" (bd's issue type, Claude Code's Task tools), "chore",
     "runbook"/"playbook", "TODO", "manual".
 - **Hold Errand** — an Errand Go files to block a container or Rollback until a
@@ -1576,7 +1590,7 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   _finished_, and every TUI sees it, because the session itself reports it
   (ADR 0108). _Avoid:_ calling it "pending" or "in flight", which name a TUI's
   own writes that are not finished yet (ADR 0107).
-- **Detached session** — a HITL session the TUI launched that keeps running as
+- **Detached session** — a HITL session launched on mugicrew's tmux server by the TUI or by `mugicrew session launch`, that keeps running as
   a live process while no one is attached, and can outlive the TUI. At most one
   per bead. Its verdict is _alive_, _exited_ (with its exit status) or _gone_
   (no longer running and not listed, for example after a reboot; not resumable). Only a
@@ -1584,6 +1598,12 @@ Owner is distinct from two bd-native facts it is easy to conflate:
   resumed or dropped. A clean exit ends it outright and frees both (ADR 0037).
   _Avoid:_ "background session" for one started with `b` (ADR 0100): it is an
   ordinary detached session, and no TUI runs in the background.
+- **Launch lock** — the per-bead lock every HITL launch holds across its fresh
+  read, its decision, its claim and its start or resume, and releases before any
+  attach. One file per bead beside the tmux socket, held by flock, so a launcher
+  that dies releases it. A second launcher waits up to 60 seconds, then refuses
+  naming the file. It is not the per-effort flock, whose presence means an AFK
+  effort is live (ADR 0440). _Avoid:_ "session lock".
 - **Done (HITL session)** — the session's bead is closed. The session may still
   be alive. Done is the cue to `/exit`, and the session's status bar says so
   (ADR 0066). _Avoid:_ calling a session done because the agent said so, or

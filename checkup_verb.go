@@ -16,10 +16,10 @@ import (
 	"jayulabs.org/mugicrew/eventlog"
 	"jayulabs.org/mugicrew/graphsync"
 	"jayulabs.org/mugicrew/hitlclaim"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/session"
-	"jayulabs.org/mugicrew/tui"
 )
 
 // checkupIO is runCheckup's chopper and session seams, a var so main's tests script
@@ -27,7 +27,7 @@ import (
 // bdtest graph.
 type checkupIO struct {
 	Refusal func(target bd.Bead) error
-	Launch  func(checkupID string) error
+	Launch  func(checkupID string, detach bool) error
 }
 
 var checkupSeams = checkupIO{
@@ -35,32 +35,33 @@ var checkupSeams = checkupIO{
 	Launch:  launchCheckup,
 }
 
-const checkupUsage = "usage: mugicrew checkup <bead> [--problem \"<one line>\"]"
+const checkupUsage = "usage: mugicrew checkup <bead> [--problem \"<one line>\"] [--detach]"
 
 // runCheckup is `mugicrew checkup <bead> [--problem P]` (ADR 0274 §1): it reads the
 // target, refuses or finds-or-files its Checkup, fences the target with
 // paused:checkup, then starts (or resumes) the HITL session and attaches the
-// terminal. Every refusal is exit 1; there is no --force.
-func runCheckup(argv []string, errw io.Writer) int {
+// terminal. With --detach it starts or resumes the session, skips the attach, prints
+// one line naming the Checkup and exits 0. Every refusal is exit 1; there is no --force.
+func runCheckup(argv []string, out, errw io.Writer) int {
 	if len(argv) > 0 && argv[0] == "close" {
 		return runCheckupClose(argv[1:], errw)
 	}
 	fs := flag.NewFlagSet("checkup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	problem := fs.String("problem", "", "the symptom, one line")
-	var id string
-	err := fs.Parse(argv)
-	if err == nil && fs.NArg() > 0 { // the id may sit before the flags
-		id = fs.Arg(0)
-		err = fs.Parse(fs.Args()[1:])
-	}
-	if err != nil || id == "" || fs.NArg() > 0 {
+	detach := fs.Bool("detach", false, "start or resume the session without attaching")
+	id, err := parseIDAndFlags(fs, argv)
+	if err != nil {
 		fmt.Fprintln(errw, checkupUsage)
 		return 1
 	}
-	if err := checkup(checkupSeams, id, *problem); err != nil {
+	ckID, err := checkup(checkupSeams, id, *problem, *detach)
+	if err != nil {
 		fmt.Fprintln(errw, err)
 		return 1
+	}
+	if *detach {
+		fmt.Fprintf(out, "%s: session running, detached\n", ckID)
 	}
 	return 0
 }
@@ -76,13 +77,8 @@ func runCheckupClose(argv []string, errw io.Writer) int {
 	fs := flag.NewFlagSet("checkup close", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reason := fs.String("reason", "", "the close reason")
-	var id string
-	err := fs.Parse(argv)
-	if err == nil && fs.NArg() > 0 { // the id may sit before the flags
-		id = fs.Arg(0)
-		err = fs.Parse(fs.Args()[1:])
-	}
-	if err != nil || id == "" || fs.NArg() > 0 || !chopper.SessionReasonOK(*reason) {
+	id, err := parseIDAndFlags(fs, argv)
+	if err != nil || !chopper.SessionReasonOK(*reason) {
 		fmt.Fprintln(errw, checkupCloseUsage)
 		return 1
 	}
@@ -112,20 +108,71 @@ func runCheckupClose(argv []string, errw io.Writer) int {
 	return 0
 }
 
-func checkup(x checkupIO, id, problem string) error {
+// checkup files or finds the target's Checkup, fences the target and launches the
+// session; it returns the Checkup's id.
+func checkup(x checkupIO, id, problem string, detach bool) (string, error) {
 	target, err := bd.Show(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ckID, err := chopper.FileCheckup(chopper.CheckupFiling{Refusal: x.Refusal, OpenOn: bd.OpenCheckupOn, New: bd.NewCheckupUnder, Fence: bd.Pause}, target, problem)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return x.Launch(ckID)
+	return ckID, x.Launch(ckID, detach)
 }
 
-// launchCheckupLocked is the read, choice and start of launchCheckup, run under the launch lock.
-func launchCheckupLocked(id string) error {
+// checkupLaunchIO is launchCheckup's seams, a var so main's tests script them.
+type checkupLaunchIO struct {
+	Lock    func(id string) (release func(), err error)
+	Prepare func(id string) error // read, claim, start or resume: everything under the lock
+	Attach  func(id string) error
+}
+
+var checkupLaunchSeams = checkupLaunchIO{
+	Lock:    launchlock.Lock,
+	Prepare: prepareCheckup,
+	Attach:  attachSession,
+}
+
+// launchCheckup starts the Checkup's HITL session on the repo's tmux server, or
+// resumes an exited one, and attaches this terminal to it. It holds the bead's
+// launch lock around its own read, claim and start, so it cannot delete a racing
+// launcher's Drafts, and releases it before attaching, so an attached terminal
+// never blocks another launcher (ADR 0440 (mugicrew-every-hitl-launch-holds-a-per-
+// bead-launch-lock…) §2, §5). It stays off the shared launch path.
+func launchCheckup(id string, detach bool) error {
+	return launchCheckupWith(checkupLaunchSeams, id, detach)
+}
+
+// With detach the session is started or resumed and the attach is skipped.
+func launchCheckupWith(x checkupLaunchIO, id string, detach bool) error {
+	release, err := x.Lock(id)
+	if err != nil {
+		return err
+	}
+	err = x.Prepare(id)
+	release()
+	if err != nil {
+		return err
+	}
+	if detach {
+		return nil
+	}
+	return x.Attach(id)
+}
+
+// attachSession attaches this terminal: by switch-client from inside the private
+// server, else by an attach-session as bare mugicrew does.
+func attachSession(id string) error {
+	if inside, err := session.Inside(); err == nil && inside {
+		return session.SwitchTo(id)
+	}
+	return session.Attach(id)
+}
+
+// prepareCheckup reads the Checkup and its session and starts or resumes it.
+func prepareCheckup(id string) error {
 	b, err := bd.Show(id)
 	if err != nil {
 		return err
@@ -139,7 +186,7 @@ func launchCheckupLocked(id string) error {
 	case session.Alive:
 	case session.Exited:
 		pctx, err := ctx.ForProfile(s.Profile)
-		if err := tui.RefuseProfile(b, s.Profile, "resume", err); err != nil {
+		if err := launch.RefuseProfile(b, s.Profile, "resume", err); err != nil {
 			return err
 		}
 		if err := session.Resume(b, s, pctx.Harness()); err != nil {
@@ -153,26 +200,11 @@ func launchCheckupLocked(id string) error {
 	return nil
 }
 
-// launchCheckup starts the Checkup's HITL session on the repo's tmux server, or
-// resumes an exited one, and attaches this terminal to it: by switch-client from
-// inside the private server, else by an attach-session as bare mugicrew does.
-func launchCheckup(id string) error {
-	// The read, the choice and the claim and start run under the bead's launch lock
-	// (ADR 0440 §5), released before the attach below.
-	if err := launchlock.With(id, func() error { return launchCheckupLocked(id) }); err != nil {
-		return err
-	}
-	if inside, err := session.Inside(); err == nil && inside {
-		return session.SwitchTo(id)
-	}
-	return session.Attach(id)
-}
-
 // startCheckup claims b (unless it is an idle in_progress Checkup being rejoined)
 // and starts its session; a failed start releases the claim (ADR 0034).
 func startCheckup(ctx appCtx, b bd.Bead) error {
 	pctx, profile, err := ctx.ForKind(b.Kind)
-	if err := tui.RefuseProfile(b, profile, "hitl", err); err != nil {
+	if err := launch.RefuseProfile(b, profile, "hitl", err); err != nil {
 		return err
 	}
 	if b.Status == "in_progress" && bd.ClaimedElsewhere(b.Assignee) {

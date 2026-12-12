@@ -52,6 +52,9 @@ If it fails with *already exists* or *1213*, re-run the same create: nothing was
        mugicrew errand new --drafted-by %[1]s --after <chartID> \
          --title "..." --description "<its ## Steps body>"
 
+   Never pass `--on`: no Checkpoint exists yet, so an Errand is bound only by an `on: checkpoint`
+   line on the Spec's `## Errands` entry, which slicing resolves.
+
 5. **Record, integrate and close**: run `mugicrew integrate` in this tree.
    Its exits:
 

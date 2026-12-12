@@ -15,7 +15,9 @@ package session
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/cfglayer"
@@ -39,9 +41,19 @@ func Placement(b bd.Bead) (cwd string, teardown func(), err error) {
 // placeTree is Placement plus the worktree path ("" for a repo-root leaf), which the
 // tmux launch hands hitl-run so a clean exit can tear exactly that tree down.
 func placeTree(b bd.Bead) (cwd, worktree string, teardown func(), err error) {
+	t, ok := takeBound(b.ID) // PlaceBound decided it for the guide's prompt
+	if ok && t.Path != "" {
+		return t.Path, t.Path, t.down, nil
+	}
 	d, err := route.Route(b)
 	if err != nil {
 		return "", "", func() {}, err
+	}
+	if d.Reads && !ok { // a bound Errand's fate is decided by PlaceBound at launch, never here
+		return "", "", func() {}, fmt.Errorf("%s is a bound Errand: PlaceBound must run before its Start", b.Title)
+	}
+	if ok {
+		d = route.Destination{Placement: route.RepoRoot} // landed: mainline carries the work
 	}
 	if d.Placement != route.RepoRoot {
 		wt, td, err := CutTree(b.ID, d)
@@ -154,4 +166,115 @@ func cutNested(id string, d route.Destination, r git.Repo, dir string) (string, 
 		return "", nil, err
 	}
 	return host, func() { childDown(); hostDown() }, nil
+}
+
+// BoundTree is a bound Errand's placement. Path is where the guide's Steps run and Sha
+// the Checkpoint tip it was cut at (read off the tree, so a push racing the cut never
+// disagrees with what the tree holds); down is the teardown. A binding whose Checkpoint
+// landed has no tree: Path is "", the guide runs at the repo root, and Landed names
+// that Checkpoint for the prompt's note.
+type BoundTree struct {
+	Path, Sha, Landed string
+	down              func()
+}
+
+// treeHead is the commit a cut tree's HEAD is at, a seam for tests with a fake cut.
+var treeHead = func(path string) (string, error) { return git.Repo(path).Head("HEAD") }
+
+// checkpointLanded reads whether cp's Checkpoint: trailer is on its mainline (the
+// Context's landed reading), a seam for tests.
+var checkpointLanded = func(cp bd.Bead) (bool, error) {
+	_, landed, err := contexts.Landed(cp, git.TrailerFor(string(contract.KindCheckpoint), cp.ID), git.LandedBase)
+	return landed, err
+}
+
+// pending holds placements PlaceBound made that no Start has taken yet, by bead id:
+// Brook's prompt names the tree, so it is cut before the launch command is composed.
+var pending = struct {
+	sync.Mutex
+	m map[string]BoundTree
+}{m: map[string]BoundTree{}}
+
+// PlaceBound places bead b when b is a bound Errand (route reads it as a Detached
+// reader of its Checkpoint's branch) and holds the result for the Start that follows,
+// which takes it instead of placing again. The binding's fate is resolved first, at
+// every launch: an open Checkpoint is cut at its current tip; a landed one cuts nothing
+// (the guide runs at the repo root, t.Landed set); one closed without landing, or
+// stranded, refuses the launch. ok is false, with nothing cut, for any other bead. A
+// caller whose launch fails before Start calls ReleaseBound.
+func PlaceBound(b bd.Bead) (t BoundTree, ok bool, err error) {
+	d, err := route.Route(b)
+	if err != nil || !d.Reads {
+		return BoundTree{}, false, err
+	}
+	ReleaseBound(b.ID) // a stale cut of an earlier attempt
+	if t, err = placeBoundFate(b, d); err != nil {
+		return BoundTree{}, false, err
+	}
+	pending.Lock()
+	pending.m[b.ID] = t
+	pending.Unlock()
+	return t, true, nil
+}
+
+// placeBoundFate resolves the bound Checkpoint's fate, then cuts or not.
+func placeBoundFate(b bd.Bead, d route.Destination) (BoundTree, error) {
+	_, cid := git.ParseBranchName(d.Branch)
+	cp, err := bd.Show(cid)
+	if err != nil {
+		return BoundTree{}, err
+	}
+	landed, err := checkpointLanded(cp)
+	if err != nil {
+		return BoundTree{}, err
+	}
+	if landed {
+		// A strand landed the Checkpoint early: mainline lacks the stranded work, so a
+		// Checkpoint with a Remnant is not landed whole (ADR 0505 §5-6, Spec Further Notes).
+		rem, has, err := bd.RemnantOf(cid)
+		if err != nil {
+			return BoundTree{}, err
+		}
+		switch {
+		case has && rem.Open():
+			return BoundTree{}, fmt.Errorf("%s is bound to Checkpoint %s, which landed stranded: its Remnant %s is still open", b.Title, cp.Title, rem.Title)
+		case has:
+			return BoundTree{}, fmt.Errorf("%s is bound to Checkpoint %s, which landed stranded and its Remnant %s closed (%s): the stranded work is not on mainline", b.Title, cp.Title, rem.Title, rem.CloseReason)
+		}
+		return BoundTree{Landed: cid}, nil
+	}
+	if !cp.Open() {
+		return BoundTree{}, fmt.Errorf("%s is bound to Checkpoint %s, which closed without landing (%s)", b.Title, cp.Title, cp.CloseReason)
+	}
+	path, down, err := CutTree(b.ID, d)
+	if err != nil {
+		return BoundTree{}, err
+	}
+	head := path
+	if len(declaredRepos(".")) > 0 {
+		if child := contexts.ChildTree(cp, path); child != "" {
+			head = child
+		}
+	}
+	sha, err := treeHead(head)
+	if err != nil {
+		down()
+		return BoundTree{}, err
+	}
+	return BoundTree{Path: path, Sha: sha, down: down}, nil
+}
+
+// ReleaseBound tears down the tree PlaceBound cut for id when no Start took it.
+func ReleaseBound(id string) {
+	if t, ok := takeBound(id); ok && t.down != nil {
+		t.down()
+	}
+}
+
+func takeBound(id string) (BoundTree, bool) {
+	pending.Lock()
+	defer pending.Unlock()
+	t, ok := pending.m[id]
+	delete(pending.m, id)
+	return t, ok
 }

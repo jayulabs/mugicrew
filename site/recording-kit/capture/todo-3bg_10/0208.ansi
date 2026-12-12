@@ -1,0 +1,29 @@
+  [1mChange:[0m Tests (~1,300 lines)
+  [1mWhere:[0m [38;2;177;185;249m*_test.go[39m in each package and [38;2;177;185;249mmain_test.go[39m
+  [1mWhy:[0m Spec's Testing Decisions: disk JSON, View output, exit code
+    and stderr
+
+  11 files, +1,887 lines, nothing deleted.
+
+  [38;2;177;185;249mmain.go ──load──▶ store.Load ──▶ screen.Model ──run──▶ tea.Program[39m
+                                     [38;2;177;185;249m│ on change: todolist op → [39m
+  [38;2;177;185;249msave(items) → store.Save[39m
+                                     [38;2;177;185;249m│ on quit:   if saveErr, try save
+[39m  [38;2;177;185;249monce more[39m
+  [38;2;177;185;249mmain.go ◀── final save outcome ────┘  → exit 0, or stderr + non-zero[39m
+
+  [1mEvidence[0m
+
+  - [1mClean Review[0m of this Checkpoint passed at
+    [38;2;177;185;249mdb6f7373e68dce785aa633c1ddb5e76f0a803ec1[39m (the pin above). The pin
+    is the live tip of [38;2;177;185;249mcheckpoint/todo-3bg[39m.
+  - [38;2;177;185;249mgo vet ./...[39m passes, and so does [38;2;177;185;249mgo test ./...[39m at the pin, re-run
+    for this Packet: [38;2;177;185;249mexample.com/todo[39m, [38;2;177;185;249minternal/screen[39m, [38;2;177;185;249minternal/store[39m
+    and [38;2;177;185;249minternal/todolist[39m all report [38;2;177;185;249mok[39m.
+  - The tests cover the Spec's list: store round-trip, missing file,
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

@@ -1,0 +1,29 @@
+  [38;2;177;185;249m~/.local/share/todo/todos.json[39m when [38;2;177;185;249mXDG_DATA_HOME[39m is unset or empty? The app would create the [38;2;177;185;249mtodo/[39m folder on the
+  first save.
+
+  ➡️ Yes, exactly that, with a [38;2;177;185;249mtodo/[39m subfolder rather than a bare [38;2;177;185;249mtodos.json[39m in the data dir.
+
+  ---
+
+  ❓ [1mQ3′: Override.[0m "One" file: does that mean no [38;2;177;185;249m--file[39m flag and no [38;2;177;185;249mTODO_FILE[39m env var? Tests would point [38;2;177;185;249mXDG_DATA_HOME[39m
+  at a temp directory instead.
+
+  ➡️ No override.
+
+  ---
+
+  ❓ [1mQ4: When it's written.[0m Is the file saved after every add, toggle and delete, or only on clean quit?
+
+  ➡️ After every change.
+
+  ---
+
+  ❓ [1mQ5: Atomic write.[0m Should each save write a temp file in the same folder, fsync it and rename it into place, or
+  overwrite the file in place?
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

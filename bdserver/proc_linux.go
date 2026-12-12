@@ -19,8 +19,14 @@ const RewriteSupported = true
 var procDir = "/proc"
 
 // lockOwners is the pid of every FLOCK WRITE owner, in /proc/locks, of lock's
-// dev:inode. The dev field is hex major:minor and is compared with the file's
-// st_dev, not only the inode. A missing lock file means no database yet: no owner.
+// inode. The dev field (hex major:minor) is only a fast path: a row whose dev
+// equals the file's st_dev is accepted as is. A row whose inode matches but
+// whose dev does not is confirmed by fd: its pid is kept only if one of its
+// open fds is the same file as lock. This is what decides a dev mismatch
+// because btrfs subvolumes report their own anonymous dev in stat, while
+// /proc/locks reports the superblock's. A pid that has vanished is a stale row
+// and dropped; a pid whose fd table can't be read is an error, never a guess.
+// A missing lock file means no database yet: no owner.
 func lockOwners(lock string) ([]int, error) {
 	fi, err := os.Stat(lock)
 	if os.IsNotExist(err) {
@@ -54,16 +60,44 @@ func lockOwners(lock string) ([]int, error) {
 		mj, e1 := strconv.ParseUint(parts[0], 16, 64)
 		mn, e2 := strconv.ParseUint(parts[1], 16, 64)
 		in, e3 := strconv.ParseUint(parts[2], 10, 64)
-		if e1 != nil || e2 != nil || e3 != nil || mj != major || mn != minor || in != ino {
+		if e1 != nil || e2 != nil || e3 != nil || in != ino {
 			continue
 		}
 		pid, err := strconv.Atoi(fs[4])
 		if err != nil {
 			continue
 		}
+		if mj != major || mn != minor {
+			ok, err := holdsFd(pid, fi)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
 		pids = append(pids, pid)
 	}
 	return pids, sc.Err()
+}
+
+// holdsFd reports whether one of pid's open fds is the file fi. A pid that is
+// gone holds nothing; an fd table that can't be read is an error naming pid.
+func holdsFd(pid int, fi os.FileInfo) (bool, error) {
+	dir := filepath.Join(procDir, strconv.Itoa(pid), "fd")
+	fds, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading pid %d's fds: %w", pid, err)
+	}
+	for _, fd := range fds {
+		if st, err := os.Stat(filepath.Join(dir, fd.Name())); err == nil && os.SameFile(fi, st) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // listeners is pid's LISTEN (0A) sockets: the /proc/net/tcp and tcp6 rows whose

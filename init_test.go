@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"jayulabs.org/mugicrew/internal/reap"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,6 +293,7 @@ func TestInitRealBd(t *testing.T) {
 	t.Cleanup(bd.Use(bd.CLI())) // over initWS's stubbed graph resolver
 	t.Setenv("BEADS_DIR", "")   // restored on cleanup
 	os.Unsetenv("BEADS_DIR")    // an ambient BEADS_DIR would aim bd at the real graph
+	reap.Reap(t, e.dir)
 	t.Cleanup(func() { exec.Command("bd", "-C", e.dir, "dolt", "stop").Run() })
 	head := func() string {
 		o, _ := exec.Command("git", "-C", e.dir, "rev-parse", "HEAD").Output()

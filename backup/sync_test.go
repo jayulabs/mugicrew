@@ -26,7 +26,7 @@ func TestSyncVariantsAllRefuseANonOwnedGraph(t *testing.T) {
 	seen := stub(t, map[string]string{"dolt_remotes": "url\nfile:///mnt/bk\n"}, nil)
 	for name, run := range map[string]func() (Outcome, error){
 		"Sync":      func() (Outcome, error) { return Sync("b", "cli") },
-		"SyncForce": func() (Outcome, error) { return SyncForce("b", "cli") },
+		"SyncForce": func() (Outcome, error) { o, _, _, err := SyncForce("b", "cli", ""); return o, err },
 		"SyncHolding": func() (Outcome, error) {
 			lock, err := TakeLock()
 			if err != nil {

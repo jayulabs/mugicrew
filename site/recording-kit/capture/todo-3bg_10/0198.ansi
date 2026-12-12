@@ -1,0 +1,29 @@
+[48;2;55;55;55m  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you [39m
+  [38;2;255;255;255mfinished your outcome and left the close to mugicrew), print exactly[39m
+  [38;2;255;255;255mthese four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this [39m
+  [38;2;255;255;255mchat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[49m  [38;2;153;153;153mRead [1m2[0m[38;2;153;153;153m files, ran [1m4[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m Gathered everything; tests pass at the pin. Writing the Decision
+  Packet now.
+
+[38;2;153;153;153m [39m Open the packet in a side pane if configured
+[38;2;153;153;153m  ⎿  $ echo "PANE=[$MUGICREW_HITL_PANE] [39m
+     [38;2;153;153;153mR=${MUGICREW_MD_RENDERER:-mugicrew doc-pane}"; [39m
+     [38;2;153;153;153mR="${MUGICREW_MD_RENDERER:-mugicrew doc-pane}"; command -v ${R%% [39m
+     [38;2;153;153;153m*}; if [ -n "$MUGICREW_HITL_PANE" ] && command -v ${R%% *} [39m
+     [38;2;153;153;153m>/dev/null; then tmux -S "${MUGICREW_HITL_PANE%%,*}" split-window
+[39m     [38;2;153;153;153m-t "${MUGICREW_HITL_PANE#*,…[39m
+
+[38;2;215;119;87m✶[39m [38;2;215;119;87mStewing… [38;2;153;153;153m(44s · ↓[39m [38;2;153;153;153m3.4k tokens · thinking)[39m
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

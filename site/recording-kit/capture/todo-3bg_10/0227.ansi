@@ -1,0 +1,29 @@
+    ctrl+v and cursor blink) was dropped with no feedback. Fixed: every
+    message except a window resize now goes to the input. A test
+    pastes "Buy milk" and checks the saved list.
+  - [1mNits and smells from the first slice review[0m:
+    - Accepted: every bottom row (help line, add row and error) is now
+      cut to the terminal width, so a narrow terminal can't shift the
+      layout (with a test).
+    - Accepted: added comments on the Spec's [38;2;177;185;249mh - 5[39m, on a missing
+      version being read as 1, and on the scroll offset being settled
+      in Update.
+    - Declined: moving [38;2;177;185;249mItem[39m out of [38;2;177;185;249mstore[39m so todolist doesn't import it.
+      The Spec puts [38;2;177;185;249mItem[39m in the store, and the critique allowed
+      leaving it.
+
+  No Pivots, Amendments, gate-build failures or Landing conflicts.
+
+  [1mApproval History[0m
+
+  This is the first Approval on this Checkpoint.
+
+  ---
+
+  You can ask me about any file in the change, ask for edits to the
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

@@ -1,0 +1,15 @@
+{
+  "mugicrew": "0.8.0",
+  "sessionMugicrew": "0.8.0",
+  "chartCountsSurveyed": "fog 1 · HITL 2 · AFK 1",
+  "claudeCode": "2.1.345",
+  "go": "1.26.11",
+  "afkSeconds": {
+    "research": 113,
+    "builds": 897,
+    "land": 36
+  },
+  "chartCounts": "fog 0 · HITL 1 · AFK 0",
+  "planUsage": "6",
+  "planUsageUnverified": "6 is the old absolute '% used' reading, not the run's delta: replace it from the delta at the next re-record"
+}

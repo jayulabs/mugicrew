@@ -1,0 +1,29 @@
+  ➡️ (a) after every change. A tiny file makes it free.
+
+  ---
+
+  ❓ [1mQ5:[0m [1mAtomic[0m [1mwrite.[0m How is each save written?
+  - (a) Atomic: write a temp file in the same directory, fsync it, then rename it over the real file. A crash mid-write
+    leaves either the old list or the new one, never a half-written file.
+  - (b) Plain overwrite in place. A crash mid-write can truncate the file, which then counts as corrupt on next start
+    (see Q7).
+
+  ➡️ (a) atomic.
+
+  ---
+
+  ❓ [1mQ6:[0m [1mMissing[0m [1mfile[0m [1mat[0m [1mstartup.[0m The file doesn't exist, as on the first run or after you deleted it. What happens?
+  - (a) Start with an empty list silently. The file is created on the first change.
+  - (b) Start empty and show a one-line notice such as "new list at <path>".
+  - (c) Create an empty file immediately at startup.
+
+  ➡️ (a) start empty silently, and write nothing until the first change.
+
+  ---
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

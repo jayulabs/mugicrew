@@ -35,6 +35,7 @@ Crew docs: when your prompt names one, open {{CREWDOCS}}/<name> with the Read to
 - tdd.md: test-first
 - checkpoint-rules.md: Spec, Critiques, pivots
 - signal-filing.md: file a Signal
+- report-filing.md: file upstream
 - vocabulary.md: terms
 - sequence-number.md, sequence-renumber.md: numbering
 - approval-body.md: Packet

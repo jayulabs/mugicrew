@@ -1,0 +1,29 @@
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m The prototype is running in the pane beside this chat, with three
+  layouts (A, B, C) and F1–F4 to switch layouts, scrolling style and
+  sample data. Press Enter in the pane to restart it if you've quit.[38;2;153;153;153m [39m
+  [38;2;153;153;153m· summary[39m
+
+───────────────────────────────────────────────────────────────────────
+  [1mAsk[0m  Input ✔   Done look ✔   Delete ✔  [1;7m Help+scroll [0m  Submit
+
+  [2m│[0m Two smaller choices, help line and scrolling (F3 switches
+  [2m│[0m scrolling, F4 loads 40 to-dos). Which do you want?
+  [38;2;177;185;249m❯[39m [38;2;153;153;153m1.[39m [38;2;177;185;249mFull help, line scroll[39m
+       [38;2;153;153;153mThe key help is always shown at the bottom, and the list [39m
+       [38;2;153;153;153mscrolls one line at a time (drawn directly).[39m
+    [38;2;153;153;153m2.[39m Full help, page jump
+       [38;2;153;153;153mThe key help is always shown, and the list jumps a page at a [39m
+       [38;2;153;153;153mtime (bubbles/list as it is).[39m
+    [38;2;153;153;153m3.[39m ? toggles, line scroll
+       [38;2;153;153;153mA short hint plus ? for the full help, and the list scrolls [39m
+       [38;2;153;153;153mone line at a time.[39m
+    [38;2;153;153;153m4.[39m ? toggles, page jump
+       [38;2;153;153;153mA short hint plus ? for the full help, and the list jumps a [39m
+       [38;2;153;153;153mpage at a time.[39m
+    [38;2;153;153;153m5. Type something else[39m
+
+  [38;2;153;153;153m↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel[39m
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─

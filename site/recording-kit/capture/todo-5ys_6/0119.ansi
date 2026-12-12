@@ -1,0 +1,29 @@
+[48;2;55;55;55m
+  [38;2;255;255;255mResolve only THIS approval bead, and only by closing it approved on an explicit[39m
+  [38;2;255;255;255mhuman OK, or retiring it through `mugicrew approval rework` on an explicit OK.[39m
+  [38;2;255;255;255mYou write the Decision Packet and present it; you never author code, never alter[39m
+  [38;2;255;255;255mthe pin, and never touch any other bead except raising an offshoot Signal on the[39m
+  [38;2;255;255;255mhuman's yes.[39m
+
+
+  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you finished your outcome and left the close to mugicrew),[39m
+  [38;2;255;255;255mprint exactly these four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this chat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[49m  [38;2;153;153;153mRead [1m2[0m[38;2;153;153;153m files, ran [1m5[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m Assembling the Chart Packet now: pin matches the branch tip, this is the first Approval, and the diff is four docs
+  (three ADRs plus one research doc).
+
+[38;2;153;153;153m●[39m Running [1m1[0m shell command…
+
+[38;2;215;119;87m✻[39m [38;2;215;119;87mBooping… [38;2;153;153;153m(26s · ↓[39m [38;2;153;153;153m2.1k tokens)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)[0m
+

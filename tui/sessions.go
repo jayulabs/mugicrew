@@ -29,28 +29,25 @@ type sessRow struct {
 	waiting bool
 	start   time.Time
 	state   string
+	session string // the tmux session's own name, which swaps a bead id's dots
 	b       bd.Bead
 }
 
-// sessionRows derives the modal's rows from the live snapshot: every alive or exited
-// detached session not closing (a closed bead only when alive: done, ADR 0067 §4), the waiting ones first (longest
-// first), then the rest newest first; and the AFK efforts (alive, no detached session),
-// newest claim first.
-func (m Model) sessionRows() (hitl, afk []sessRow) {
-	g := m.gateData()
+// hitlSessionRows derives the HITL rows from plain inputs, the one function the Sessions
+// modal and `mugicrew session list` both read: every alive or exited detached session not
+// closing (a closed bead only when alive: done, ADR 0067 §4); AFK efforts have no session
+// and are left out. The waiting ones come first, ordered by waitSince (when each wait was
+// first seen; a row with none falls back to its start time), then the rest newest first.
+func hitlSessionRows(beads []bd.Bead, sessions map[string]session.Info, waitSince map[string]time.Time) []sessRow {
 	var rows []sessRow
-	for _, b := range m.beads {
-		s := m.sessions[b.ID]
+	for _, b := range beads {
+		s := sessions[b.ID]
 		closed := b.Status == "closed"
-		if !s.Has() && g.liveOf(&b) == alive {
-			afk = append(afk, sessRow{b: b, start: cmp.Or(b.Started, b.Created), state: "running"})
-			continue
-		}
 		// a closed bead keeps its row only as a done session (alive, waiting on /exit)
 		if !s.Has() || (closed && s.State != session.Alive) || (s.State == session.Alive && s.Closing) {
 			continue
 		}
-		r := sessRow{b: b, start: cmp.Or(b.Started, b.Created), state: "working"}
+		r := sessRow{b: b, start: cmp.Or(b.Started, b.Created), state: "working", session: s.Session}
 		switch w := humanWait(s, closed); {
 		case closed:
 			r.state = doneLook.word
@@ -71,12 +68,24 @@ func (m Model) sessionRows() (hitl, afk []sessRow) {
 			return 1
 		}
 		if a.waiting {
-			return m.waitSince[a.b.ID].Compare(m.waitSince[b.b.ID])
+			return cmp.Or(waitSince[a.b.ID], a.start).Compare(cmp.Or(waitSince[b.b.ID], b.start))
 		}
 		return b.start.Compare(a.start)
 	})
+	return rows
+}
+
+// sessionRows derives the modal's rows from the live snapshot: the shared HITL rows, and
+// the AFK efforts (alive, no detached session), newest claim first.
+func (m Model) sessionRows() (hitl, afk []sessRow) {
+	g := m.gateData()
+	for _, b := range m.beads {
+		if !m.sessions[b.ID].Has() && g.liveOf(&b) == alive {
+			afk = append(afk, sessRow{b: b, start: cmp.Or(b.Started, b.Created), state: "running"})
+		}
+	}
 	slices.SortStableFunc(afk, func(a, b sessRow) int { return b.start.Compare(a.start) })
-	return rows, afk
+	return hitlSessionRows(m.beads, m.sessions, m.waitSince), afk
 }
 
 // sessionItems are the rows' drawn lines: the bead in SBRN (no dot slot, kind column
@@ -180,4 +189,70 @@ func (m Model) sessionsDrop(id string) (tea.Model, tea.Cmd) {
 		return m.discussionDrop(b)
 	}
 	return m.dropKey(m.gateData(), b)
+}
+
+// SessionRow is one HITL session as `mugicrew session list` prints it: the Sessions modal's
+// row, its bead, state word, waiting bit and start time.
+type SessionRow struct {
+	Bead    bd.Bead
+	Session string // the tmux session's name
+	State   string
+	Waiting bool
+	Start   time.Time
+	Pane    string // the agent pane's tmux id; "" when the row has no live session
+}
+
+// SessionRows reads the beads and sessions afresh and returns the Sessions modal's HITL
+// rows through the modal's own row function. The CLI has no record of when a wait began, so
+// the waiting rows order by start time. A failed read is an error and no rows.
+func SessionRows() ([]SessionRow, error) {
+	beads, err := defaultBeadSet()
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := readSessions()
+	if err != nil {
+		return nil, fmt.Errorf("read sessions: %w", err)
+	}
+	beads, err = withSessionBeads(beads, sessions, bd.ListByID)
+	if err != nil {
+		return nil, err
+	}
+	rows := hitlSessionRows(beads, sessions, nil)
+	out := make([]SessionRow, len(rows))
+	for i, r := range rows {
+		out[i] = SessionRow{Bead: r.b, Session: r.session, State: r.state, Waiting: r.waiting, Start: r.start, Pane: sessions[r.b.ID].Pane}
+	}
+	return out, nil
+}
+
+// withSessionBeads adds to beads each session's bead the set lacks (a closed bead outside the
+// default set, whose session is still alive: done), read by id through read, the way the
+// TUI's load reads its claimed extras; event beads are dropped as defaultBeadSet drops them.
+func withSessionBeads(beads []bd.Bead, sessions map[string]session.Info, read func([]string) ([]bd.Bead, error)) ([]bd.Bead, error) {
+	have := make(map[string]bool, len(beads))
+	for _, b := range beads {
+		have[b.ID] = true
+	}
+	var need []string
+	for id, s := range sessions {
+		if s.Has() && !have[id] {
+			need = append(need, id)
+		}
+	}
+	if len(need) == 0 {
+		return beads, nil
+	}
+	slices.Sort(need)
+	got, err := read(need)
+	if err != nil {
+		return nil, fmt.Errorf("read session beads: %w", err)
+	}
+	out := slices.Clone(beads)
+	for _, b := range got {
+		if !b.Event && !have[b.ID] {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }

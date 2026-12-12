@@ -101,3 +101,9 @@ Resolve only YOUR bead. You may **spawn** new defog beads above, but never
 crewmate.
 
 Never edit an Initiative's body in a defog session; the Initiative's body is not yours to change.
+
+## Reporting a mugicrew bug
+
+A defog session is HITL. If mugicrew itself misbehaves, or the human asks to
+tell the maintainer, Read crew doc report-filing.md; it is the only way to file
+upstream.

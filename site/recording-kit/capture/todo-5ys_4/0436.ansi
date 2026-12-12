@@ -1,0 +1,29 @@
+
+[38;2;255;255;255m●[39m Now set up the detached tree and write the prototype.
+
+  [38;2;153;153;153mRan [1m2[0m[38;2;153;153;153m shell commands · [38;2;255;107;128m1 failed[38;2;153;153;153m [39m
+
+[38;2;78;186;101m●[39m [1mWrite[0m(]8;id=19kwunh;file:///tmp/mugicrew-wt-todo-5ys.4/wt/prototype/layout/main.go\/tmp/mugicrew-wt-todo-5ys.4/wt/prototype/layout/main.go]8;;\)
+[38;2;153;153;153m  ⎿  [39mWrote [1m501[0m lines to [1m]8;id=19kwunh;file:///tmp/mugicrew-wt-todo-5ys.4/wt/prototype/layout/main.go\/tmp/mugicrew-wt-todo-5ys.4/wt/prototype/layout/main.go[0m]8;;\
+     [2m  1 [0m[38;2;117;113;94m// PROTOTYPE, throwaway (todo-5ys.4): never shipped, never merged.[39m
+     [2m  2 [0m[38;2;117;113;94m// Three layout variants of the to-do screen, switchable at runtime with F1/F2[39m
+     [2m  3 [0m[38;2;117;113;94m// (or `-v A|B|C`), over an in-memory list with no saving. Drawn directly in[39m
+     [2m  4 [0m[38;2;117;113;94m// View (no bubbles/list) so line-by-line and page-jump scrolling can be[39m
+     [2m  5 [0m[38;2;117;113;94m// compared with F3.[39m
+     [2m  6 [0m[38;2;117;113;94m//[39m
+     [2m  7 [0m[38;2;117;113;94m//      go run ./prototype/layout [-v A|B|C][39m
+     [2m  8 [0m[38;2;249;38;114mpackage[39m main
+     [2m  9 [0m
+     [2m 10 [0m[38;2;249;38;114mimport[39m (
+     [38;2;153;153;153m… +491 lines [39m
+[38;2;153;153;153m  ⎿  Allowed by auto mode[39m
+
+[38;2;153;153;153m [39m Running [1m1[0m shell command…
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mNebulizing… [38;2;153;153;153m(1m 40s · ↓[39m [38;2;153;153;153m11.2k tokens · thought for 6s)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/internal/reap"
 	"net"
 	"os"
 	"os/exec"
@@ -148,6 +149,8 @@ func TestRealDolt(t *testing.T) {
 	l.Close()
 	srv := exec.Command("dolt", "sql-server", "-H", "127.0.0.1", "-P", fmt.Sprint(port))
 	srv.Dir = data
+	reap.Reap(t, data)
+	reap.DieWithParent(srv)
 	var srvOut bytes.Buffer
 	srv.Stdout, srv.Stderr = &srvOut, &srvOut
 	if err := srv.Start(); err != nil {

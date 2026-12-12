@@ -223,7 +223,7 @@ func Judge(b bd.Bead, mode Mode, frontier []bd.Bead, in Inputs, view View) (Verd
 		return no(CauseBlocked, held...)
 	}
 	if !(mode == ModeRunNow && in.Force) && leaf && b.Kind == contract.KindBuild {
-		behind, err := behindMainlineBy(b, view)
+		behind, err := BehindMainlineBy(b, view)
 		if err != nil {
 			return Verdict{}, err
 		}
@@ -356,10 +356,10 @@ func blockedBy(b bd.Bead, view View) ([]Holder, error) {
 	return out, nil
 }
 
-// behindMainlineBy is the closed blocks blockers of Build b, a member of a Checkpoint, whose
+// BehindMainlineBy is the closed blocks blockers of Build b, a member of a Checkpoint, whose
 // container landed on mainline outside b's Checkpoint with a land commit missing from
 // checkpoint/<parent> (ADR 0420 (a-build-behind-mainline-is-held…)). An unknown tip holds nothing.
-func behindMainlineBy(b bd.Bead, view View) ([]Holder, error) {
+func BehindMainlineBy(b bd.Bead, view View) ([]Holder, error) {
 	if b.Parent == "" {
 		return nil, nil
 	}

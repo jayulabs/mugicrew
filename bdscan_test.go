@@ -19,6 +19,15 @@ import (
 // to the module root (the root is ".").
 var sanctionedBdVars = map[string]string{
 	". initBD = bd.RunIn":                         "CLI-level bootstrap that runs bd to create the graph",
+	". signalRejectShow = bd.Show":                "the reject verb's fresh read of the Signal; its tests fail it",
+	". signalRejectClose = bd.Close":              "the reject verb's close write; its tests fail it",
+	". pauseShow = bd.Show":                       "the pause verbs' fresh read of the bead; their tests fail it",
+	". pauseWrite = bd.Pause":                     "the pause verb's paused:manual add; its tests fail it",
+	". pauseLift = bd.Unpause":                    "the unpause verb's paused:manual removal; its tests fail it",
+	". runNowShow = bd.Show":                      "the run-now verb's fresh read of the bead; its tests fake it",
+	". undoBeads = bd.ListAll":                    "the history undo verb's read of the graph for the Rollback refusal table; its tests fake it",
+	". undoShow = bd.Show":                        "the history undo verb's fresh read of the Checkpoint; its tests fake it",
+	". undoFile = bd.NewRollbackUnder":            "the history undo verb's Rollback create; its tests fail it",
 	". doctorActor = bd.Actor":                    "the process's cached bd identity; tests pin it with bdtest.PinActor",
 	"graphsync actor = bd.Actor":                  "the process's cached bd identity for the sync actor check; graphsync tests replace it with a fixed Device identity",
 	"hitlclaim local = bd.Claim":                  "a graph with no sync remote claims through bd's local CAS (ADR 0052); hitlclaim tests script its refusals",
@@ -29,6 +38,7 @@ var sanctionedBdVars = map[string]string{
 	"graphsync handoverReassign = bd.HandOver":    "bd's holder- and status-guarded reassign the refereed handover runs between the merge and the push (never --force); graphsync tests script its refusals",
 	"graphsync freshActor = bd.ReadActorFresh":    "the uncached bd actor read that explains a Device-less cached actor as stale; graphsync tests pin it, and fail if a healthy sync reads it",
 	"loop effortRefsAcross = bd.EffortRefsAcross": "a git for-each-ref seam under ADR 0064 (mugicrew-loop-restart-test-seams)",
+	"chopper effortRefs = bd.EffortRefsAcross":    "a git for-each-ref seam: recover names a closed bead's held effort branch (ADR 0394)",
 	"tui startGate = bd.VersionOutput":            "the gated read cycle's path choice (Spec mc-f1ym4 D3); the suite fences bd and runs ungated",
 	"tui readRefs = bd.RefsAcross":                "git for-each-ref across declared repos, loop's seam's shape",
 	"withdraw required = bd.RequireInitiativesOn": "a git repo root plus a cfglayer read, no bd",

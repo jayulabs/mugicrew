@@ -1,0 +1,29 @@
+
+  - [1mWhat you chose:[0m
+    - The list fills the screen and [38;2;177;185;249ma[39m opens an add line at the bottom. Enter adds, Esc cancels, and empty or
+      whitespace-only input is ignored.
+    - Done to-dos show [38;2;177;185;249m[x][39m with dimmed, struck-through text and stay where they are.
+    - A single [38;2;177;185;249md[39m deletes straight away, and the help line is always shown.
+  - [1mWhat it means for the build:[0m line-by-line scrolling rules out Bubble Tea's ready-made list component, which only
+    jumps a page at a time. The list will be drawn directly instead.
+  - [1mWhere it's recorded:[0m in [38;2;177;185;249mdocs/adr/0002-todo-screen-bottom-prompt-drawn-directly.md[39m and in the bead's notes. The ADR
+    is now on the Chart's branch, and the Chart's Decisions-so-far has a line for it.
+  - [1mPrototype code:[0m kept only on the side ref [38;2;177;185;249mrefs/mugicrew/prototypes/todo-5ys[39m. Its working tree and the tmux pane are
+    gone, and none of that code is in the shipped project.
+  - [1mNext question:[0m I drafted a new grilling bead, "What the screen does when a save fails mid-session". It replaces the
+    one open item on the Chart about how saving and the layout meet, and that item is now off the Chart.
+
+  The bead is closed.
+
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ [1mThe work for this session is finished.[0m You may close this chat.
+  [38;2;177;185;249m/exit[39m or hit Ctrl+C twice to close.
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 3m 22s · done 3:07 AM[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.4 ─
+[39m❯ 
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

@@ -244,3 +244,44 @@ func TestPublishAllPublishedDispatchWithRangeWarns(t *testing.T) {
 		t.Errorf("exit %d, want 0 with ::warning::\n%s", code, out)
 	}
 }
+
+// TestPublishAllPublishedPushBySiteSources drives the widened site-only set: site/** and
+// exactly the five rendered sources warn; anything else (code, other docs, workflows,
+// near-miss names) fails as a forgotten bump.
+func TestPublishAllPublishedPushBySiteSources(t *testing.T) {
+	cases := []struct {
+		name  string
+		files []string
+		warns bool
+	}{
+		{"install doc only", []string{"docs/install.md"}, true},
+		{"glossary only", []string{"GLOSSARY.md"}, true},
+		{"all rendered docs", []string{"docs/install.md", "docs/configuration.md", "docs/gitlab.md", "docs/jira.md", "GLOSSARY.md"}, true},
+		{"site mixed with rendered docs", []string{"site/x.html", "docs/jira.md", "GLOSSARY.md"}, true},
+		{"rendered doc plus main.go", []string{"docs/install.md", "main.go"}, false},
+		{"rendered doc plus code file", []string{"GLOSSARY.md", "a.go"}, false},
+		{"main.go only", []string{"main.go"}, false},
+		{"pages workflow only", []string{".github/workflows/pages.yml"}, false},
+		{"near-miss suffix", []string{"docs/install.md.bak"}, false},
+		{"nested under docs", []string{"docs/jira/other.md"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir, before, sha := gitRepo(t, c.files)
+			out, code, calls := runPublish(t, "push", publishOrder, before, sha, dir)
+			if len(calls) != 0 {
+				t.Errorf("publish calls %v, want none", calls)
+			}
+			if c.warns {
+				if code != 0 || !strings.Contains(out, "::warning::") || strings.Contains(out, "::error::") {
+					t.Errorf("exit %d, want 0 with only ::warning::\n%s", code, out)
+				}
+				if !strings.Contains(out, "only the site's sources") {
+					t.Errorf("warning should name the site's sources:\n%s", out)
+				}
+			} else if code != 1 || !strings.Contains(out, "::error::") {
+				t.Errorf("exit %d, want 1 with ::error::\n%s", code, out)
+			}
+		})
+	}
+}

@@ -9,11 +9,11 @@ import (
 	"jayulabs.org/mugicrew/promptguard"
 )
 
-// Spec D6.5: the preamble stays a preamble — ≤ 2176 bytes, one {{CREWDOCS}}, static
+// Spec D6.5: the preamble stays a preamble — ≤ 2224 bytes, one {{CREWDOCS}}, static
 // (no fmt verbs), no ADR citation, no skill call.
 func TestPreambleGuards(t *testing.T) {
-	if n := len(preamble); n > 2176 {
-		t.Errorf("CREWMATE.md is %d bytes, cap 2176", n)
+	if n := len(preamble); n > 2224 {
+		t.Errorf("CREWMATE.md is %d bytes, cap 2224", n)
 	}
 	if n := strings.Count(preamble, "{{CREWDOCS}}"); n != 1 {
 		t.Errorf("CREWMATE.md has %d {{CREWDOCS}} tokens, want 1", n)
@@ -110,5 +110,12 @@ func TestPreambleCitesADRBySlugOrPath(t *testing.T) {
 		if !strings.Contains(flat, want) {
 			t.Errorf("preamble lacks %q", want)
 		}
+	}
+}
+
+// Spec mc-jcn7g D5: the crew docs index lists the report-filing doc.
+func TestPreambleListsReportFiling(t *testing.T) {
+	if !strings.Contains(preamble, "- report-filing.md: file upstream") {
+		t.Error("CREWMATE.md's crew docs index lacks the report-filing.md line")
 	}
 }

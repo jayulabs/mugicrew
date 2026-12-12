@@ -20,7 +20,7 @@ export function scan(root) {
   for (const rel of walk(root, () => true, (n) => SKIP.has(n))) {
     const p = path.join(root, rel);
     const text = fs.readFileSync(p).toString('latin1');
-    for (const re of PATTERNS) if (re.test(text) || re.test(p)) hits.push(`${rel}: ${re}`);
+    for (const re of PATTERNS) if (re.test(text) || re.test(rel)) hits.push(`${rel}: ${re}`);
   }
   return hits;
 }

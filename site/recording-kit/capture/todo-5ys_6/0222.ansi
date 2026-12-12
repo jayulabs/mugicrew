@@ -1,0 +1,29 @@
+
+  This is the first Approval on this Chart.
+
+  ---
+
+  The pin matches the branch tip, so the "HEAD advanced" note isn't
+  needed. Tell me if you want any edits, or ask about any file in the
+  diff.
+
+  Do you approve this Chart, so that closing its Approval lands the
+  three ADRs and the research doc on mainline?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 45s · done 3:10 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+
+[38;2;153;153;153m[49m [39m Writing the Packet to the Approval and close it approved
+[38;2;153;153;153m  ⎿  $ bd update todo-5ys.6 --body-file [39m
+     [38;2;153;153;153m/tmp/mugicrew-todo-5ys.6/packet.md && bd close todo-5ys.6 [39m
+     [38;2;153;153;153m--reason=approved && bd show todo-5ys.6 | head -12[39m
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mTo[38;2;235;159;127mmfo[38;2;215;119;87molering… [38;2;153;153;153m(4s · ↓[39m [38;2;153;153;153m168 tokens · [38;2;158;158;158mthinking[38;2;153;153;153m)[39m
+
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

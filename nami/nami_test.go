@@ -1973,3 +1973,18 @@ func TestChartConflictPromptHasAMootOutcome(t *testing.T) {
 		}
 	}
 }
+
+// Charting prompts file before any Checkpoint exists, so they bind only through the
+// Spec's `on: checkpoint` line and never pass --on.
+func TestChartingPromptsBindOnlyThroughSpecLine(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"charting":         chartingPrompt("ws-srv", "ws-chart"),
+		"grilling":         grillingPrompt("ws-grl"),
+		"promote-or-stamp": promoteOrStampPrompt("ws-chart"),
+	} {
+		p := strings.Join(strings.Fields(prompt), " ")
+		if !strings.Contains(p, "Never pass `--on`") || !strings.Contains(p, "`on: checkpoint` line on the Spec's `## Errands` entry") {
+			t.Errorf("%s prompt must say binding is via the Spec line only", name)
+		}
+	}
+}

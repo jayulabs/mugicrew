@@ -1,0 +1,29 @@
+
+
+[38;2;78;186;101m●[39m [1mWrite[0m(]8;id=ap91y3;file:///tmp/mugicrew-wt-606119724/wt/docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md\docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md]8;;\)
+[38;2;153;153;153m  ⎿  [39mWrote [1m23[0m lines to [1m]8;id=ap91y3;file:///tmp/mugicrew-wt-606119724/wt/docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md\docs/adr/0001-todos-saved-as-versioned-json-in-xdg-data-dir.md[0m]8;;\
+     [2m  1 [0m# To-dos are saved as one versioned JSON file in the XDG data dir, atomically after every change
+     [2m  2 [0m
+     [2m  3 [0mThe to-do list lives in exactly one file, `$XDG_DATA_HOME/todo/todos.json`
+     [2m  4 [0m(falling back to `~/.local/share/todo/todos.json` when `XDG_DATA_HOME` is unset
+     [2m  5 [0mor empty), as JSON shaped `{"version": 1, "todos": [{"text": "...", "done": false}]}`.
+     [2m  6 [0mIt is rewritten after every add, toggle and delete by writing a temp file in the
+     [2m  7 [0msame directory, fsyncing it and renaming it over the old one. The format is hard
+     [2m [0m [2m8[0m to change once real lists exist, so we chose the cheapest robust option (Go
+     [2m  9 [0mstdlib only, a version field for future migration) over a hand-editable
+     [2m 10 [0mMarkdown checklist or SQLite.
+     [38;2;153;153;153m… +13 lines [39m
+
+[38;2;153;153;153m [39m Recording answer, tend Chart, integrate
+[38;2;153;153;153m  ⎿  $ bd update todo-5ys.2 --notes "Answered by the human (Q1-Q3 directly, rest by taking recommendations): one file [39m
+     [38;2;153;153;153m\$XDG_DATA_HOME/todo/todos.json (fallback ~/.local/share/todo/todos.json), JSON [39m
+     [38;2;153;153;153m{\"version\":1,\"todos\":[{\"text\",\"done\"}]}, no flag/env override (tests set XDG_DATA_HOME), saved aft…[39m
+
+[38;2;215;119;87m✽[39m [38;2;228;144;112mProcessing…[38;2;215;119;87m [38;2;153;153;153m(17s · ↓[39m [38;2;153;153;153m1.8k tokens)[39m
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

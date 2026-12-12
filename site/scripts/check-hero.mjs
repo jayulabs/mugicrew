@@ -1,9 +1,10 @@
-// Asserts the hero page at / carries the ADR 0422 composition in order: a main
-// landmark wrapping the page body, the
-// tagline, the open-source line, the install line, the install-guide and Try it
-// links, the hero-loop recording, the Learn band link, the five verb headings
-// and the AI content disclosure line; and that the lens doors and the spine
-// figure stay retired.
+// Asserts the hero page at / carries the ADR 0506 composition in order: a main
+// landmark wrapping the page body, the tagline, the short description, the
+// open-source line, the Start learning and "or install it now" links, the
+// hero-loop recording and the five one-liner headings; and that the lens doors,
+// the spine figure and everything ADR 0506 retired (the install line, the Try it
+// link to /try, the AI content disclosure line and ADR 0422's verb headings)
+// stay out of the body.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,14 @@ const link = (to, text) => (html) => {
   const m = new RegExp(`<a [^>]*href="[^"]*${to}"[^>]*>(?:(?!</a>).)*${text ?? ''}`, 's').exec(html);
   return m ? m.index : -1;
 };
+export const ONE_LINER_HEADINGS = [
+  'Any idea is a Signal.',
+  'The fog clears before the build.',
+  'Agents build against your decisions.',
+  'Any repository, any language.',
+  'Runs on Claude Code.',
+];
+// ADR 0422's verb headings, retired by ADR 0506.
 export const VERB_HEADINGS = [
   'Capture your ideas as signals.',
   'Chart the course and clear the fog.',
@@ -21,18 +30,18 @@ export const VERB_HEADINGS = [
   'Work on any codebase.',
   'Use your existing code harness.',
 ];
+// Retired marker: the page must not carry it.
 export const DISCLOSURE = 'AI Content Disclosure: No generated text was used for any content on this page.';
+const INSTALL_LINE = 'npm i -g @jayulabs/mugicrew';
 const MARKERS = [
   ['main landmark', (h) => h.indexOf('<main')],
   ['tagline anchor', (h) => h.indexOf('id="what-it-is"')],
+  ['short description', (h) => h.indexOf('mugicrew helps you build in your repository')],
   ['open-source line', (h) => h.indexOf('Free and open-source forever.')],
-  ['install line', (h) => h.indexOf('npm i -g @jayulabs/mugicrew')],
-  ['link to the full install guide', link('/try/install')],
-  ['link to Try it', link('/try', 'Try it')],
+  ['link to Start learning', link('/learn', 'Start learning')],
+  ['link to the full install guide', link('/try/install', 'or install it now')],
   ['recording spot', (h) => h.indexOf('data-recording="hero-loop"')],
-  ['Learn band link', link('/learn', 'Start learning')],
-  ...VERB_HEADINGS.map((t) => [`verb heading "${t}"`, (h) => h.indexOf(t)]),
-  ['AI content disclosure line', (h) => h.indexOf(DISCLOSURE)],
+  ...ONE_LINER_HEADINGS.map((t) => [`one-liner "${t}"`, (h) => h.indexOf(t)]),
 ];
 const RETIRED_DOORS = ['/workspace', '/framework', '/game'];
 
@@ -82,10 +91,16 @@ export function checkHero(dir) {
     if (link(to)(page) >= 0) errs.push(`index.html: link to ${to} is back`);
   }
   if (page.includes('class="chart-figure')) errs.push('index.html: spine figure is back');
+  if (page.includes(INSTALL_LINE)) errs.push('index.html: install line is back');
+  if (link('/try')(page) >= 0) errs.push('index.html: link to /try is back');
+  if (page.includes(DISCLOSURE)) errs.push('index.html: AI content disclosure line is back');
+  for (const t of VERB_HEADINGS) {
+    if (page.includes(t)) errs.push(`index.html: verb heading "${t}" is back`);
+  }
   return errs;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'build');
-  run(checkHero(dir), 'hero page carries the ADR 0422 composition in order');
+  run(checkHero(dir), 'hero page carries the ADR 0506 composition in order');
 }

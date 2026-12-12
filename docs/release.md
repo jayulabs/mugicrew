@@ -6,7 +6,8 @@ which publishes the five `@jayulabs` packages: the four platform packages
 (`mugicrew-linux-x64`, `mugicrew-linux-arm64`, `mugicrew-darwin-arm64`,
 `mugicrew-darwin-x64`) and the launcher (`mugicrew`).
 
-A publish that changes only `site/**` has the tests and smoke jobs run on the
+A publish that changes only the site's sources (`site/**`, `docs/install.md`,
+`docs/configuration.md`, `docs/gitlab.md`, `docs/jira.md` and `GLOSSARY.md`) has the tests and smoke jobs run on the
 candidate's run, publishes nothing to npm, and Pages deploys it.
 
 ## Procedure

@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"jayulabs.org/mugicrew/internal/reap"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,6 +108,7 @@ func scratchGraph(t *testing.T) (g *realGraph, rd *Reads, db, w *sql.DB) {
 		t.Skip("no bd on PATH")
 	}
 	g = &realGraph{t: t, dir: t.TempDir()}
+	reap.Reap(t, g.dir)
 	g.bdd = filepath.Join(g.dir, ".beads")
 	g.run("init", "--server", "--prefix", "bdct", "--non-interactive", "-q", "--skip-agents", "--skip-hooks")
 	t.Cleanup(func() { g.run("dolt", "stop") })

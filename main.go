@@ -59,6 +59,7 @@ import (
 	"jayulabs.org/mugicrew/hitlclaim"
 	"jayulabs.org/mugicrew/jinbe"
 	"jayulabs.org/mugicrew/jira"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/liveclaims"
 	"jayulabs.org/mugicrew/location"
@@ -168,6 +169,8 @@ func main() {
 		err = runSignalTriage(args[2:])
 	case args[0] == "signal" && len(args) >= 2 && args[1] == "offshoot":
 		err = runSignalOffshoot(args[2:], os.Stdout)
+	case args[0] == "signal" && len(args) >= 2 && args[1] == "reject":
+		exit(runSignalReject(args[2:], os.Stdout, os.Stderr))
 	case args[0] == "errand" && len(args) >= 2 && args[1] == "new":
 		err = runErrandNew(args[2:], os.Stdout)
 	case args[0] == "errand" && len(args) >= 2 && args[1] == "relabel":
@@ -229,7 +232,15 @@ func main() {
 	case args[0] == "recover":
 		exit(runRecover(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "checkup":
-		exit(runCheckup(args[1:], os.Stderr))
+		exit(runCheckup(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "run-now":
+		exit(runRunNow(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "pause":
+		exit(runPause(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "unpause":
+		exit(runUnpause(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "session":
+		exit(runSession(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "backup":
 		exit(runBackup(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "history":
@@ -242,6 +253,8 @@ func main() {
 		exit(runUpgrade(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "ps":
 		err = runPs(args[1:], os.Stdout)
+	case args[0] == "actionable":
+		err = runActionable(args[1:], os.Stdout)
 	case args[0] == "stats":
 		err = runStats(args[1:], os.Stdout)
 	case args[0] == "integrate":
@@ -258,6 +271,8 @@ func main() {
 		err = runLandLineage(args[1:], os.Stdout)
 	case args[0] == "hitl-run": // hidden: the tmux pane's wrapper (ADR 0037)
 		exit(session.HitlRun(args[1:], claudecode.MeterCost))
+	case args[0] == "report":
+		err = runReport(args[1:], os.Stdout)
 	case args[0] == "transcript":
 		err = runTranscript(args[1:], os.Stdout)
 	case args[0] == "doc-pane": // hidden: the HITL doc pane's viewer (ADR 0237)
@@ -285,21 +300,30 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew signal offshoot --from <cause> --drafted-by <bead> --order follow-up|prerequisite|none [--outside <why>] [--dry-run] --title T --description D  file an offshoot Signal ordered against its cause's container
   mugicrew bdroot fill  seed the Graph id row by the cold scan (doctor fix runs it)
   mugicrew bdserver repoint --pid <holder> --port <port>  re-point bd's pid and port files at a bd-spawned holder (doctor fix runs it)
-  mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] --title T --description D  file an Errand in the Initiative of the member it is ordered against
+  mugicrew errand new --drafted-by <bead> [--after <bead>]... [--before <bead>]... [--outside] [--on <checkpoint>] --title T --description D  file an Errand in the Initiative of the member it is ordered against
   mugicrew intake jira <KEY>                                file a Jira work item as a Signal
   mugicrew latch jira <KEY> --blocks <bead>...             hold beads until a Jira ticket is Done
   mugicrew latch mr <ref> --blocks <bead>... [--until merged|deployed:<env>]  hold beads until a GitLab merge request is merged (default) or its commit is deployed to <env>
   mugicrew signal triage <id>                               triage a Signal in an interactive session
+  mugicrew signal reject <signal> [--reason R]              reject an open, unclaimed Signal (closes it rejected[: R])
   mugicrew triage member <signal>  print the member section (placement, park rules) for a Signal parented by an open Initiative
   mugicrew triage locate [--signal <id>] --token <t>... --path <p>... [--json]  say whether a Signal's code is only on one live Checkpoint
   mugicrew surgery new --title T [--problem P] [--checkpoint ID]  file a Surgery on a fresh Checkpoint, or join ID
   mugicrew surgery end <surgery-id>                         end a Surgery
+  mugicrew report search <terms>  list jayulabs/mugicrew issues, open and closed, matching <terms>; no login needed
+  mugicrew report file <draft.md> [--allow <rule>]  scan a draft and open a prefilled jayulabs/mugicrew issue form; you press Submit
+  mugicrew actionable [--json]                              print the beads waiting on the human, as the Ideate, Defog and Execute tabs list them, read-only
   mugicrew probe mr (<ref> | --branch <b>) | pipeline <ref> (<id> | --main) | landed <id> | foreign [--context <c>]  print one word of MR or pipeline state, read-only
   mugicrew history bound                                    Bounding: bring the live store and the relays within the History window, after a backup push
+  mugicrew history undo <checkpoint-id> --evidence <text> [--title <text>]  file a Rollback of a landed Checkpoint (it never moves mainline)
   mugicrew remotes own                                      own the Bead Graph's backup and sync remotes from this path and Device (asks y/N; never pushes)
-  mugicrew backup push [--force]                            push the Bead Graph's unpushed commits to its backup remote (--force: only seeds a backup remote that has no main)
-  mugicrew checkup <bead> [--problem "<one line>"]          repair a broken bead in a Chopper session
+  mugicrew backup push [--force]                            push the Bead Graph's unpushed commits to its backup remote (--force: only seeds a backup remote with no main, or with only Dolt's empty starting commit)
+  mugicrew checkup <bead> [--problem "<one line>"] [--detach] repair a broken bead in a Chopper session
   mugicrew checkup close <checkup> --reason "<reason>"      close a Checkup and lift its target's fence
+  mugicrew session launch <bead> [--detach] [--allow-blocked] [--drop-orphan] [--takeover] [--json]  launch, reattach to or resume a bead's HITL session
+  mugicrew session finish <bead> [--json]                   finish an Auto-exit-armed HITL session now: a clean close that publishes its Drafts (never a drop)
+  mugicrew session list [--json]                            list the Workspace's HITL sessions, as the Sessions modal does
+  mugicrew session drop <bead> [--json]                     drop a bead's HITL session, discarding its uncommitted work
   mugicrew remnant <remnant> drop|offshoot|respin           take a Remnant's exit: delete its refs, file one offshoot Signal, or respin it as a new Checkpoint
   mugicrew pivot confirm <pivot-id> --spec <body-file> [--title <t>] [--carries <id,…>]  file a pivot's corrected Spec
   mugicrew pivot escalate <pivot-id> --evidence <file> [--carries <id,…>]  re-chart a pivot from its evidence
@@ -317,6 +341,9 @@ const usage = `usage: mugicrew [-C <dir>] [--watch | <verb> ...]
   mugicrew loop [--watch | start [--watch] | status [--json] | stop [--force]]  run or control the dispatch loop
   mugicrew upgrade                                          move an npm global install onto the latest release, then run doctor
   mugicrew abort <bead-id>                                  abort a bead's running effort
+  mugicrew run-now <bead> [--allow-blocked] [--allow-behind] [--json]  run or retry an AFK bead now, as enter does on its row; returns once its host is spawned
+  mugicrew pause <bead>                                     stop the loop dispatching a bead (adds paused:manual; idempotent)
+  mugicrew unpause <bead>                                   let the loop dispatch a bead again (lifts paused:manual; idempotent)
   mugicrew recover [<bead-id> [--force] [--discard]]        list stranded beads, or repair one
   mugicrew ps [--json]                                      list active AFK efforts
   mugicrew stats [<bead>] [--spine] [--since <dur|date>] [--by crewmate|model|profile|kind|day] [--kind <kind>] [--json]  show session cost and agent time
@@ -407,6 +434,7 @@ func requireGraph(args []string) error {
 		args[0] == "intake" && len(args) >= 2 && args[1] == "jira" ||
 		args[0] == "latch" && len(args) >= 2 && (args[1] == "jira" || args[1] == "mr") ||
 		args[0] == "surgery" && len(args) >= 2 && (args[1] == "new" || args[1] == "end") ||
+		args[0] == "session" && len(args) >= 2 && args[1] == "launch" ||
 		args[0] == "checkup" || args[0] == "integrate" || args[0] == "rebase" || args[0] == "remnant" || args[0] == "chart" || args[0] == "approval"
 	if !user {
 		return nil
@@ -565,13 +593,8 @@ func runRecover(argv []string, w, errw io.Writer) int {
 	fs.SetOutput(io.Discard)
 	discard := fs.Bool("discard", false, "drop a dirty tree's uncommitted files")
 	force := fs.Bool("force", false, "override an ambiguous verdict; refused while the bead's effort flock is held")
-	var id string
-	err := fs.Parse(argv)
-	if err == nil && fs.NArg() > 0 { // the id may sit before the flags
-		id = fs.Arg(0)
-		err = fs.Parse(fs.Args()[1:])
-	}
-	if err != nil || id == "" || fs.NArg() > 0 {
+	id, err := parseIDAndFlags(fs, argv)
+	if err != nil {
 		fmt.Fprintln(errw, "usage: mugicrew recover [<bead-id> [--force] [--discard]]")
 		return 1
 	}
@@ -587,6 +610,9 @@ func runRecover(argv []string, w, errw io.Writer) int {
 	}
 	if err == nil && r.Verdict == "" {
 		fmt.Fprintln(w, id+": nothing to recover")
+	}
+	if err == nil && r.Held != "" {
+		fmt.Fprintln(w, r.Held)
 	}
 	if err == nil && len(r.Remaining) > 0 {
 		fmt.Fprintln(w, "still paused:", strings.Join(r.Remaining, ", "))
@@ -753,7 +779,7 @@ func runSignalTriage(argv []string) error {
 // unrunnable profile is refused with nothing exec'd.
 func triage(p dispatch.Profiled, bead bd.Bead) error {
 	ctx, profile, err := p.ForKind(bead.Kind)
-	if err := tui.RefuseProfile(bead, profile, "hitl", err); err != nil {
+	if err := launch.RefuseProfile(bead, profile, "hitl", err); err != nil {
 		return err
 	}
 	c, err := crewFor(bead.Kind)

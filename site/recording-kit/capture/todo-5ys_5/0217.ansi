@@ -1,0 +1,29 @@
+
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m This bead is answered and closed. Your choices are recorded in
+  [38;2;177;185;249mdocs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md[39m, which is now on the Chart's branch:
+
+  - [1mThe change is kept:[0m the app keeps running and does not undo the change or quit.
+  - [1mThe error replaces the help line:[0m it shows in red as [38;2;177;185;249msave failed: … · changes not saved[39m.
+  - [1mIt stays until a save works:[0m pressing a key does not clear it.
+  - [1mNo retry key:[0m every later change tries a full save as normal.
+  - [1mOn [38;2;177;185;249mq[39m or [38;2;177;185;249mctrl+c[39m:[0m the app tries one last save. If that also fails, it quits anyway, prints the file path and the error
+    to stderr, and exits with an error code. There is no confirmation prompt.
+
+  I added this decision to the Chart's list of decisions so far. Your answers raised no new questions, so I created no
+  new beads.
+
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ [1mThe work for this session is finished.[0m You may close this chat.
+  [38;2;177;185;249m/exit[39m or hit Ctrl+C twice to close.
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 22s · done 3:08 AM[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[39m❯ 
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

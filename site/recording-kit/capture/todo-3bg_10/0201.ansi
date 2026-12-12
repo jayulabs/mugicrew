@@ -1,0 +1,29 @@
+  [1mWhy:[0m ADR 0002 (todo-screen-bottom-prompt…), ADR 0003
+    (failed-save-keeps-change…)
+  ────────────────────────────────────────
+  [1mChange:[0m Load-or-exit on startup; reports a failed final save on
+    stderr and exits non-zero
+  [1mWhere:[0m [38;2;177;185;249mmain.go[39m
+  [1mWhy:[0m Spec §4 exit codes
+  ────────────────────────────────────────
+  [1mChange:[0m Bubble Tea v2, lipgloss v2, bubbles v2 (textinput), x/ansi
+  [1mWhere:[0m [38;2;177;185;249mgo.mod[39m, [38;2;177;185;249mgo.sum[39m
+  [1mWhy:[0m Versions pinned in the Spec
+  ────────────────────────────────────────
+  [1mChange:[0m File location and key list
+  [1mWhere:[0m [38;2;177;185;249mREADME.md[39m
+  [1mWhy:[0m Spec's Further Notes invited it
+  ────────────────────────────────────────
+  [1mChange:[0m Tests (~1,300 lines)
+  [1mWhere:[0m [38;2;177;185;249m*_test.go[39m in each package and [38;2;177;185;249mmain_test.go[39m
+  [1mWhy:[0m Spec's Testing Decisions: disk JSON, View output, exit code
+    and stderr
+
+  11 files, +1,887 lines, nothing deleted.
+
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

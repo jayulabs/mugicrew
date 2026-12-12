@@ -78,8 +78,20 @@ func List(w io.Writer) error {
 	}
 	self := lineage(os.Getpid())
 	var invs []Inventory // the strand candidates, in id order
+	var (
+		refs    *git.EffortSet
+		refsErr error
+		refsOK  bool
+	)
+	readRefs := func() (*git.EffortSet, error) { // once per listing, only if a closed candidate asks
+		if !refsOK {
+			refs, refsErr = effortRefs()
+			refsOK = true
+		}
+		return refs, refsErr
+	}
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
-		inv, err := Take(id)
+		inv, err := take(id, readRefs)
 		if err != nil {
 			row(id, "refused", "?", "can't take its inventory: "+err.Error())
 			continue
@@ -199,6 +211,9 @@ func Leftovers(inv Inventory, orphan bool) string {
 	}
 	if len(inv.Drafts) > 0 {
 		l = append(l, fmt.Sprintf("%d Drafts", len(inv.Drafts)))
+	}
+	if inv.HeldBranch {
+		l = append(l, inv.HeldHint())
 	}
 	if cs := bd.PausedCauses(inv.Bead); len(cs) > 0 {
 		l = append(l, "paused "+strings.Join(cs, ","))

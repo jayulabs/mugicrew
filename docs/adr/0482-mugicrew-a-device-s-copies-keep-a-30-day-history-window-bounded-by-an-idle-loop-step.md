@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-10
+Amended by ADR 0503 (backup-push-force-seeds-a-destination-whose-main-is-only…) (§1: a --force seed on a bounded Device holds the relay whole until the next idle Bounding).
 
 Chart mc-cnt48 (The Bead Graph's Dolt history stays bounded on each Device, in
 the backup relay and on the backup remote, without losing the Work log's tamper

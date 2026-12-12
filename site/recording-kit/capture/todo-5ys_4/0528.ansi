@@ -1,0 +1,29 @@
+     [2m  2 [0m[38;2;117;113;94m// Three layout variants of the to-do screen, switchable at runtime with F1/F2[39m
+     [2m  3 [0m[38;2;117;113;94m// (or `-v A|B|C`), over an in-memory list with no saving. Drawn directly in[39m
+     [2m  4 [0m[38;2;117;113;94m// View (no bubbles/list) so line-by-line and page-jump scrolling can be[39m
+     [2m  5 [0m[38;2;117;113;94m// compared with F3.[39m
+     [2m  6 [0m[38;2;117;113;94m//[39m
+     [2m  7 [0m[38;2;117;113;94m//      go run ./prototype/layout [-v A|B|C][39m
+     [2m  8 [0m[38;2;249;38;114mpackage[39m main
+     [2m  9 [0m
+     [2m 10 [0m[38;2;249;38;114mimport[39m (
+     [38;2;153;153;153m… +491 lines [39m
+[38;2;153;153;153m  ⎿  Allowed by auto mode[39m
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands · [38;2;255;107;128m2 failed[38;2;153;153;153m [39m
+
+[38;2;255;255;255m●[39m Prototype builds. Quick smoke test in a scratch terminal before handing it over.
+
+[38;2;153;153;153m [39m Smoke-test the TUI in a scratch tmux
+[38;2;153;153;153m  ⎿  $ cd /tmp/mugicrew-wt-todo-5ys.4/wt && grep -n "at := 0\|keep the end" prototype/layout/main.go; go build -o [39m
+     [38;2;153;153;153m/tmp/claude-1000/s/289117982953/scratchpad/proto ./prototype/layout && [39m
+     [38;2;153;153;153mS=/tmp/claude-1000/s/289117982953/scratchpad/t.sock; tmux -S $S new-session -d -x 90 -y 16 [39m
+     [38;2;153;153;153m/tmp/claude-1000/s/289117982…[39m
+
+[38;2;215;119;87m✽[39m [38;2;215;119;87mNebu[38;2;235;159;127mliz[38;2;215;119;87ming… [38;2;153;153;153m(2m 1s · ↓[39m [38;2;153;153;153m13.2k tokens · thought for 3s)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

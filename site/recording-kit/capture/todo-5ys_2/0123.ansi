@@ -1,0 +1,29 @@
+
+  ---
+
+  ❓ [1mQ4: When it's written.[0m Is the file saved after every add, toggle and delete, or only on clean quit?
+
+  ➡️ After every change.
+
+  ---
+
+  ❓ [1mQ5: Atomic write.[0m Should each save write a temp file in the same folder, fsync it and rename it into place, or
+  overwrite the file in place?
+
+  ➡️ Write atomically, with the temp file and rename.
+
+  ---
+
+  ❓ [1mQ6: Missing file at startup.[0m What happens when the file doesn't exist?
+
+  ➡️ Start with an empty list silently, and create nothing until the first change.
+
+  ---
+
+  ❓ [1mQ7: Corrupt or unreadable file at startup.[0m What happens when the file exists but has bad JSON, can't be read, or
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

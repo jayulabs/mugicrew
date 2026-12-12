@@ -11,6 +11,7 @@ func TestCrewDocLifts(t *testing.T) {
 	docs := promptguard.Docs(t)
 	for doc, wants := range map[string][]string{
 		"signal-filing.md": {"Some filings are human-only", "Rollback", "mugicrew rebase", "Surgery", "Errand mid-work"},
+		"report-filing.md": {"HITL session only", "never in the repo", "Never a bead ID", "--allow <rule>", "Cut excerpts"},
 		"defog-session.md": {"Never edit an Initiative's body"},
 	} {
 		text := strings.Join(strings.Fields(docs[doc]), " ")

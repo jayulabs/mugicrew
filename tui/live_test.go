@@ -79,6 +79,7 @@ func TestMain(m *testing.M) {
 	setBars = func(map[string]bool, map[string]string, map[string]session.Info) error { return nil }
 	setTUIMouse = func(bool) error { return nil } // never the real tmux server
 	loopVerb = func(...string) (string, error) { return "", errors.New("loopVerb not stubbed") }
+	lockLaunch = func(string) (func(), error) { return func() {}, nil }              // never the real launch lock file
 	startHost = func(*exec.Cmd) error { return errors.New("startHost not stubbed") } // no test forks tui.test
 	startSession = func(bd.Bead, contract.AgentCommand) error { return errors.New("startSession not stubbed") }
 	runRemnantDrop = func(string) (remnant.Result, error) {
@@ -1054,5 +1055,46 @@ func TestMainLeavesNoScratchRepo(t *testing.T) {
 	left, _ := filepath.Glob(filepath.Join(tmp, "tui-test-*"))
 	if len(left) != 0 {
 		t.Errorf("a tui test run left scratch repos behind: %v", left)
+	}
+}
+
+// A pair whose container landed in another repo than its Checkpoint is never read, and in the
+// lenient reader one failed ancestry read leaves only that pair unread.
+func TestReadBehindCrossRepoAndPerPairTolerance(t *testing.T) {
+	oL, oC, oR := readLanded, readContains, repoOf
+	t.Cleanup(func() { readLanded, readContains, repoOf = oL, oC, oR })
+	readLanded = func([]string) (map[string]string, error) {
+		return map[string]string{git.TrailerFor("checkpoint", "xcp"): "lx", git.TrailerFor("checkpoint", "ocp"): "lo"}, nil
+	}
+	repoOf = func(b bd.Bead) git.Repo {
+		if b.ID == "xcp" {
+			return "other"
+		}
+		return "main"
+	}
+	readContains = func(_ bd.Bead, _, sha string) (bool, error) {
+		if sha == "lx" {
+			return false, errors.New("unknown commit")
+		}
+		return true, nil
+	}
+	beads := []bd.Bead{
+		{ID: "cp", Kind: contract.KindCheckpoint, Container: true, Status: "open"},
+		{ID: "xcp", Kind: contract.KindCheckpoint, Container: true, Status: "closed"},
+		{ID: "ocp", Kind: contract.KindCheckpoint, Container: true, Status: "closed"},
+		{ID: "xd", Kind: contract.KindBuild, Parent: "xcp", Status: "closed"},
+		{ID: "od", Kind: contract.KindBuild, Parent: "ocp", Status: "closed"},
+		{ID: "b", Kind: contract.KindBuild, Parent: "cp", Status: "open", BlockedBy: []string{"xd", "od"}},
+	}
+	tips := map[string]string{"cp": "t1"}
+	if _, contains, err := readBehindStrict(beads, nil, tips); err != nil || !contains["lo@t1"] || len(contains) != 1 {
+		t.Errorf("strict: contains %v err %v, want only lo@t1 and no error", contains, err)
+	}
+	repoOf = func(bd.Bead) git.Repo { return "main" } // same repo: the failing read now counts
+	if _, _, err := readBehindStrict(beads, nil, tips); err == nil {
+		t.Error("strict: want the same-repo ancestry failure to be an error")
+	}
+	if _, contains := readBehind(beads, nil, tips); !contains["lo@t1"] || len(contains) != 1 {
+		t.Errorf("lenient: contains %v, want the other pair's fact kept", contains)
 	}
 }

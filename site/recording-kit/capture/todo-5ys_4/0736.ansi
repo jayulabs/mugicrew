@@ -1,0 +1,29 @@
+  layouts (A, B, C) and F1–F4 to switch layouts, scrolling style and
+  sample data. Press Enter in the pane to restart it if you've quit.[38;2;153;153;153m [39m
+  [38;2;153;153;153m· summary[39m
+
+[38;2;153;153;153m●[39m Answered Claude's questions:
+[38;2;153;153;153m  ⎿  · Where should the add-a-to-do input go? (Try A, B and C in the [39m
+     [38;2;153;153;153mprototype pane with F1/F2.) → A: bottom line on `a`[39m
+     [38;2;153;153;153m· How should done to-dos look? They stay where they are in every [39m
+     [38;2;153;153;153mlayout. → [x] dimmed + struck[39m
+     [38;2;153;153;153m· How should deleting the selected to-do work? → d at once[39m
+     [38;2;153;153;153m· Two smaller choices, help line and scrolling (F3 switches [39m
+     [38;2;153;153;153mscrolling, F4 loads 40 to-dos). Which do you want? → Full help, [39m
+     [38;2;153;153;153mline scroll[39m
+
+[38;2;255;255;255m●[39m You picked layout A throughout, with line-by-line scrolling. That
+  means drawing the list directly instead of using bubbles/list. Next
+  I'll write this up as an ADR and capture the prototype.
+
+[38;2;153;153;153m●[39m Getting next ADR number
+[38;2;153;153;153m  ⎿  $ mugicrew sequence next [39m
+     [38;2;153;153;153mdocs/adr/0000-todo-screen-bottom-prompt-drawn-directly.md[39m
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mNebulizing… [38;2;153;153;153m(2m 46s · ↓[39m [38;2;153;153;153m17.1k tokens)[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

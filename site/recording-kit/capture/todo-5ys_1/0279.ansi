@@ -1,0 +1,29 @@
+  - [1mHow and where to-dos are saved[0m (Grilling, yours to decide): the file format, where the file lives, when it gets
+    written and how, and what happens at startup if the file is missing or corrupt. My recommendation from the first
+    round is included as a starting point, along with a note that this likely needs an ADR.
+  - [1mWhether Bubble Tea's list component fits the to-do list[0m (Research, a fact to look up): whether its built-in features
+    and key bindings can be turned off or remapped, and whether it can show a done to-do differently. It also covers
+    adding and deleting items while running, scrolling, and what drawing the list ourselves would take instead. It ends
+    with a fits or doesn't-fit verdict and its sources.
+  - [1mScreen layout the human can see and pick from[0m (Prototype): a throwaway program showing layout options you can run
+    and compare. The options cover where the input line goes, how done to-dos look, which keys do what, whether delete
+    needs a second press, and what an empty list looks like. It can't start until the Research is done, because the
+    prototype should be built on whichever approach the Research recommends.
+
+  I also added two lines to the Chart:
+  - [1mNotes:[0m how the questions were split between you, the Research and the Prototype.
+  - [1mNot-yet-specified:[0m how saving and the screen fit together, such as what the screen shows if a save fails
+    mid-session. That question can't be stated precisely until the saving and layout decisions are made.
+
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ [1mThe work for this session is finished.[0m You may close this chat.
+  [38;2;177;185;249m/exit[39m or hit Ctrl+C twice to close.
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mBrewed for 38s · done 3:00 AM[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[39m❯ [2m/exit[0m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

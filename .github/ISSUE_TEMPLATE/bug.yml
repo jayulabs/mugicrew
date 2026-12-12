@@ -1,0 +1,32 @@
+name: Bug report
+description: Something in mugicrew doesn't work as it should.
+labels: [bug, filed-from-mugicrew]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did and what went wrong. Paraphrase; keep excerpts short.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What should have happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps and context
+      description: How to reproduce it, and any context that matters.
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: mugicrew, OS, bd, claude and doctor findings.
+    validations:
+      required: true

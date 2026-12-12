@@ -1,0 +1,29 @@
+[48;2;55;55;55m
+  [38;2;255;255;255m## Guardrail[39m
+
+  [38;2;255;255;255mResolve only THIS approval bead, and only by closing it approved on an explicit[39m
+  [38;2;255;255;255mhuman OK, or retiring it through `mugicrew approval rework` on an explicit OK.[39m
+  [38;2;255;255;255mYou write the Decision Packet and present it; you never author code, never alter[39m
+  [38;2;255;255;255mthe pin, and never touch any other bead except raising an offshoot Signal on the[39m
+  [38;2;255;255;255mhuman's yes.[39m
+
+
+  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you finished your outcome and left the close to mugicrew),[39m
+  [38;2;255;255;255mprint exactly these four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this chat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[38;2;153;153;153m[49m●[39m Showing Checkpoint, its children, branch tip and diff stat
+[38;2;153;153;153m  ⎿  $ bd show todo-3bg; echo ----; bd list --parent todo-3bg --all 2>/dev/null || bd children todo-3bg; echo ----; git
+[39m     [38;2;153;153;153mrev-parse checkpoint/todo-3bg; git diff --stat main...checkpoint/todo-3bg; ls; cat CONTRIBUTING.md [39m
+     [38;2;153;153;153m.mugicrew/CREW.md 2>/dev/null | head -50[39m
+
+[38;2;215;119;87m✻[39m [38;2;218;124;92mStewing…[38;2;215;119;87m [38;2;153;153;153m(5s · ↓[39m [38;2;153;153;153m234 tokens · thought for 1s)[39m
+                                                                                                    [38;2;153;153;153m◐ medium · /effort[39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)[0m
+

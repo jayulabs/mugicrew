@@ -23,6 +23,7 @@ import (
 	"jayulabs.org/mugicrew/cfglayer"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/history"
 )
 
 // historyCap is how many mainline commits the tab reads: no paging.
@@ -42,68 +43,35 @@ var (
 // rollbackMsg is r on a rollbackable land: open the Rollback form for Checkpoint id.
 type rollbackMsg struct{ id, title, sha string }
 
-type histKind int
-
-const (
-	histLand   histKind = iota // a land: Checkpoint, Chart or Spec trailer
-	histRevert                 // a revert: Reverts-Checkpoint: <id>
-	histPlain                  // any other commit
-)
-
 type histRow struct {
-	kind  histKind
+	kind  history.LandKind
 	sha   string
 	time  time.Time
 	id    string // the bead landed or reverted
 	title string // land/revert: the live bead title, else the title derived from subj, else ""
-	lkind string // histLand: the land trailer's kind
+	lkind string // history.KindLand: the land trailer's kind
 	subj  string // the commit's subject, every row kind
 	ctx   string // the declared repo context it landed in; "" for the Workspace
-	badge string // histLand of a Checkpoint: its Rollback state, "" for none
+	badge string // history.KindLand of a Checkpoint: its Rollback state, "" for none
 }
-
-// The Rollback badges, in precedence order.
-const (
-	badgeRolledBack   = "rolled back"
-	badgeFixedForward = "fixed forward"
-	badgePending      = "rollback pending"
-)
 
 // historyRows turns mainline commits (newest first) into one row each: a land, else
 // a revert, else a plain commit.
 func historyRows(cs []git.MainlineCommit, beads []bd.Bead) []histRow {
 	titles := map[string]string{}
-	kinds := map[string]contract.Kind{}
 	for _, b := range beads {
-		titles[b.ID], kinds[b.ID] = b.Title, b.Kind
+		titles[b.ID] = b.Title
 	}
-	// A land trailer names a Checkpoint even once its bead has aged out of the
-	// snapshot, so an open Rollback of it still resolves. Snapshot kinds win.
-	for _, c := range cs {
-		if _, ok := kinds[c.Lands]; !ok && c.Kind == string(contract.KindCheckpoint) {
-			kinds[c.Lands] = contract.KindCheckpoint
-		}
-	}
-	badges := rollbackBadges(cs, beads, kinds)
+	badges := history.Badges(cs, beads)
 	var rows []histRow
 	for _, c := range cs {
-		r := histRow{sha: c.SHA, time: c.Time, id: c.Lands, ctx: c.Context}
-		switch {
-		case c.Kind != "":
-			r.lkind = c.Kind
-			if c.Kind == string(contract.KindCheckpoint) {
-				r.badge = badges[c.Lands]
-			}
-		case c.Reverts != "":
-			r.kind, r.id = histRevert, c.Reverts
-		default:
-			r.kind = histPlain
-		}
+		cl := history.Classify(c, badges)
+		r := histRow{sha: c.SHA, time: c.Time, kind: cl.Kind, id: cl.ID, lkind: cl.Land, badge: cl.Badge, ctx: c.Context}
 		r.subj = c.Subject
-		if r.kind != histPlain {
+		if r.kind != history.KindPlain {
 			// ADR 0426 §1: live title, else the subject's, else "" (histLine shows the bare id).
 			if r.title = titles[r.id]; r.title == "" {
-				r.title = subjectTitle(r.kind == histRevert, c.Subject)
+				r.title = subjectTitle(r.kind == history.KindRevert, c.Subject)
 			}
 		}
 		rows = append(rows, r)
@@ -129,31 +97,6 @@ func subjectTitle(revert bool, subject string) string {
 		return ""
 	}
 	return strings.TrimSpace(subject[loc[1]:])
-}
-
-// rollbackBadges is each Checkpoint's badge: rolled back when the window holds its
-// revert, else fixed forward when a related Rollback closed "fix-forward:…", else
-// rollback pending when a related Rollback is still open.
-func rollbackBadges(cs []git.MainlineCommit, beads []bd.Bead, kinds map[string]contract.Kind) map[string]string {
-	badges := map[string]string{}
-	for _, b := range beads {
-		target, ok := bd.RollbackTargetIn(b, kinds)
-		if b.Kind != contract.KindRollback || !ok {
-			continue
-		}
-		switch {
-		case b.Status == "closed" && strings.HasPrefix(b.CloseReason, bd.FixForwardReason):
-			badges[target] = badgeFixedForward
-		case b.Unclosed() && badges[target] == "": // any non-closed status, blocked included
-			badges[target] = badgePending
-		}
-	}
-	for _, c := range cs {
-		if c.Reverts != "" {
-			badges[c.Reverts] = badgeRolledBack
-		}
-	}
-	return badges
 }
 
 // histData is the slice of the shell's data History reads, handed over before every
@@ -213,25 +156,9 @@ func (t histTab) fix() histTab {
 	return t
 }
 
-// refusal is why r cannot roll r back, "" when it can.
+// refusal is why r cannot roll r back, "" when it can: the shared table.
 func refusal(r histRow, ok bool) string {
-	switch {
-	case !ok:
-		return "nothing to roll back"
-	case r.kind == histPlain:
-		return "not a land"
-	case r.kind == histRevert:
-		return "a revert can't be rolled back"
-	case r.lkind == string(contract.KindChart):
-		return "a Chart land can't be rolled back"
-	case r.lkind == string(contract.KindSpec):
-		return "a Spec anchor can't be rolled back"
-	case r.badge == badgePending:
-		return r.id + ": rollback pending"
-	case r.badge != "":
-		return r.id + ": already " + r.badge
-	}
-	return ""
+	return history.RollbackRefusal(history.Class{Kind: r.kind, ID: r.id, Land: r.lkind, Badge: r.badge}, ok)
 }
 
 func (t histTab) bindings() []key.Binding {
@@ -240,7 +167,7 @@ func (t histTab) bindings() []key.Binding {
 		return nil
 	}
 	var bs []key.Binding
-	if r.kind != histPlain {
+	if r.kind != history.KindPlain {
 		bs = append(bs, keyHistReveal)
 	}
 	if refusal(r, ok) == "" {
@@ -275,7 +202,7 @@ func (t histTab) update(k tea.KeyMsg) (component, tea.Cmd) {
 		if len(rows) > 0 {
 			t.sel = rows[clampWrap(i+d, len(rows))].sha
 		}
-	case key.Matches(k, keyHistReveal) && ok && r.kind != histPlain:
+	case key.Matches(k, keyHistReveal) && ok && r.kind != history.KindPlain:
 		return t, func() tea.Msg { return revealMsg{r.id} }
 	case key.Matches(k, keyRollback):
 		if why := refusal(r, ok); why != "" {
@@ -302,14 +229,14 @@ func histLine(r histRow, ctxW int) string {
 		head += fmt.Sprintf("%-*s · ", ctxW, r.ctx)
 	}
 	head += HumanAge(r.time) + " · "
-	if r.kind == histPlain {
+	if r.kind == history.KindPlain {
 		return dimSt.Render(head + r.subj)
 	}
 	name := r.id
 	if r.title != "" {
 		name = r.title + " (" + r.id + ")"
 	}
-	if r.kind == histRevert {
+	if r.kind == history.KindRevert {
 		return dimSt.Render("↺ " + head + "revert of " + name)
 	}
 	if r.badge != "" {

@@ -1,0 +1,29 @@
+     [2m  3 [0m[38;2;117;113;94m// (or `-v A|B|C`), over an in-memory list with no savi[39m
+     [2m    [0m[38;2;117;113;94mng. Drawn directly in[39m
+     [2m  4 [0m[38;2;117;113;94m// View (no bubbles/list) so line-by-line and page-jump[39m
+     [2m    [0m[38;2;117;113;94m scrolling can be[39m
+     [2m  5 [0m[38;2;117;113;94m// compared with F3.[39m
+     [2m  6 [0m[38;2;117;113;94m//[39m
+     [38;2;153;153;153m… +495 lines [39m
+[38;2;153;153;153m  ⎿  Allowed by auto mode[39m
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands · [38;2;255;107;128m2 failed[38;2;153;153;153m [39m
+
+[38;2;255;255;255m●[39m Prototype builds. Quick smoke test in a scratch terminal before
+  handing it over.
+
+[38;2;153;153;153m [39m Open prototype pane beside the session
+[38;2;153;153;153m  ⎿  $ P=$(tmux -S "${MUGICREW_HITL_PANE%%,*}" split-window -t [39m
+     [38;2;153;153;153m"${MUGICREW_HITL_PANE#*,}" -h -l 40% -c [39m
+     [38;2;153;153;153m/tmp/mugicrew-wt-todo-5ys.4/wt -P -F '#{pane_id}' 'while :; do go
+[39m     [38;2;153;153;153mrun ./prototype/layout; printf "Prototype quit. Press Enter to [39m
+     [38;2;153;153;153mrestart.\n"; read -r _; done') && tmux -S [39m
+     [38;2;153;153;153m"${MUGICREW_HITL_PANE%%,*}" se…[39m
+
+[38;2;215;119;87m✻[39m [38;2;215;119;87mNebulizing… [38;2;153;153;153m(2m 7s · ↓[39m [38;2;153;153;153m14.0k tokens · thought for 1s)[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

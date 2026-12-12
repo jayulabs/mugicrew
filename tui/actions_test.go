@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -44,9 +45,9 @@ func stubActions(t *testing.T) *[]string {
 	var saved []func()
 	save := func(f func()) { saved = append(saved, f) }
 	{
-		a, d, e, f := startSession, switchSession, dropSession, dropOrphan
+		a, d, e, f, r := startSession, switchSession, dropSession, dropOrphan, resetSession
 		save(func() {
-			startSession, switchSession, dropSession, dropOrphan = a, d, e, f
+			startSession, switchSession, dropSession, dropOrphan, resetSession = a, d, e, f, r
 		})
 		// The claim happens before the launch: the session seam reads the graph as it is called.
 		startSession = func(b bd.Bead, _ contract.AgentCommand) error {
@@ -58,6 +59,7 @@ func stubActions(t *testing.T) *[]string {
 		}
 		switchSession = func(id string) error { rec("switchSession", id); return nil }
 		dropSession = func(b bd.Bead, _ session.Info) error { rec("dropSession", b.ID); return nil }
+		resetSession = func(b bd.Bead, _ session.Info) error { rec("resetSession", b.ID); return nil }
 		dropOrphan = func(wt string) error { rec("dropOrphan", wt); return nil }
 	}
 	{
@@ -79,7 +81,12 @@ func stubActions(t *testing.T) *[]string {
 	{
 		a := readSessions
 		save(func() { readSessions = a })
-		readSessions = func() (map[string]session.Info, error) { return actionSessions(), nil }
+		readSessions = func() (map[string]session.Info, error) {
+			if mirrorSessions != nil {
+				return mirrorSessions, nil
+			}
+			return actionSessions(), nil
+		}
 	}
 	{ // StampModeSnapshots runs before each action: it must not read the repo's own config, nor leave its snapshot on
 		a := loop.ReadAutoApprove
@@ -522,8 +529,27 @@ func TestLoadErrorQuitKeepsGuard(t *testing.T) {
 	}
 }
 
-// An orphaned worktree asks first: dropOrphan runs only after y or enter (FR24, ADR 0041 §4).
+// busyUntilDropped makes startSession fail as git does for a held branch, which
+// the worktree at wt holds, until dropOrphan has run.
+func busyUntilDropped(t *testing.T, wt string, calls *[]string) {
+	t.Helper()
+	busy := exec.Command("sh", "-c", "exit 128").Run()
+	dropped := false
+	seam(t, &startSession, func(b bd.Bead, _ contract.AgentCommand) error {
+		*calls = append(*calls, "startSession "+b.ID)
+		if dropped {
+			return nil
+		}
+		return busy
+	})
+	seam(t, &dropOrphan, func(w string) error { *calls = append(*calls, "dropOrphan "+w); dropped = true; return nil })
+	seam(t, &git.WorktreeOn, func(string) (git.Holder, bool, error) { return git.Holder{Path: wt}, true, nil })
+}
+
+// An orphaned worktree asks first: dropOrphan runs only after y or enter, and then
+// through the shared drop under the launch lock (FR24, ADR 0041 §4, ADR 0440 §6).
 func TestOrphanDialogAsksFirst(t *testing.T) {
+	const wt = "/tmp/mugicrew-wt-orphan/wt"
 	for _, answer := range []struct {
 		name string
 		k    tea.KeyMsg
@@ -533,16 +559,16 @@ func TestOrphanDialogAsksFirst(t *testing.T) {
 	} {
 		t.Run(answer.name, func(t *testing.T) {
 			m, calls := actModel(t)
-			b, _ := m.pinned("sig")
-			next, _ := m.onBusy(launchDoneMsg{b: b}, "/tmp/mugicrew-wt-orphan/wt")
-			m = next.(Model)
+			busyUntilDropped(t, wt, calls)
+			m, cmd := at(t, m, "sig", enterKey())
+			m = settle(t, m, cmd)
 			if len(m.modals) != 1 || m.modals[0].title != "Drop orphaned worktree?" {
 				t.Fatalf("modals = %+v", m.modals)
 			}
 			if has(*calls, "dropOrphan") {
 				t.Fatalf("dropped before the answer: %v", *calls)
 			}
-			m, cmd := send(t, m, answer.k)
+			m, cmd = send(t, m, answer.k)
 			m = settle(t, m, cmd)
 			if got := has(*calls, "dropOrphan"); got != answer.ran {
 				t.Errorf("after %s: dropOrphan called = %v, want %v (calls %v)", answer.name, got, answer.ran, *calls)
@@ -551,6 +577,53 @@ func TestOrphanDialogAsksFirst(t *testing.T) {
 				t.Errorf("answer left a dialog open")
 			}
 		})
+	}
+}
+
+// A y on the orphan confirm that comes after a session took the tree drops nothing
+// and names the holder (ADR 0440 §6).
+func TestLateOrphanYDropsNothingAndNamesHolder(t *testing.T) {
+	const wt = "/tmp/mugicrew-wt-orphan/wt"
+	m, calls := actModel(t)
+	busyUntilDropped(t, wt, calls)
+	m, cmd := at(t, m, "sig", enterKey())
+	m = settle(t, m, cmd)
+	if len(m.modals) != 1 {
+		t.Fatalf("no orphan dialog")
+	}
+	seam(t, &readSessions, func() (map[string]session.Info, error) {
+		return map[string]session.Info{"other": {State: session.Alive, Session: "o", Worktree: wt}}, nil
+	})
+	m, cmd = send(t, m, runeKey("y"))
+	m = settle(t, m, cmd)
+	if has(*calls, "dropOrphan") {
+		t.Errorf("dropped a tree a session holds: %v", *calls)
+	}
+	if st := m.status; !strings.Contains(st, "other") {
+		t.Errorf("status %q does not name the holder", st)
+	}
+}
+
+// A snapshot that says unblocked while the read under the launch lock says blocked
+// opens the confirm and launches nothing.
+func TestStaleSnapshotHoldOpensConfirmAndLaunchesNothing(t *testing.T) {
+	m, calls := actModel(t)
+	graph(t).Mutate("sig", func(b *bd.Bead) { b.BlockedBy = []string{"dep"} }) // behind the Model's snapshot
+	m, cmd := at(t, m, "sig", enterKey())
+	if len(m.modals) != 0 {
+		t.Fatalf("snapshot unexpectedly blocked")
+	}
+	m = settle(t, m, cmd)
+	if len(m.modals) != 1 || !strings.Contains(m.modals[0].title, "blocked") {
+		t.Fatalf("modals = %+v, want the blocked confirm", m.modals)
+	}
+	if claimedByMe(t, "sig") || has(*calls, "startSession") {
+		t.Errorf("launched under an unconfirmed hold: %v", *calls)
+	}
+	m, cmd = send(t, m, runeKey("y"))
+	settle(t, m, cmd)
+	if !has(*calls, "startSession sig") {
+		t.Errorf("y did not launch: %v", *calls)
 	}
 }
 
@@ -867,13 +940,14 @@ func TestLaunchClaimRefusals(t *testing.T) {
 		want    string
 		refused bool
 	}{
+		// the claim races a launcher past the read under the launch lock: a bead claimed
+		// before that read is refused by the gate instead
 		{"held", func(g *bdtest.Fake) {
-			g.Mutate("sig", func(b *bd.Bead) { b.Status, b.Assignee = "in_progress", "A" })
-		}, "A", "sig is claimed by A — not launched", true},
-		// this process's own claim: it stays held, proving no unclaim ran
+			g.FailOn("Claim", "sig", &bd.HeldError{Holder: "A", Err: errors.New("cannot reassign sig: held by \"A\"\nmore")})
+		}, "", "sig is claimed by A — not launched", true},
 		{"since", func(g *bdtest.Fake) {
-			g.Mutate("sig", func(b *bd.Bead) { b.Status, b.Assignee = "in_progress", bdtest.Actor })
-		}, bdtest.Actor, "sig was claimed since the last refresh — not launched", true},
+			g.FailOn("Claim", "sig", fmt.Errorf("%w: raw\nstderr", bd.ErrClaimedSince))
+		}, "", "sig was claimed since the last refresh — not launched", true},
 		{"other", func(g *bdtest.Fake) { g.FailOn("Claim", "sig", errors.New("boom")) }, "", "launch: claim: boom", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -911,5 +985,59 @@ func TestLaunchClaimRefusals(t *testing.T) {
 				t.Errorf("sig held by %q afterwards, want %q", got, c.held)
 			}
 		})
+	}
+}
+
+// freshAlso lets the launch's read under the lock find beads a test files mid-run,
+// which the mirror of the model's beads does not hold yet: they are seeded into the
+// test's graph.
+func freshAlso(t *testing.T, extra ...bd.Bead) {
+	t.Helper()
+	graph(t).Seed(extra...)
+}
+
+// freshSessions makes the launch's session read under the lock agree with the model's.
+func freshSessions(t *testing.T, m Model) {
+	t.Helper()
+	sessions := m.sessions
+	seam(t, &readSessions, func() (map[string]session.Info, error) { return sessions, nil })
+}
+
+// A blocked bead whose branch an orphan holds: y to the hold, then y to the orphan,
+// drops the tree once and starts once, with no second dialog (the orphan y carries
+// the hold's answer).
+func TestBlockedBeadOrphanBothYesDropsOnceAndStartsOnce(t *testing.T) {
+	const wt = "/tmp/mugicrew-wt-orphan/wt"
+	m, calls := actModel(t)
+	busyUntilDropped(t, wt, calls)
+	m, cmd := at(t, m, "blk", enterKey())
+	m = settle(t, m, cmd)
+	if len(m.modals) != 1 || !strings.Contains(m.modals[0].title, "blocked") {
+		t.Fatalf("modals = %+v, want the hold confirm", m.modals)
+	}
+	m, cmd = send(t, m, runeKey("y"))
+	m = settle(t, m, cmd)
+	if len(m.modals) != 1 || m.modals[0].title != "Drop orphaned worktree?" {
+		t.Fatalf("modals = %+v, want the orphan confirm", m.modals)
+	}
+	m, cmd = send(t, m, runeKey("y"))
+	m = settle(t, m, cmd)
+	if len(m.modals) != 0 {
+		t.Errorf("a second dialog opened: %+v", m.modals)
+	}
+	n := func(p string) (c int) {
+		for _, s := range *calls {
+			if strings.HasPrefix(s, p) {
+				c++
+			}
+		}
+		return
+	}
+	if n("dropOrphan") != 1 {
+		t.Errorf("dropOrphan ran %d times: %v", n("dropOrphan"), *calls)
+	}
+	// two busy starts (the hold's y, the orphan's y before its drop), then one after the drop
+	if n("startSession") != 3 || n("switchSession") != 1 || (*calls)[len(*calls)-2] != "startSession blk" {
+		t.Errorf("calls %v, want the start after the drop to be the last and the only one to succeed", *calls)
 	}
 }

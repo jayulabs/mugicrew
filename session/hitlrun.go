@@ -370,7 +370,17 @@ func HitlRun(args []string, meter func(sessionID string) func() contract.Metered
 	if err == nil && worktree != "" && !dropped {
 		eb, effort, err = onEffort(bead)
 	}
+	bound := false
+	if worktree != "" && bead != "" && !dropped { // a drop removes its own tree
+		bound = boundErrand(bead)
+	}
 	switch {
+	case bound:
+		// A bound Errand's tree holds no branch and no work to keep: it goes at every
+		// session end, a failed or dropped one too (decided from the bead, not the exit).
+		if terr := removeWorktree(worktree); err == nil {
+			err = terr
+		}
 	case err != nil || worktree == "":
 	case effort:
 		// The backstop owns an effort tree's teardown, so a clean exit never removes
@@ -531,6 +541,17 @@ func onEffort(bead string) (bd.Bead, bool, error) {
 	}
 	_, ok, _ := route.OnEffort(b)
 	return b, ok, nil
+}
+
+// boundErrand reports whether bead is a bound Errand: route reads its tree as a
+// reader of its Checkpoint's branch. A failed read is not bound: the tree is kept.
+func boundErrand(bead string) bool {
+	b, err := bd.Show(bead)
+	if err != nil {
+		return false
+	}
+	d, err := route.Route(b)
+	return err == nil && d.Reads
 }
 
 // markClosing sets the @closing option on pane's session: its close is running

@@ -1,0 +1,29 @@
+  [38;2;177;185;249mmain.go ◀── final save outcome ────┘  → exit 0, or stderr + non-zero[39m
+
+  [1mEvidence[0m
+
+  - [1mClean Review[0m of this Checkpoint passed at
+    [38;2;177;185;249mdb6f7373e68dce785aa633c1ddb5e76f0a803ec1[39m (the pin above). The pin
+    is the live tip of [38;2;177;185;249mcheckpoint/todo-3bg[39m.
+  - [38;2;177;185;249mgo vet ./...[39m passes, and so does [38;2;177;185;249mgo test ./...[39m at the pin, re-run
+    for this Packet: [38;2;177;185;249mexample.com/todo[39m, [38;2;177;185;249minternal/screen[39m, [38;2;177;185;249minternal/store[39m
+    and [38;2;177;185;249minternal/todolist[39m all report [38;2;177;185;249mok[39m.
+  - The tests cover the Spec's list: store round-trip, missing file,
+    directory creation, exact JSON shape, refusal of
+    corrupt/newer/unreadable files with the bytes left unchanged, HOME
+    fallback, and a failing save that leaves the old file intact. The
+    list-state tests are table-driven. The screen tests cover the empty
+    message, help line, add/esc/blank input, keys typed while adding,
+    one save per change, the red error's lifecycle, a retry on quit,
+    truncation and paste. The entry-point tests check the exit code and
+    stderr on a bad file.
+
+  [1mMerge Danger[0m
+
+  -
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

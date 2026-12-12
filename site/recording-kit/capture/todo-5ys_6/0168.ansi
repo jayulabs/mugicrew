@@ -1,0 +1,29 @@
+  [1mChange:[0m ADR: a failed save keeps the change and warns until the
+    next save
+  [1mWhere:[0m
+  [38;2;177;185;249mdocs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md[39m
+  [1mWhy:[0m Covers the runtime save-failure case that ADR 0001 left open
+  ────────────────────────────────────────
+  [1mChange:[0m Research: whether bubbles/list fits
+  [1mWhere:[0m [38;2;177;185;249mdocs/research/bubbles-list-fit-for-todo-list.md[39m
+  [1mWhy:[0m Facts from the v2.2.2 source behind the decision to draw the
+    list directly
+
+  Totals: 4 files, +347 lines, 0 deleted. No GLOSSARY or crew docs.
+
+  [1mDecisions so far:[0m
+
+  - [1mHow and where to-dos are saved:[0m
+    - One file, [38;2;177;185;249m$XDG_DATA_HOME/todo/todos.json[39m, falling back to
+      [38;2;177;185;249m~/.local/share/todo/[39m.
+    - Shaped [38;2;177;185;249m{"version":1,"todos":[{text,done}]}[39m, with no flag or env
+      override.
+    - Saved after every change, atomically (temp file, fsync, rename).
+    - A missing file means an empty list.
+    - A file that is corrupt or from a newer version gives an error on
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

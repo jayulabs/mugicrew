@@ -544,3 +544,22 @@ func TestExitHoldsAnErrandBlockedByALateUnstartedBuildBeforeItsSweep(t *testing.
 		}
 	})
 }
+
+// Offshoot and drop change no binding: the label keeps pointing at the stranded Checkpoint.
+func TestOffshootAndDropLeaveABoundErrandsBinding(t *testing.T) {
+	for name, run := range map[string]func(*bdtest.Fake) error{
+		"offshoot": func(*bdtest.Fake) error { _, err := Offshoot((&gitRig{}).seams(), "r"); return err },
+		"drop":     func(*bdtest.Fake) error { _, err := Drop((&gitRig{}).seams(), "r"); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGraph(t, body)
+			g.Seed(bd.Bead{ID: "e9", Kind: contract.KindErrand, Title: "Bound", Status: "open", Labels: []string{"checkpoint:cp"}})
+			if err := run(g); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.Bead("e9").Labels; !slices.Equal(got, []string{"checkpoint:cp"}) {
+				t.Errorf("labels %v, want [checkpoint:cp]", got)
+			}
+		})
+	}
+}

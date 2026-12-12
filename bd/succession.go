@@ -36,6 +36,7 @@ type Successor struct {
 	Context        string     // successor container only: the context: label to carry; "" adds none
 	Repo           string     // successor container only: the repo:<dir> stamp to copy; "" adds none
 	ExternalRef    string     // bd external_ref the bead carries (an unparented create or a successor spawn); "" adds none
+	Bound          string     // an Errand's open Checkpoint binding: the checkpoint:<id> label born with it; "" adds none
 	Metadata       string     // bd metadata, a JSON object, set at create; "" adds none
 	PrioritySource string     // successor spawn only: the bead whose own priority is stamped at birth in place of the caused-by predecessor (a pivot's obsoleted Checkpoint, ADR 0419); "" stamps the predecessor
 	Serializer     Serializer // a spawn's exclusion, copied onto its CreateSpec (ADR 0413); nil is a plain insert
@@ -372,6 +373,9 @@ func spawnLabels(s Successor) []string {
 	}
 	if s.DraftedBy != "" {
 		labels = append(labels, contract.DraftedBy(s.DraftedBy))
+	}
+	if s.Bound != "" {
+		labels = append(labels, checkpointPrefix+s.Bound)
 	}
 	return labels
 }
@@ -1644,6 +1648,14 @@ var gitUserName = git.UserName
 func PinActor(name string) (restore func()) {
 	old := resolved
 	resolved = func() (string, bool) { return name, false }
+	return func() { resolved = old }
+}
+
+// PinDegradedActor is PinActor for a read that could not reach bd (Actor's degraded
+// result), for a test of a verb that refuses one; it returns the restore.
+func PinDegradedActor(name string) (restore func()) {
+	old := resolved
+	resolved = func() (string, bool) { return name, true }
 	return func() { resolved = old }
 }
 

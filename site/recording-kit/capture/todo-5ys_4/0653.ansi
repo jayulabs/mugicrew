@@ -1,0 +1,29 @@
+
+[38;2;255;255;255m●[39m Prototype builds. Quick smoke test in a scratch terminal before
+  handing it over.
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m The prototype is running in the pane beside this chat, with three
+  layouts (A, B, C) and F1–F4 to switch layouts, scrolling style and
+  sample data. Press Enter in the pane to restart it if you've quit.[38;2;153;153;153m [39m
+  [38;2;153;153;153m· summary[39m
+
+───────────────────────────────────────────────────────────────────────
+  [1mAsk[0m [1;7m Input [0m  Done look   Delete   Help+scroll   Submit
+
+  [2m│[0m Where should the add-a-to-do input go? (Try A, B and C in the
+  [2m│[0m prototype pane with F1/F2.)
+  [38;2;177;185;249m❯[39m [38;2;153;153;153m1.[39m [38;2;177;185;249mA: bottom line on `a`[39m
+       [38;2;153;153;153mThe list fills the screen. `a` opens an input line at the [39m
+       [38;2;153;153;153mbottom; Enter adds, Esc cancels.[39m
+    [38;2;153;153;153m2.[39m B: always at top
+       [38;2;153;153;153mThe input is always visible and selected; Tab switches to the [39m
+       [38;2;153;153;153mlist for space, d and q.[39m
+    [38;2;153;153;153m3.[39m C: inline row on `a`
+       [38;2;153;153;153m`a` opens an input as a new row at the end of the list, where [39m
+       [38;2;153;153;153mthe to-do will appear.[39m
+    [38;2;153;153;153m4. Type something else[39m
+
+  [38;2;153;153;153m↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel[39m
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─

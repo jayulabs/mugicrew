@@ -142,19 +142,8 @@ func TestRejectOnlyOnOpenUnclaimedSignal(t *testing.T) {
 	}
 	m = formModel(t)                                                       // the mirror reseeds the graph with sig open again
 	_ = press(t, press(t, selectBead(t, m, "sig"), runeKey("z")), enter()) // blank reason
-	if b := graph(t).Bead("sig"); b.CloseReason != rejectDefault {
+	if b := graph(t).Bead("sig"); b.CloseReason != bd.RejectedReason {
 		t.Errorf("blank reason %q", b.CloseReason)
-	}
-}
-
-func TestRejectReason(t *testing.T) {
-	for in, want := range map[string]string{
-		"": "rejected", "  ": "rejected", "dup": "rejected: dup",
-		"rejected: x": "rejected: x", "Rejected: X": "Rejected: X", "REJECTED": "REJECTED",
-	} {
-		if got := rejectReason(in); got != want {
-			t.Errorf("rejectReason(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 

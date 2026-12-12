@@ -79,3 +79,22 @@ func TestFilingVerbsAreDispatched(t *testing.T) {
 		}
 	}
 }
+
+// The session verb's real launch IO runs the HITL launch sync before the launch's
+// refusals, as the TUI's does (Spec mc-wuaek.21 D4), so a launch that takes no claim
+// and every resume see another Device's just-pushed claim or stamp.
+func TestSessionLaunchIORunsLaunchSync(t *testing.T) {
+	var got []string
+	var timeout time.Duration
+	orig := autoSync
+	t.Cleanup(func() { autoSync = orig })
+	autoSync = func(tr string, d time.Duration) { got = append(got, tr); timeout = d }
+	io := sessionRealIO()
+	if io.Sync == nil {
+		t.Fatal("session launch IO has no Sync")
+	}
+	io.Sync()
+	if len(got) != 1 || got[0] != eventlog.SyncLaunch || timeout <= 0 {
+		t.Fatalf("sync = %v timeout %v, want one launch sync with a timeout", got, timeout)
+	}
+}

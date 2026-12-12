@@ -1,0 +1,29 @@
+
+  ❓ [1mQ9 - Empty input and duplicates[0m: What should happen with empty or whitespace-only input, and with duplicate text?
+
+  ➡️ Ignore empty or whitespace-only input. Allow duplicate text.
+
+  ---
+
+  If you agree with all of these, there's nothing left to decide. I would then finish the Chart in place, with no fog
+  left, and write an ADR for the save format and location (Q1–Q4), because those are hard to change once real data
+  exists. Reply with your answers or changes, and tell me whether you agree there's no fog left.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mBaked for 23s · done 3:00 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mStorage is mine to decide, so make it a Grilling. Whether Bubble Tea's list component fits is a fact to look up, so [39m
+  [38;2;255;255;255mmake that Research. How the screen is laid out I need to see before I can decide, so make that a Prototype.[39m
+
+[38;2;153;153;153m[49m [39m Showing raw Chart description markdown
+[38;2;153;153;153m  ⎿  $ cd /tmp/mugicrew-wt-2002374219/wt; bd show todo-5ys --json | python3 -c 'import [39m
+     [38;2;153;153;153mjson,sys;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d["description"])' | sed -n '/## [39m
+     [38;2;153;153;153mNotes/,/## Out/p'[39m
+
+[38;2;215;119;87m·[39m [38;2;223;134;102mSeasoning…[38;2;215;119;87m [38;2;153;153;153m(25s · ↓[39m [38;2;153;153;153m2.5k tokens · thought for 1s)[39m
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

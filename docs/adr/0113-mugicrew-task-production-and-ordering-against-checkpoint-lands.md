@@ -2,6 +2,7 @@
 
 Status: Accepted
 Amended by ADR 0499 (an-errand-ordered-after-build…) (§6: `after: build <work>` joins the Errand ordering lines).
+Amended by ADR 0507 (a-before-build-errand-gates…) (§6: `before: build <work>` joins the Errand ordering lines and implies `before: land`).
 Amended by ADR 0352 (every-task-joins-the-initiative…) (§2: a Task joins the Initiative of the member it is ordered against).
 Date: 2026-10-09
 

@@ -69,10 +69,44 @@ func raiseErrand(errandID string) (bd.Bead, error) {
 	return errand, nil
 }
 
-// resolveRaise is the held-Checkpoint resolver and the Landing refusal over an open Errand
+// boundCheckpoint is the raise target the Errand's binding names (ADR 0505): its bound
+// Checkpoint and Spec when that Checkpoint is open and unlanded, without consulting the
+// held ones. No binding, or one to a landed or closed Checkpoint, falls back to the held
+// resolver exactly as an unbound Errand.
+func boundCheckpoint(errand bd.Bead) (bd.Bead, string, error) {
+	id, ok := bd.BoundCheckpoint(errand)
+	if !ok {
+		return bd.HeldCheckpoint(errand.ID, heldReads())
+	}
+	r := heldReads()
+	cp, err := r.Show(id)
+	if err != nil {
+		return bd.Bead{}, "", err
+	}
+	if cp.Kind != contract.KindCheckpoint || !cp.Open() {
+		return bd.HeldCheckpoint(errand.ID, r)
+	}
+	landed, err := r.Landed(cp)
+	if err != nil {
+		return bd.Bead{}, "", err
+	}
+	if landed {
+		return bd.HeldCheckpoint(errand.ID, r)
+	}
+	spec, ok, err := r.SpecOf(cp.ID)
+	if err != nil {
+		return bd.Bead{}, "", err
+	}
+	if !ok {
+		return bd.Bead{}, "", &bd.NoSpecError{ID: cp.ID}
+	}
+	return cp, spec, nil
+}
+
+// resolveRaise is the bound-then-held Checkpoint resolver and the Landing refusal over an open Errand
 // (Spec FR 2–5). Its order: the resolver, then the Landing refusal.
 func resolveRaise(errand bd.Bead) (raiseTarget, error) {
-	host, spec, err := bd.HeldCheckpoint(errand.ID, heldReads())
+	host, spec, err := boundCheckpoint(errand)
 	var several *bd.SeveralHeldError
 	var noSpec *bd.NoSpecError
 	switch {

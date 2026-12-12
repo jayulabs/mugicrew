@@ -13,6 +13,7 @@ import (
 	"jayulabs.org/mugicrew/bd/bdtest"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
+	"jayulabs.org/mugicrew/launchlock"
 	"jayulabs.org/mugicrew/session"
 )
 
@@ -77,7 +78,7 @@ func TestDiscussionDropClosesAsDropped(t *testing.T) {
 			return map[string]session.Info{"d": {Session: "s1", State: session.Alive}}, nil
 		})
 		graph(t).Seed(bd.Bead{ID: "d", Kind: c.kind, Status: "in_progress", Assignee: bdtest.Actor})
-		dropRun("d", "s1", &bd.Bead{ID: "d", Kind: c.kind, Status: "in_progress"})
+		dropRun("d", "s1")
 		if got := strings.Join(*calls, ";"); got != c.want {
 			t.Errorf("%s: calls = %q, want %q", c.kind, got, c.want)
 		}
@@ -237,6 +238,7 @@ func TestDiscussionRowEnter(t *testing.T) {
 		if c.state != nil {
 			m.sessions["dip"] = *c.state
 		}
+		freshSessions(t, m)
 		m = pickAt(t, m, "Idle talk")
 		m, cmd := send(t, m, enterKey())
 		settle(t, m, cmd)
@@ -249,6 +251,7 @@ func TestDiscussionRowEnter(t *testing.T) {
 	var resumed string
 	seam(t, &resumeSession, func(b bd.Bead, _ session.Info, _ contract.Harness) error { resumed = b.ID; return nil })
 	m.sessions = map[string]session.Info{"dip": {Session: "s", State: session.Exited}}
+	freshSessions(t, m)
 	m = pickAt(t, m, "Idle talk")
 	m, cmd := send(t, m, enterKey())
 	settle(t, m, cmd)
@@ -351,10 +354,22 @@ func TestCheckupLiveDropLiftsFenceUnlessAnotherHolds(t *testing.T) {
 			seam(t, &readSessions, func() (map[string]session.Info, error) {
 				return map[string]session.Info{"ck": {Session: "s1", State: session.Alive}}, nil
 			})
-			dropRun("ck", "s1", &bd.Bead{ID: "ck", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"tk"}})
+			dropRun("ck", "s1")
 			if g.Bead("ck").Status != "closed" || bd.PausedBy(g.Bead("tk"), bd.PausedCheckup) != c.other {
 				t.Errorf("ck %+v, tk labels %v", g.Bead("ck"), g.Bead("tk").Labels)
 			}
 		})
+	}
+}
+
+// A drop whose launch lock is still held reports the one new wording and reloads nothing.
+func TestDropRunLockBusy(t *testing.T) {
+	stubActions(t)
+	graph(t).Seed(bd.Bead{ID: "d", Kind: contract.KindSignal, Status: "in_progress", Assignee: bdtest.Actor})
+	err0 := &launchlock.BusyError{Path: "/stub/launch-d.lock", Wait: time.Minute}
+	seam(t, &lockLaunch, func(string) (func(), error) { return nil, err0 })
+	status, reload := dropRun("d", "s1")
+	if reload || status != "drop: d's launch lock is held (/stub/launch-d.lock) — not dropped" {
+		t.Errorf("status, reload = %q, %v", status, reload)
 	}
 }

@@ -28,8 +28,9 @@ export function rewriteUrl(url, { file, root, rendered, exists }) {
 }
 
 /**
- * Site routes of the hand-written Learn guides: each `<dir>/<id>.mdx` in `files`
- * (the entries of `dir`, relative to the root) routes to `/learn/<id>`; `index` is `/learn`.
+ * Site routes of the hand-written Learn pages: each `<dir>/<id>.mdx` in `files`
+ * (the entries of `dir` and its subdirectories, as paths relative to `dir`, with `/` separators)
+ * routes to `/learn/<id>`, so `tutorial/triage.mdx` routes to `/learn/tutorial/triage`; `index` is `/learn`.
  */
 export function learnGuides(dir, files) {
   const routes = {};

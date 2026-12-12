@@ -1,0 +1,29 @@
+
+  ❓ [1mQ5: Atomic write.[0m How is each save written?
+  - (a) Atomic: write a temp file in the same directory, fsync it, then rename it over the real file. A crash mid-write
+    leaves either the old list or the new one, never a half-written file.
+  - (b) Plain overwrite in place. A crash mid-write can truncate the file, which then counts as corrupt on next start
+    (see Q7).
+
+  ➡️ (a) atomic.
+
+  ---
+
+  ❓ [1mQ6: Missing file at startup.[0m The file doesn't exist, as on the first run or after you deleted it. What happens?
+  - (a) Start with an empty list silently. The file is created on the first change.
+  - (b) Start empty and show a one-line notice such as "new list at <path>".
+  - (c) Create an empty file immediately at startup.
+
+  ➡️ (a) start empty silently, and write nothing until the first change.
+
+  ---
+
+  ❓ [1mQ7: Unreadable or corrupt file at startup.[0m The file exists but can't be read, isn't valid JSON, or has a [38;2;177;185;249mversion[39m
+  newer than the app knows. What happens?
+  -
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

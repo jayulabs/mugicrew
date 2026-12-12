@@ -1,0 +1,29 @@
+
+[38;2;255;255;255m●[39m Prototype builds. Quick smoke test in a scratch terminal before
+  handing it over.
+
+  [38;2;153;153;153mRan [1m3[0m[38;2;153;153;153m shell commands [39m
+
+[38;2;255;255;255m●[39m The prototype is running in the pane beside this chat, with three
+  layouts (A, B, C) and F1–F4 to switch layouts, scrolling style and
+  sample data. Press Enter in the pane to restart it if you've quit.[38;2;153;153;153m [39m
+  [38;2;153;153;153m· summary[39m
+
+───────────────────────────────────────────────────────────────────────
+  [1mAsk[0m  Input ✔  [1;7m Done look [0m  Delete   Help+scroll   Submit
+
+  [2m│[0m How should done to-dos look? They stay where they are in every
+  [2m│[0m layout.
+  [38;2;177;185;249m❯[39m [38;2;153;153;153m1.[39m [38;2;177;185;249m[x] dimmed + struck[39m
+       [38;2;153;153;153mLayout A: [x] with dimmed, struck-through text.[39m
+    [38;2;153;153;153m2.[39m [x] dimmed
+       [38;2;153;153;153mLayout B: [x] with dimmed text, not struck through.[39m
+    [38;2;153;153;153m3.[39m ✓ green, dimmed text
+       [38;2;153;153;153mLayout C: no brackets; a green ✓ for done and a · for not [39m
+       [38;2;153;153;153mdone, with dimmed text.[39m
+    [38;2;153;153;153m4. Type something else[39m
+
+  [38;2;153;153;153m↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel[39m
+
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─

@@ -21,6 +21,7 @@ import (
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/peerliveness"
 	"jayulabs.org/mugicrew/registry"
@@ -132,21 +133,23 @@ func (g graphData) blocked(b *bd.Bead) bool {
 // a Checkpoint with one whose kind doesn't admit a land-only hold (loop.Readmit).
 // Walks like inheritedPause; a land-only Checkpoint's members stay unheld.
 func (g graphData) heldBy(b *bd.Bead) []*bd.Bead {
-	out := g.openBlockers(b)
-	seen := map[string]bool{b.ID: true}
-	for id := b.Parent; id != "" && !seen[id]; {
-		seen[id] = true
-		anc := g.beadByID(id)
-		if anc.Unclosed() {
-			for _, h := range g.openBlockers(anc) {
-				if anc.Kind == contract.KindChart || (anc.Kind == contract.KindCheckpoint && !h.Kind.AdmitsLandOnlyHold()) {
-					return append(out, h)
-				}
-			}
-		}
-		id = anc.Parent
+	held := g.heldCopies(b)
+	out := make([]*bd.Bead, len(held))
+	for i := range held {
+		out[i] = &held[i]
 	}
 	return out
+}
+
+// heldCopies is launch.Blockers over this snapshot.
+func (g graphData) heldCopies(b *bd.Bead) []bd.Bead {
+	return launch.Blockers(*b, func(id string) (bd.Bead, bool) {
+		i := g.beadIndex(id)
+		if i < 0 {
+			return bd.Bead{}, false
+		}
+		return g.beads[i], true
+	})
 }
 
 // openBlockers returns b's non-closed Ordering targets in edge order; a target
@@ -950,15 +953,16 @@ func (g graphData) commentsText(b *bd.Bead) string {
 
 // pauseLine is the detail's paused field: every cause, manual first, each in its
 // colour, then "manual via <nearest-ancestor>" on a non-closed bead (ADR 0084).
-func (g graphData) pauseLine(b *bd.Bead) string {
+func (g graphData) pauseLine(b *bd.Bead) string { return pauseLineOf(*b, g.inheritedPause(b)) }
+
+// pauseLineOf is pauseLine given b's nearest paused ancestor, "" for none.
+func pauseLineOf(b bd.Bead, anc string) string {
 	var vs []string
-	for _, c := range bd.PausedCauses(*b) {
-		vs = append(vs, pauseSty[c].Render(contexts.PauseNote(*b, c)))
+	for _, c := range bd.PausedCauses(b) {
+		vs = append(vs, pauseSty[c].Render(contexts.PauseNote(b, c)))
 	}
-	if b.Unclosed() {
-		if anc := g.inheritedPause(b); anc != "" {
-			vs = append(vs, inheritSty.Render("manual via "+anc))
-		}
+	if b.Unclosed() && anc != "" {
+		vs = append(vs, inheritSty.Render("manual via "+anc))
 	}
 	return strings.Join(vs, softSt.Render(" · "))
 }
@@ -1012,19 +1016,6 @@ func (g graphTab) launchPreview(b *bd.Bead) string {
 		return softSt.Render("CONTAINER — drain-watched. The loop spawns the Spec when the\nfrontier clears (chart:defogged). Use edit to intervene.")
 	}
 	return ""
-}
-
-// launchOwner resolves a kind to its registry owner and checks the owner is wired
-// in crew: the pre-Launch checks the enter-time launch path makes, I/O-free.
-func launchOwner(crew map[string]contract.Crewmate, k contract.Kind) (string, error) {
-	e, err := registry.Lookup(k)
-	if err != nil {
-		return "", err
-	}
-	if _, ok := crew[e.Owner]; !ok {
-		return "", fmt.Errorf("no crewmate %q wired for kind %q", e.Owner, k)
-	}
-	return e.Owner, nil
 }
 
 // pauseCause is one paused: cause in precedence order (ADR 0078, 0104 §4, 0123 §3),

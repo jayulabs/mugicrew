@@ -1,0 +1,254 @@
+{
+  "about": "What the reference run presses and types. It never scripts Claude's replies. Every HITL session step (triage, the Survey, the Grilling and any follow-up Grilling, the Prototype, the approvals) is answered by one responder (responder.mjs): until the session's bead closes (or the session is gone after auto-exit) it waits for the crewmate's turn to end and answers whatever is pending, in any order and mix: a multi-tab question form gets the recommended option (else the first) on each tab, then Submit; a plain-text turn gets the step's `reply` the first time, then \"Take your recommended option for the rest.\" (a step with no `reply` uses that line from the start), at most `maxRounds` rounds, past which the run fails naming the session, its bead, the round count and the last screen. A session step names only that opening `reply`, its `maxRounds`, and its bead is the one the session is named for. A session step also ends once the crewmate's turn ends on the session-finished banner (it then waits for the human's /exit and nothing more can be answered). A `/exit` step waits on bd state (`when`) before it goes, and is a no-op on a session that auto-exited. `when` names only the state that holds BEFORE the exit (a crewmate that finished without closing its bead is still waiting for the /exit, which is what publishes and closes); the state the exit brings is `then`, checked once the session is gone. A stretch that has `followUpGrillings` (`reply`, `maxRounds`, `max`) answers each follow-up Grilling the crew files while it waits (launched by bead id, answered like any session, /exit), at most `max` of them; any other open, unblocked HITL bead (a Survey, a Prototype) fails the stretch at once with its id and kind. A stretch's `until`, and `when`, are bd predicates (kind, status, notStatus, closeReason prefix, titleIncludes; a list needs every one). TUI keys go only once the TUI is on screen; `select:<text>` (or `select:<bead predicate JSON>`) moves (down, then up) to the row whose title holds the text; `expectLoop` waits for the header's loop word; `settle` waits for a TUI screen that holds still for 3 s (right after an AFK stretch, while rows still change state). Keys use snapshots.json's syntax (a tmux key name, type:<text> to paste, wait:<ms>).",
+  "steps": [
+    {
+      "say": "file the to-do Signal",
+      "keys": [
+        "n",
+        "s",
+        "type:A terminal to-do list that keeps my to-dos between runs",
+        "Tab",
+        "Tab",
+        "type:I want a small terminal app, written in Go with Bubble Tea, for keeping a to-do list. I can add a to-do, tick it done, and delete it, and the list is still there the next time I start the app. I haven't decided how the to-dos should be saved or where the file should live. I don't know whether Bubble Tea's ready-made list component fits this or whether I should draw the list myself. And I'm unsure how the screen should be laid out: where the input goes, and how done items look. The repo is empty apart from go.mod.",
+        "C-s"
+      ]
+    },
+    {
+      "say": "triage the Signal",
+      "keys": [
+        "1",
+        "select:A terminal to-do list",
+        "Enter"
+      ]
+    },
+    {
+      "session": "triage",
+      "reply": "Agree with all four, accept it and chart it at P2",
+      "maxRounds": 6
+    },
+    {
+      "session": "triage",
+      "send": "/exit",
+      "when": [
+        {
+          "kind": "chart"
+        },
+        {
+          "kind": "survey"
+        }
+      ],
+      "then": [
+        {
+          "kind": "signal",
+          "status": "closed",
+          "closeReason": "charted"
+        },
+        {
+          "kind": "chart",
+          "notStatus": "deferred"
+        },
+        {
+          "kind": "survey",
+          "notStatus": "deferred"
+        }
+      ]
+    },
+    {
+      "say": "open the Survey",
+      "keys": [
+        "2",
+        "select:{\"kind\":\"survey\",\"status\":\"open\"}",
+        "Enter"
+      ]
+    },
+    {
+      "session": "survey",
+      "reply": "Storage is mine to decide, so make it a Grilling. Whether Bubble Tea's list component fits is a fact to look up, so make that Research. How the screen is laid out I need to see before I can decide, so make that a Prototype.",
+      "maxRounds": 6
+    },
+    {
+      "session": "survey",
+      "send": "/exit",
+      "when": [
+        {
+          "kind": "survey",
+          "status": "closed"
+        },
+        {
+          "kind": "grilling",
+          "notStatus": "deferred"
+        },
+        {
+          "kind": "research",
+          "notStatus": "deferred"
+        },
+        {
+          "kind": "prototype",
+          "notStatus": "deferred"
+        }
+      ]
+    },
+    {
+      "measure": "chartCountsSurveyed",
+      "pattern": "counts\\s+(fog \\d+ · HITL \\d+ · AFK \\d+)",
+      "keys": [
+        "2",
+        "select:{\"kind\":\"chart\"}",
+        "d"
+      ]
+    },
+    {
+      "say": "close the drawer",
+      "keys": [
+        "d"
+      ]
+    },
+    {
+      "say": "start the loop",
+      "keys": [
+        "o",
+        "s",
+        "Escape"
+      ],
+      "expectLoop": "on"
+    },
+    {
+      "say": "answer the Grilling",
+      "keys": [
+        "2",
+        "select:{\"kind\":\"grilling\",\"status\":\"open\"}",
+        "Enter"
+      ]
+    },
+    {
+      "session": "grilling",
+      "reply": "One todos.json in the user data dir.",
+      "maxRounds": 6
+    },
+    {
+      "session": "grilling",
+      "when": [
+        {
+          "kind": "grilling",
+          "status": "closed"
+        }
+      ],
+      "send": "/exit"
+    },
+    {
+      "say": "try the Prototype",
+      "awaitReady": {
+        "kind": "prototype",
+        "status": "open",
+        "ready": true
+      },
+      "afkStretch": "research",
+      "keys": [
+        "2",
+        "select:{\"kind\":\"prototype\",\"status\":\"open\",\"ready\":true}",
+        "Enter"
+      ]
+    },
+    {
+      "session": "prototype",
+      "maxRounds": 6
+    },
+    {
+      "session": "prototype",
+      "send": "/exit",
+      "when": [
+        {
+          "kind": "prototype",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "stretch": "research",
+      "followUpGrillings": {
+        "reply": "Rest as recommended.",
+        "maxRounds": 6,
+        "max": 3
+      },
+      "until": [
+        {
+          "kind": "approval",
+          "status": "open"
+        }
+      ],
+      "timeoutMin": 60
+    },
+    {
+      "measure": "chartCounts",
+      "pattern": "counts\\s+(fog \\d+ · HITL \\d+ · AFK \\d+)",
+      "keys": [
+        "select:{\"kind\":\"chart\"}",
+        "d"
+      ],
+      "settle": true
+    },
+    {
+      "say": "approve the Chart",
+      "keys": [
+        "select:{\"kind\":\"approval\",\"status\":\"open\"}",
+        "Enter"
+      ],
+      "settle": true
+    },
+    {
+      "session": "approval",
+      "reply": "I approve.",
+      "maxRounds": 6
+    },
+    {
+      "session": "approval",
+      "send": "/exit",
+      "when": [
+        {
+          "kind": "approval",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "stretch": "builds",
+      "followUpGrillings": {
+        "reply": "Rest as recommended.",
+        "maxRounds": 6,
+        "max": 3
+      },
+      "until": [
+        {
+          "kind": "approval",
+          "status": "open"
+        }
+      ],
+      "timeoutMin": 120
+    },
+    {
+      "say": "approve the Checkpoint",
+      "keys": [
+        "3",
+        "select:{\"kind\":\"approval\",\"status\":\"open\"}",
+        "Enter"
+      ],
+      "settle": true
+    },
+    {
+      "session": "approval",
+      "reply": "I approve.",
+      "maxRounds": 6
+    },
+    {
+      "stretch": "land",
+      "until": [
+        {
+          "kind": "checkpoint",
+          "status": "closed",
+          "closeReason": "landed"
+        }
+      ],
+      "timeoutMin": 20
+    }
+  ]
+}

@@ -47,11 +47,11 @@ const (
 	passwordEnv = "DOLT_REMOTE_PASSWORD"
 )
 
-// ErrForceRefused is SyncForce's error when the destination already has main: the
-// backup remote is the Work log's tamper evidence, and no Dolt version can deny
-// one remotesapi user force pushes, so the client refuses (--force only seeds).
-var ErrForceRefused = errors.New("--force only seeds a backup remote that has no main; " +
-	"this one has main, and the backup remote is the Work log's tamper evidence, so it is not overwritten from a Device")
+// ErrForceRefused is SyncForce's error when the destination's main holds anything beyond Dolt's
+// empty starting commit: the backup remote is the Work log's tamper evidence, and no Dolt version
+// can deny one remotesapi user force pushes, so the client refuses (--force only seeds).
+var ErrForceRefused = errors.New("--force seeds only a backup remote with no main or with only the empty starting commit; " +
+	"this one's main holds more, and the backup remote is the Work log's tamper evidence, so it is not overwritten from a Device")
 
 // Sync is one backup push of the graph at beadsDir under trigger (eventlog.BackupCLI
 // or BackupLoop): lock, Remote, the backup relay, Unpushed, the destination push, then the event. A held lock, a
@@ -62,27 +62,47 @@ var ErrForceRefused = errors.New("--force only seeds a backup remote that has no
 //
 // Sync has no means to force: the loop's job runs it. SyncForce is the human's
 // forced push (`mugicrew backup push --force`).
-func Sync(beadsDir, trigger string) (Outcome, error) { return sync(beadsDir, trigger, false) }
+func Sync(beadsDir, trigger string) (Outcome, error) {
+	res, err := sync(beadsDir, trigger, false, "")
+	return res.Outcome, err
+}
 
 // SyncForce is Sync with --force on the destination push alone (not the server's
 // push to the relay, the pull or the mark push), and only to seed: when the
-// destination already has main it refuses with ErrForceRefused before any push to the
-// destination (the server's push to the local relay still runs first; nothing reaches the
-// destination).
+// destination's main holds anything beyond Dolt's empty starting commit it refuses with
+// ErrForceRefused before any push to the destination (the server's push to the local relay still
+// runs first; nothing reaches the destination). Over an empty starting commit it seeds and
+// returns that commit's hash as overwritten ("" otherwise).
 // It also skips the nothing-unpushed short-circuit: a seed can arrive with the
 // mark already equal to main.
-func SyncForce(beadsDir, trigger string) (Outcome, error) { return sync(beadsDir, trigger, true) }
+//
+// seedFrom is the human's --seed-from URL ("" for none, today's behaviour): a bounded graph
+// with no sync remote seeds the relay from a whole clone of it. It also returns the redacted
+// seed source when one was used ("" otherwise).
+func SyncForce(beadsDir, trigger, seedFrom string) (out Outcome, overwritten, source string, err error) {
+	res, err := sync(beadsDir, trigger, true, seedFrom)
+	return res.Outcome, res.Overwritten, res.Source, err
+}
 
-func sync(beadsDir, trigger string, force bool) (Outcome, error) {
+// pushResult is a push's Outcome, the hash of the empty starting commit a forced seed
+// replaced ("" when it replaced none) and the redacted --seed-from source the relay was seeded
+// from ("" when none).
+type pushResult struct {
+	Outcome
+	Overwritten string
+	Source      string
+}
+
+func sync(beadsDir, trigger string, force bool, seedFrom string) (pushResult, error) {
 	lock, err := takeLock()
 	if err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return Held, nil
+			return pushResult{Outcome: Held}, nil
 		}
-		return failed(trigger, err)
+		return failedSync(trigger, err)
 	}
 	defer lock.Close() // closing drops the flock
-	return syncUnder(lock, beadsDir, trigger, force)
+	return syncUnder(lock, beadsDir, trigger, force, seedFrom)
 }
 
 // TakeLock takes the non-blocking backup lock, for a caller (Bounding) that holds it across a
@@ -92,15 +112,16 @@ func TakeLock() (*os.File, error) { return takeLock() }
 // SyncHolding is Sync for a caller that already holds the backup lock (TakeLock): the same
 // code path as `mugicrew backup push`, minus taking the lock.
 func SyncHolding(lock *os.File, beadsDir, trigger string) (Outcome, error) {
-	return syncUnder(lock, beadsDir, trigger, false)
+	res, err := syncUnder(lock, beadsDir, trigger, false, "")
+	return res.Outcome, err
 }
 
-func syncUnder(lock *os.File, beadsDir, trigger string, force bool) (Outcome, error) {
+func syncUnder(lock *os.File, beadsDir, trigger string, force bool, seedFrom string) (pushResult, error) {
 	url, ok, err := Remote(beadsDir)
 	if err != nil {
-		return failed(trigger, err)
+		return failedSync(trigger, err)
 	} else if !ok {
-		return NoRemote, ErrNoRemote
+		return pushResult{Outcome: NoRemote}, ErrNoRemote
 	}
 	v, err := CheckLocation(beadsDir)
 	reason := ""
@@ -111,61 +132,85 @@ func syncUnder(lock *os.File, beadsDir, trigger string, force bool) (Outcome, er
 	}
 	if reason != "" {
 		eventlog.RecordBackupRefused(trigger, reason, v.RecordedPath, v.CurrentPath)
-		return Refused, fmt.Errorf("%w: %s", ErrRefused, reason)
+		return pushResult{Outcome: Refused}, fmt.Errorf("%w: %s", ErrRefused, reason)
 	}
 	rl := relayAt(filepath.Join(filepath.Dir(lock.Name())))
-	if err := rl.ensureRemote(beadsDir); err != nil {
-		return failed(trigger, err)
+	if force && seedFrom != "" {
+		if err := refuseUnusedSource(beadsDir, rl, seedFrom); err != nil {
+			return failedSync(trigger, err)
+		}
 	}
+	if err := rl.ensureRemote(beadsDir); err != nil {
+		return failedSync(trigger, err)
+	}
+	forceRelay := false // the first push to a relay seeded from the sync database or --seed-from
+	source := ""
 	if !rl.hasChunks() {
 		var seedCreds Creds // the credentials matter only to a seed from the destination
+		opts := seedOpts{guard: true, force: force, seedFrom: seedFrom}
 		if LiveShallow(beadsDir) {
 			if seedCreds, err = ReadCreds(); err != nil {
-				return failed(trigger, err)
+				return failedSync(trigger, err)
+			}
+			if opts.syncURL, _, err = RemoteByName(beadsDir, SyncRemoteName); err != nil {
+				return failedSync(trigger, err)
 			}
 		}
-		if err := rl.seed(beadsDir, url, seedCreds); err != nil {
-			return failed(trigger, err, seedCreds.Password)
+		if forceRelay, err = rl.seedWith(beadsDir, url, seedCreds, opts); err != nil {
+			return failedSync(trigger, err, seedCreds.Password)
+		}
+		if forceRelay && opts.fromSource() {
+			source = RedactURL(seedFrom)
 		}
 	}
-	if _, err := SQL(beadsDir, pushCall()); err != nil {
-		return failed(trigger, err)
+	if _, err := SQL(beadsDir, pushCall(forceRelay)); err != nil {
+		return failedSync(trigger, err)
 	}
 	n, _, err := Unpushed(beadsDir)
 	if err != nil {
-		return failed(trigger, err)
+		return failedSync(trigger, err)
 	}
 	if n == 0 && !force {
-		return Nothing, nil
+		return pushResult{Outcome: Nothing}, nil
 	}
 	creds, err := ReadCreds()
 	if err != nil {
-		return failed(trigger, err)
+		return failedSync(trigger, err)
 	}
 	start := time.Now()
 	if err := rl.ensureClone(url); err != nil {
-		return failed(trigger, err, creds.Password)
+		return failedSync(trigger, err, creds.Password)
 	}
+	overwritten := ""
 	if force {
-		has, err := rl.destHasBranch(creds)
+		state, hash, err := rl.destMain(creds)
 		if err != nil {
-			return failed(trigger, err, creds.Password)
+			return failedSync(trigger, err, creds.Password)
 		}
-		if has {
-			return failed(trigger, ErrForceRefused, creds.Password)
+		switch state {
+		case destEmpty:
+			overwritten = hash
+		case destOther:
+			return failedSync(trigger, ErrForceRefused, creds.Password)
 		}
 	}
 	if err := rl.pushDestination(creds, force); err != nil {
-		return failed(trigger, err, creds.Password)
+		return failedSync(trigger, err, creds.Password)
 	}
 	if err := rl.mark(); err != nil {
-		return failed(trigger, err, creds.Password)
+		return failedSync(trigger, err, creds.Password)
 	}
 	if _, err := SQL(beadsDir, "CALL DOLT_FETCH("+Quote(RelayRemote)+")"); err != nil {
-		return failed(trigger, err, creds.Password)
+		return failedSync(trigger, err, creds.Password)
 	}
 	eventlog.RecordBackupPushed(trigger, n, time.Since(start))
-	return Pushed, nil
+	return pushResult{Pushed, overwritten, source}, nil
+}
+
+// failedSync is failed as a pushResult (nothing overwritten).
+func failedSync(trigger string, err error, passwords ...string) (pushResult, error) {
+	out, err := failed(trigger, err, passwords...)
+	return pushResult{Outcome: out}, err
 }
 
 // failed records err, scrubbed, as backup.failed and returns it as Failed.

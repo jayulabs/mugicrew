@@ -1,0 +1,29 @@
+  safety net, I'd make it [38;2;177;185;249md[39m pressed twice in a row rather than a confirmation dialog.
+
+  ---
+
+  ❓ [1mQ9 - Empty input and duplicates[0m: What should happen with empty or whitespace-only input, and with duplicate text?
+
+  ➡️ Ignore empty or whitespace-only input. Allow duplicate text.
+
+  ---
+
+  If you agree with all of these, there's nothing left to decide. I would then finish the Chart in place, with no fog
+  left, and write an ADR for the save format and location (Q1–Q4), because those are hard to change once real data
+  exists. Reply with your answers or changes, and tell me whether you agree there's no fog left.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mBaked for 23s · done 3:00 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mStorage is mine to decide, so make it a Grilling. Whether Bubble Tea's list component fits is a fact to look up, so [39m
+  [38;2;255;255;255mmake that Research. How the screen is laid out I need to see before I can decide, so make that a Prototype.[39m
+
+[38;2;153;153;153m[49m [39m Running [1m1[0m shell command…
+
+[38;2;215;119;87m✻[39m [38;2;215;119;87mSeasoning… [38;2;153;153;153m(6s · ↓[39m [38;2;153;153;153m591 tokens)[39m
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

@@ -7,7 +7,9 @@
 // never read by Go; the guide does. He also owns kind:latch, an
 // AFK leaf Run checks in-process with no session: Go reads a latch's Watches:
 // line and the Jira status. Both run at RepoRoot (route's default): no worktree,
-// commits or integrate.
+// commits or integrate. An Errand bound to an open Checkpoint instead runs its guide
+// in a tree Go cut detached at that Checkpoint's tip, told its path and sha (never
+// committed in, never integrated).
 package brook
 
 import (
@@ -317,7 +319,7 @@ func (Brook) Launch(ctx contract.Ctx, bead contract.Bead) (contract.LaunchComman
 	if bead.Kind != contract.KindErrand {
 		return nil, fmt.Errorf("brook.Launch: kind %q is not a launchable HITL kind", bead.Kind)
 	}
-	inv, err := contract.NewInvocation(bead.ID, errandPrompt(bead.ID))
+	inv, err := contract.NewInvocation(bead.ID, errandPrompt(bead))
 	if err != nil {
 		return nil, err
 	}
@@ -331,6 +333,36 @@ var errandTmpl string
 // by re-checking, walk each step by its markers, record value-free passes,
 // amend on approval, exit stuck or close only after a final all-checks pass.
 // Pure — asserted through the Launch seam test.
-func errandPrompt(errandID string) string {
-	return fmt.Sprintf(errandTmpl, errandID, contract.DraftInstruction(errandID))
+func errandPrompt(b contract.Bead) string {
+	p := fmt.Sprintf(errandTmpl, b.ID, contract.DraftInstruction(b.ID))
+	var note string
+	switch {
+	case b.Landed != "": // a bound Errand whose Checkpoint landed: no tree, mainline carries its work
+		note = fmt.Sprintf(landedNote, b.Landed)
+	case b.Tree != "": // Go cut a tree at the Checkpoint's tip and the guide is told where
+		note = fmt.Sprintf(boundNote, b.Tree, b.Sha)
+	default:
+		return p
+	}
+	return strings.Replace(p, "## 1. Resume first", note+"\n## 1. Resume first", 1)
 }
+
+// boundNote is the guide's addendum for an Errand bound to an open Checkpoint: its
+// working tree, cut by Go (path, then the commit it was cut at).
+const boundNote = `## Where the Steps run
+
+This Errand is bound to an open Checkpoint. Run every Step's commands in the
+tree at %[1]s, a detached checkout of the Checkpoint's branch cut at commit
+%[2]s, so you can build and run what the Checkpoint has integrated. Go cut it
+and removes it when this session ends. It is still not yours to change: make no
+commits in it, and never check a branch out from it.
+`
+
+// landedNote is the guide's addendum for an Errand bound to a Checkpoint that has
+// since landed: it runs at the repo root, where mainline now carries that work.
+const landedNote = `## Where the Steps run
+
+This Errand was bound to Checkpoint %s, which has landed. There is no tree to
+use: run the Steps here at the repo root, against mainline, which now carries
+that work.
+`

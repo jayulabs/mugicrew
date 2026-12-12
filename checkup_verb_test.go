@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -23,7 +24,9 @@ type checkupWorld struct {
 	refusal  error
 	open     *bd.Bead // the target's open Checkup
 	fake     *bdtest.Fake
-	launched []string // the session half: each Launch's checkup id
+	out      bytes.Buffer // stdout
+	launched []string     // the session half: each Launch's checkup id
+	detached []bool       // each Launch's detach choice
 }
 
 func (w *checkupWorld) wire(t *testing.T) {
@@ -36,7 +39,11 @@ func (w *checkupWorld) wire(t *testing.T) {
 	t.Cleanup(func() { checkupSeams = orig })
 	checkupSeams = checkupIO{
 		Refusal: func(bd.Bead) error { return w.refusal },
-		Launch:  func(id string) error { w.launched = append(w.launched, id); return nil },
+		Launch: func(id string, detach bool) error {
+			w.launched = append(w.launched, id)
+			w.detached = append(w.detached, detach)
+			return nil
+		},
 	}
 }
 
@@ -44,7 +51,7 @@ func runCheckupT(t *testing.T, w *checkupWorld, args ...string) (int, string) {
 	t.Helper()
 	w.wire(t)
 	var errb bytes.Buffer
-	return runCheckup(args, &errb), errb.String()
+	return runCheckup(args, &w.out, &errb), errb.String()
 }
 
 // checkups is every Checkup the run filed.
@@ -90,6 +97,51 @@ func TestCheckupAttachesToAnOpenCheckup(t *testing.T) {
 	}
 }
 
+func TestCheckupDetachFilesFencesAndNeverAttaches(t *testing.T) {
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}}
+	if rc, msg := runCheckupT(t, w, "mc-t", "--detach"); rc != 0 {
+		t.Fatalf("rc %d: %s", rc, msg)
+	}
+	cks := w.checkups()
+	if len(cks) != 1 || !slices.Equal(w.launched, []string{cks[0].ID}) || !slices.Equal(w.detached, []bool{true}) {
+		t.Fatalf("filed %v, launched %v, detached %v", cks, w.launched, w.detached)
+	}
+	if !strings.Contains(w.out.String(), cks[0].ID+": session running, detached") {
+		t.Errorf("stdout %q does not name the Checkup", w.out.String())
+	}
+	if !w.fake.Bead("mc-t").HasLabel("paused:" + bd.PausedCheckup) {
+		t.Error("target not fenced")
+	}
+}
+
+func TestCheckupDetachResumesAnOpenCheckup(t *testing.T) {
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, open: &bd.Bead{ID: "mc-old", Kind: contract.KindCheckup, Status: "in_progress", Related: []string{"mc-t"}}}
+	if rc, msg := runCheckupT(t, w, "--detach", "mc-t"); rc != 0 {
+		t.Fatalf("rc %d: %s", rc, msg)
+	}
+	if !slices.Equal(w.launched, []string{"mc-old"}) || !strings.Contains(w.out.String(), "mc-old: session running, detached") {
+		t.Errorf("launched %v, stdout %q", w.launched, w.out.String())
+	}
+}
+
+func TestCheckupWithoutDetachAttachesAndPrintsNothing(t *testing.T) {
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}}
+	if rc, msg := runCheckupT(t, w, "mc-t"); rc != 0 {
+		t.Fatalf("rc %d: %s", rc, msg)
+	}
+	if !slices.Equal(w.detached, []bool{false}) || w.out.Len() != 0 {
+		t.Errorf("detached %v, stdout %q", w.detached, w.out.String())
+	}
+}
+
+func TestCheckupDetachRefusalExits1AndWritesNothing(t *testing.T) {
+	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, refusal: errors.New("a session is open on Odd")}
+	rc, msg := runCheckupT(t, w, "mc-t", "--detach")
+	if rc != 1 || strings.TrimSpace(msg) != "a session is open on Odd" || len(w.launched) != 0 || w.out.Len() != 0 || len(w.fake.CreatedByRun()) != 0 || len(w.fake.Bead("mc-t").Labels) != 0 {
+		t.Errorf("rc %d, msg %q, launched %v, stdout %q", rc, msg, w.launched, w.out.String())
+	}
+}
+
 func TestCheckupRefusalExits1WithItsMessageAndWritesNothing(t *testing.T) {
 	w := &checkupWorld{target: bd.Bead{ID: "mc-t"}, refusal: errors.New("a session is open on Odd")}
 	rc, msg := runCheckupT(t, w, "mc-t")
@@ -103,7 +155,7 @@ func TestCheckupFailedCreateLeavesTargetUnfenced(t *testing.T) {
 	w.wire(t)
 	w.fake.FailOn("Create", "*", errors.New("bd down"))
 	var errb bytes.Buffer
-	rc := runCheckup([]string{"mc-t"}, &errb)
+	rc := runCheckup([]string{"mc-t"}, io.Discard, &errb)
 	if rc != 1 || !strings.Contains(errb.String(), "bd down") || len(w.launched) != 0 || w.fake.Bead("mc-t").HasLabel("paused:"+bd.PausedCheckup) {
 		t.Errorf("rc %d, msg %q, launched %v; want only the failed create", rc, errb.String(), w.launched)
 	}
@@ -119,8 +171,11 @@ func TestCheckupUsage(t *testing.T) {
 }
 
 func TestCheckupIsInTopLevelHelp(t *testing.T) {
-	if !strings.Contains(usage, "mugicrew checkup <bead>") {
-		t.Error("usage does not list checkup")
+	if !strings.Contains(usage, "mugicrew checkup <bead>") || !strings.Contains(usage, "[--detach]") {
+		t.Error("usage does not list checkup with --detach")
+	}
+	if !strings.Contains(checkupUsage, `[--problem "<one line>"] [--detach]`) {
+		t.Errorf("checkupUsage = %q", checkupUsage)
 	}
 }
 
@@ -139,7 +194,7 @@ func (w *closeWorld) run(t *testing.T, args ...string) (int, string) {
 		w.fake.Seed(bd.Bead{ID: "mc-ck2", Kind: contract.KindCheckup, Status: "open", Related: []string{"mc-t"}})
 	}
 	var errb bytes.Buffer
-	return runCheckup(append([]string{"close"}, args...), &errb), errb.String()
+	return runCheckup(append([]string{"close"}, args...), io.Discard, &errb), errb.String()
 }
 
 // fenced is whether the target still carries paused:checkup.
@@ -279,5 +334,58 @@ func TestTakeOverCheckupRefusesAHandoverThatDidNotWin(t *testing.T) {
 		if err := takeOverCheckup(r.io, b); err == nil {
 			t.Errorf("outcome %v starts anyway", out)
 		}
+	}
+}
+
+// The launch lock is taken before the reads and released before the attach, and on
+// every failure path (ADR 0440 §2, §5).
+func TestLaunchCheckupHoldsTheLockAroundPrepareOnly(t *testing.T) {
+	var calls []string
+	mk := func(lockErr, prepErr, attErr error) checkupLaunchIO {
+		calls = nil
+		return checkupLaunchIO{
+			Lock: func(id string) (func(), error) {
+				calls = append(calls, "lock "+id)
+				if lockErr != nil {
+					return nil, lockErr
+				}
+				return func() { calls = append(calls, "release") }, nil
+			},
+			Prepare: func(string) error { calls = append(calls, "prepare"); return prepErr },
+			Attach:  func(string) error { calls = append(calls, "attach"); return attErr },
+		}
+	}
+	boom := errors.New("boom")
+	cases := []struct {
+		name               string
+		lockErr, prep, att error
+		want               []string
+		wantErr            error
+	}{
+		{"success", nil, nil, nil, []string{"lock mc-ck", "prepare", "release", "attach"}, nil},
+		{"lock refused", boom, nil, nil, []string{"lock mc-ck"}, boom},
+		{"prepare fails", nil, boom, nil, []string{"lock mc-ck", "prepare", "release"}, boom},
+		{"attach fails", nil, nil, boom, []string{"lock mc-ck", "prepare", "release", "attach"}, boom},
+	}
+	for _, c := range cases {
+		err := launchCheckupWith(mk(c.lockErr, c.prep, c.att), "mc-ck", false)
+		if !errors.Is(err, c.wantErr) || !slices.Equal(calls, c.want) {
+			t.Errorf("%s: err %v, calls %v; want %v, %v", c.name, err, calls, c.wantErr, c.want)
+		}
+	}
+}
+
+func TestLaunchCheckupDetachedPreparesUnderTheLockAndSkipsAttach(t *testing.T) {
+	var calls []string
+	x := checkupLaunchIO{
+		Lock: func(id string) (func(), error) {
+			calls = append(calls, "lock")
+			return func() { calls = append(calls, "release") }, nil
+		},
+		Prepare: func(string) error { calls = append(calls, "prepare"); return nil },
+		Attach:  func(string) error { calls = append(calls, "attach"); return nil },
+	}
+	if err := launchCheckupWith(x, "mc-ck", true); err != nil || !slices.Equal(calls, []string{"lock", "prepare", "release"}) {
+		t.Errorf("err %v, calls %v", err, calls)
 	}
 }

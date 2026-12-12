@@ -74,6 +74,12 @@ Before filing anything, read the open Spec for the retired form: if it carries a
 Name the new form: the Spec's section is `## Errands` and an adopt line is
 `errand: <id>`, so the Spec needs amending (a pivot, or a superseding Spec) first.
 
+Plan first. If any entry carries `before: build` or `after: build`, plan the whole slice
+(the Builds and their `blocks` edges) before you file any Errand, and resolve every
+`before: build` and `after: build` line against it (see "`before: build <work>` lines"
+below). Either failure there (a line that resolves to no planned Build, or an ordering
+cycle) files and lays nothing.
+
 Read each entry for an `errand: <id>` line first: such an entry adopts an existing
 Errand, and slicing files nothing for an adopted entry (see "Adopted entries"
 below). The filing steps that follow cover the other entries.
@@ -96,10 +102,12 @@ line into a flag:
 
 - `after: land` → `--after <checkpointID>`
 - `before: land` → `--before <checkpointID>`
+- `before: build <work>` → `--before <checkpointID>` too, even with no `before: land` line (see "`before: build <work>` lines" below)
 - `after: <T>` → `--after <T>`
+- `on: checkpoint` → `--on <checkpointID>` (see "`on: checkpoint` lines" below)
 
     mugicrew errand new --drafted-by %[1]s [--after <id>]... [--before <id>]... \
-      --title "<Errand title>" --description "<its ## Steps body>"
+      [--on <checkpointID>] --title "<Errand title>" --description "<its ## Steps body>"
 
 File each Errand after every Errand its `after:` lines name, whatever order the
 `## Errands` section lists them in: the edge rides the create, so `<T>` must exist
@@ -124,12 +132,33 @@ left out of the title-dedupe enumeration. Resolve it first:
 - Turn its ordering lines into `bd dep add` edges, added only if missing:
   `after: land` is `bd dep add <errand> <checkpointID>`, `before: land` is
   `bd dep add <checkpointID> <errand>` (the new Checkpoint blocks on that Errand),
+  `before: build <work>` implies `before: land`, so it gets `bd dep add <checkpointID> <errand>` if that edge is missing.
   `after: <T>` is `bd dep add <errand> <T>`. `after: <T>` may name an adopted or a
   filed Errand; an adopted entry's `after: <filed T>` edge is added only after T is
   filed. When the slice lays no Builds, `before: land` is skipped, as above.
+- If the entry carries `on: checkpoint`, re-point the Errand's binding to your Checkpoint
+  (see "`on: checkpoint` lines" below), alongside its missing ordering edges.
 - Slicing adds no `discovered-from` edge from the Errand to the Spec: the Errand keeps its origin.
 - The adopted Errand stays where it is: print a line saying so, and that the human
   moves it into an Initiative with `initiative adopt`.
+
+### `on: checkpoint` lines
+
+An entry may carry `on: checkpoint`: it binds the Errand to the Checkpoint this Spec is
+sliced into, so its guide runs in a tree of that Checkpoint's branch. The line takes no
+id and always means YOUR Checkpoint, `<checkpointID>`. It may sit beside any mix of
+ordering lines or none, and is allowed on an adopted `errand: <id>` entry. It is not an
+edge, and never part of the filed description: strip it from the Steps body like the
+`after:` / `before:` lines.
+
+- A filed entry: pass `--on <checkpointID>` to `mugicrew errand new`.
+- An adopted entry: re-point its binding to `<checkpointID>`: read its labels with
+  `bd show <id> --json`, add `checkpoint:<checkpointID>` first, then remove any old `checkpoint:` label
+  (`bd label add` then `bd label remove`, so a crash between them never leaves the Errand unbound); a re-run that already finds the new label is a no-op.
+- Any other value after `on:` fails the slice loudly, naming the entry: stop and lay
+  nothing more.
+- When the slice lays no Builds, the binding still applies (it is not an edge, so it is
+  never dropped like `before: land`).
 
 ### `after: build <work>` lines
 
@@ -139,19 +168,55 @@ may repeat, combines with `before: land`, `after: land` and `after: <Errand titl
 is allowed on an adopted `errand: <id>` entry. It is never a flag of `mugicrew errand
 new` and never part of the filed description: the edge rides the Builds' creates.
 
-Before laying any Build, map each `after: build` line to every Build you plan that
-delivers any part of the named work, not only the last one in a chain. If a line maps to
-no planned Build, fail the slice loudly, naming the entry and the line, and lay no Build
-(Errands already filed stay Drafts of a session that did not exit cleanly).
+Resolve these lines in the plan-first step, before you file any Errand and before laying
+any Build: map each `after: build` line to every Build you plan that delivers any part of
+the named work, not only the last one in a chain. If a line maps to no planned Build, fail
+the slice loudly, naming the entry and the line, with nothing filed and nothing laid.
 
 Each Build that resolves for an Errand is laid with `--deps blocks:<errandID>` in its own
-`bd create`, once for each Errand it gates (see "Lay each Build" below). `<errandID>` is
-the id `mugicrew errand new` printed, or the adopted entry's id; a closed adopted Errand
-is skipped and gets no edge. A re-run needs nothing more: a Build already laid carries its
-edge from its create.
+`bd create`, once for each Errand it gates (see "Lay each Build" below). For
+`<errandID>`, closed adopted Errands, re-runs and a slice that lays no Builds, see
+"Build edges, re-runs and Build-less slices" below.
 
-When the slice lays no Builds, every `after: build` line is dropped, and an entry left
-with no flags is filed `--after <checkpointID>`, as above.
+### `before: build <work>` lines
+
+An entry may carry `before: build <work>`, the mirror of `after: build`: the named
+Build-sliceable Implementation Decision's work needs the Errand's external step done
+first. The line may repeat, combines with `before: land`, `after: <Errand title>` and
+`after: build <work>` (subject to the cycle check below), and is allowed on an adopted
+`errand: <id>` entry. It is never a flag of `mugicrew errand new` and never part of the
+filed description: strip it like every other ordering line.
+
+`before: build` implies `before: land`. A filed entry gets `--before <checkpointID>`
+even with no explicit `before: land` line (an explicit one adds nothing more); an
+adopted entry gets `bd dep add <checkpointID> <errand>` if that edge is missing.
+
+Resolve each line against the planned slice: it maps to every planned Build that
+delivers any part of the named work, not only the first one in a chain. Fail the slice
+loudly, naming the entry and its lines, when a `before: build` line resolves to no
+planned Build, or on an ordering cycle. Let G be the Builds Errand E gates and W
+be what E waits for: its own `after:` lines plus those of every Errand it reaches
+through `after: <Errand title>`. The slice fails when (a) W includes `after: land`, or
+(b) W includes `after: build X` and some Build of G equals, or transitively comes before,
+some Build of X in the planned `blocks` edges. Run both checks before you file any
+Errand or lay any Build, so nothing is filed or laid on failure.
+
+Each resolved Build is laid with `--deps blocked-by:<errandID>` in its own `bd create`,
+once for each Errand that gates it, beside any `blocks:<errandID>` from an `after: build`
+line (see "Lay each Build" below). For `<errandID>`, closed adopted Errands, re-runs and a
+slice that lays no Builds, see "Build edges, re-runs and Build-less slices" below.
+
+### Build edges, re-runs and Build-less slices
+
+This applies to both `after: build` and `before: build` lines. `<errandID>` is the id
+`mugicrew errand new` printed, the id read back from the Spec's `discovered-from` Errands
+on a re-run, or the adopted entry's id. A closed adopted Errand is skipped and gets no
+edge. A re-run needs nothing more: a Build already laid carries its edge from its create.
+
+When the slice lays no Builds, every `after: build` and `before: build` line is dropped
+(a `before: build` line together with its implied `before: land`), and an entry left with
+no flags is filed `--after <checkpointID>`, as above. The cycle and no-resolution checks
+do not apply.
 
 The Errands publish with your Builds.
 
@@ -166,7 +231,7 @@ Lay each missing Build as a member of the Checkpoint epic:
 
     bd create --type task --labels kind:build,drafted-by:%[1]s -s deferred \
       --no-inherit-labels --parent <checkpointID> --title "..." --description "..." \
-      [--deps blocks:<errandID>]...
+      [--deps blocks:<errandID>]... [--deps blocked-by:<errandID>]...
 
 If it fails with *already exists* or *1213*, re-run the same create: nothing was written, and the retry gets a fresh ID.
 

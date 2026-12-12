@@ -903,18 +903,69 @@ func TestSlicingPromptResolvesAfterBuildLines(t *testing.T) {
 	for _, want := range []string{
 		"`after: build <work>`",
 		"every Build you plan that delivers any part of the named work, not only the last one in a chain",
-		"Before laying any Build",
-		"fail the slice loudly, naming the entry and the line, and lay no Build",
+		"in the plan-first step, before you file any Errand and before laying any Build",
+		"fail the slice loudly, naming the entry and the line, with nothing filed and nothing laid",
 		"--deps blocks:<errandID>",
 		"once for each Errand it gates",
-		"a closed adopted Errand is skipped and gets no edge",
-		"every `after: build` line is dropped",
+		"A closed adopted Errand is skipped and gets no edge",
+		"every `after: build` and `before: build` line is dropped",
 		"may repeat",
 		"`after: <Errand title>`",
 		"on an adopted `errand: <id>` entry",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("slicing prompt missing after: build rule %q", want)
+		}
+	}
+	if strings.Contains(p, "Errands already filed stay Drafts") {
+		t.Error("after: build section must not allow Errands to be filed before resolution")
+	}
+}
+
+// An Errand entry may carry `before: build <work>`: Zoro plans the slice first, resolves
+// it to every delivering Build, fails loudly on either deadlock shape, implies the land
+// hold and lays each Build with --deps blocked-by:<errand>.
+func TestSlicingPromptResolvesBeforeBuildLines(t *testing.T) {
+	p := strings.Join(strings.Fields(slicingPrompt("mc-x")), " ")
+	for _, want := range []string{
+		"`before: build <work>`",
+		"implies `before: land`",
+		"`--before <checkpointID>`",
+		"`bd dep add <checkpointID> <errand>` if that edge is missing",
+		"`--deps blocked-by:<errandID>`",
+		"plan the whole slice",
+		"before you file any Errand",
+		"every planned Build that delivers any part of the named work",
+		"a `before: build` line resolves to no planned Build",
+		"so nothing is filed or laid on failure",
+		"(a) W includes `after: land`",
+		"(b) W includes `after: build X`",
+		"equals, or transitively comes before",
+		"(a `before: build` line together with its implied `before: land`)",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("slicing prompt missing before: build rule %q", want)
+		}
+	}
+}
+
+// An Errand entry may carry `on: checkpoint`: Zoro resolves it to his own Checkpoint,
+// strips it from the body, passes --on for a filed entry, re-points an adopted one,
+// and fails the slice loudly on any other value.
+func TestSlicingPromptResolvesOnCheckpointLines(t *testing.T) {
+	p := strings.Join(strings.Fields(slicingPrompt("mc-x")), " ")
+	for _, want := range []string{
+		"`on: checkpoint` → `--on <checkpointID>`",
+		"always means YOUR Checkpoint",
+		"strip it from the Steps body like the `after:` / `before:` lines",
+		"pass `--on <checkpointID>` to `mugicrew errand new`",
+		"add `checkpoint:<checkpointID>` first, then remove any old `checkpoint:` label",
+		"is allowed on an adopted `errand: <id>` entry",
+		"Any other value after `on:` fails the slice loudly, naming the entry",
+		"When the slice lays no Builds, the binding still applies",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("slicing prompt missing on: checkpoint rule %q", want)
 		}
 	}
 }
@@ -1373,13 +1424,23 @@ func TestPivotPromptReadsErrandRaiser(t *testing.T) {
 		"stays open for the human to abandon",      // left-out Errand
 		"name each held Errand and whether the human wants it adopted", // escalate evidence
 		"blocked by any of the Checkpoint's Builds",                    // step 2: second source of held Errands
-		"kind:build",                                              // ...
-		"once even when it is in both sets",                       // ...deduped
-		"`after: build <work>`",                                   // confirm: adopted entry
-		"that now delivers the work",                              // ...names the corrected Spec's decision
-		"released until the corrected slice",                      // no hold in the gap
-		"bd dep list ws-cp --direction=up -t parent-child --json", // children are the up side
-		"bd dep list <buildID> --direction=up -t blocks --json",   // Errands a Build gates
+		"kind:build",                                                          // ...
+		"once even when it is in both sets",                                   // ...deduped
+		"`after: build <work>`",                                               // confirm: adopted entry
+		"that now delivers the work",                                          // ...names the corrected Spec's decision
+		"released until the corrected slice",                                  // no hold in the gap
+		"bd dep list ws-cp --direction=up -t parent-child --json",             // children are the up side
+		"bd dep list <buildID> --direction=up -t blocks --json",               // Errands a Build gates
+		"every open Errand bound to the obsoleted Checkpoint, read by label",  // widened held set
+		"bd list --label checkpoint:ws-cp --json",                             // the bound-Errand read
+		"then `on: checkpoint` if the Errand was bound to the old Checkpoint", // re-declared binding
+		"each bound Errand and whether the human wants it bound",              // escalate evidence
+		"keeps its dead binding, so a launch refuses it",                      // left-out bound Errand
+		"`before: build <work>`",                                              // confirm: adopted entry gates Builds again
+		"read its `blocks` dependents",                                        // telling a Build-gating Errand apart
+		"is a `kind:build` member of this Checkpoint",                         // ...by its Build dependents
+		"names each held Errand that gated Builds",                            // escalate evidence
+		"so that the new Chart's Spec carries the `before: build` line",       // ...
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("pivot prompt missing %q", want)

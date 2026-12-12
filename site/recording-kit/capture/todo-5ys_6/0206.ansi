@@ -1,0 +1,29 @@
+  - Housekeeping: when the Chart drained, [38;2;177;185;249mmugicrew integrate[39m exited 1
+    twice ("chart bead integrates onto no container"). Nothing was left
+    to integrate, so no work was lost.
+
+  [1mApproval History[0m
+
+  This is the first Approval on this Chart.
+
+  ---
+
+  The pin matches the branch tip, so the "HEAD advanced" note isn't
+  needed. Tell me if you want any edits, or ask about any file in the
+  diff.
+
+  Do you approve this Chart, so that closing its Approval lands the
+  three ADRs and the research doc on mainline?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 45s · done 3:10 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+[49m
+[38;2;215;119;87m✢[39m [38;2;215;119;87mTomfoolering… [39m
+
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

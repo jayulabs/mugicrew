@@ -1,0 +1,29 @@
+  save. A retry key would add a key and a help entry that only matter in a rare case. Leaving one out is easy to change
+  later.
+
+  ---
+
+  ❓ [1mQ5 - Quitting with unsaved changes[0m: On [38;2;177;185;249mq[39m or [38;2;177;185;249mctrl+c[39m while the last save has failed, what happens?
+
+  ➡️ [1mTry[0m [1mone[0m [1mlast[0m [1msave,[0m [1mthen:[0m
+  - If it works, quit normally.
+  - If it fails, quit anyway and print the path and the error to stderr with a non-zero exit. Example: [38;2;177;185;249mtodo: could not [39m
+    [38;2;177;185;249msave ~/.local/share/todo/todos.json: no space left on device; last changes lost[39m.
+
+  There is no confirmation prompt. [38;2;177;185;249mctrl+c[39m should always get you out, and stderr leaves a lasting record of what was
+  lost. This matches how startup failures are reported in ADR 0001.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 9s · done 3:08 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mTake your recommended option for the rest.[39m
+
+[38;2;153;153;153m[49m●[39m Reading ~/.cache/mugicrew/crewdocs/b62714f1dfe3cf9f/ADR-FORMAT.md
+[38;2;153;153;153m  ⎿  ~/.cache/mugicrew/crewdocs/b62714f1dfe3cf9f/ADR-FORMAT.md[39m
+
+[38;2;215;119;87m✽[39m [38;2;215;119;87mSket[38;2;235;159;127mchi[38;2;215;119;87mng… [38;2;153;153;153m(5s · ↓[39m [38;2;153;153;153m408 tokens)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

@@ -11,6 +11,7 @@ import (
 	"jayulabs.org/mugicrew/bd"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
+	"jayulabs.org/mugicrew/git"
 )
 
 func closedWith(reason string) func(*bd.Bead) { return func(b *bd.Bead) { b.CloseReason = reason } }
@@ -56,8 +57,8 @@ func TestRollupWords(t *testing.T) {
 		{"in build", at, []bd.Bead{k("b", contract.KindBuild, "open")}, nil, nil, "in build", 9, ""},
 		{"approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", closedWith("approved"), pinned(tip))}, nil, nil, "approved", 10, ""},
 		{"review due", at, []bd.Bead{k("m", contract.KindBuild, "closed")}, nil, nil, "review due", 11, ""},
-		{"cut", at, nil, nil, nil, "cut", 12, ""},
-		{"cut with only an errand", at, []bd.Bead{k("t", contract.KindErrand, "closed")}, nil, nil, "cut", 12, ""},
+		{"cut", at, nil, nil, nil, "cut", 13, ""},
+		{"cut with only an errand", at, []bd.Bead{k("t", contract.KindErrand, "closed")}, nil, nil, "cut", 13, ""},
 		// precedence pairs from the prototype replay
 		{"fixing beats in review", at, []bd.Bead{k("c", contract.KindCritique, "open"), k("r", contract.KindReview, "open")}, nil, nil, "fixing", 6, "in review"},
 		{"landing beats approved", at, []bd.Bead{k("l", contract.KindLanding, "open"), k("a", contract.KindApproval, "closed", closedWith("approved"), pinned(tip))}, nil, nil, "landing", 3, ""},
@@ -71,13 +72,13 @@ func TestRollupWords(t *testing.T) {
 		{"at-tip Approval obsoleted is not approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", closedWith(bd.ApprovalObsoletedReason), pinned(tip))}, nil, nil, "review due", 11, ""},
 		{"at-tip empty-reason Approval is not approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", pinned(tip))}, nil, nil, "review due", 11, ""},
 		{"an earlier Landing does not block approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", closedWith("approved"), pinned(tip), closedOn(epoch.Add(2*time.Hour))), k("l", contract.KindLanding, "closed", closedWith("obsolete: conflict"), madeAt(epoch.Add(time.Hour)), closedOn(epoch.Add(time.Hour)))}, nil, nil, "approved", 10, ""},
-		{"a Landing spawned after the Approval blocks approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", closedWith("approved"), pinned(tip)), k("l", contract.KindLanding, "closed", closedWith("obsolete: conflict"))}, nil, nil, "idle ⚠", 13, ""},
+		{"a Landing spawned after the Approval blocks approved", at, []bd.Bead{k("m", contract.KindBuild, "closed"), k("a", contract.KindApproval, "closed", closedWith("approved"), pinned(tip)), k("l", contract.KindLanding, "closed", closedWith("obsolete: conflict"))}, nil, nil, "idle ⚠", 14, ""},
 		{"open Pivot blocker denies review due", at, []bd.Bead{k("m", contract.KindBuild, "closed")}, []bd.Bead{dbead("pv", contract.KindPivot, "open", "", 1)}, []string{"pv"}, "blocked on Pivot", 5, ""},
 		// a blocker absent from the snapshot counts as closed; one without a kind label must not panic
-		{"blocker absent from the snapshot", at, nil, nil, []string{"ext-9"}, "cut", 12, ""},
+		{"blocker absent from the snapshot", at, nil, nil, []string{"ext-9"}, "cut", 13, ""},
 		{"blocker with no kind label", at, nil, []bd.Bead{dbead("nk", "", "open", "", 1)}, []string{"nk"}, "blocked on Bead", 5, ""},
 		// a Chart's Landing never counts
-		{"Chart Landing is not a child", at, nil, []bd.Bead{dbead("chart", contract.KindChart, "open", "", 1), dbead("cl", contract.KindLanding, "open", "chart", 1)}, nil, "cut", 12, ""},
+		{"Chart Landing is not a child", at, nil, []bd.Bead{dbead("chart", contract.KindChart, "open", "", 1), dbead("cl", contract.KindLanding, "open", "chart", 1)}, nil, "cut", 13, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -397,5 +398,33 @@ func TestRollupRemoteNotAnswering(t *testing.T) {
 	g := graphData{beads: []bd.Bead{dbead("cp", contract.KindCheckpoint, "open", "", 1, isContainer), dbead("l", contract.KindLanding, "open", "cp", 1, landBody("No answer: logged\n"))}}
 	if got := g.stabilizing(g.beadByID("cp")); !slices.Equal(got, []string{"Landing l waiting: remote origin not answering"}) {
 		t.Errorf("stabilizing = %q", got)
+	}
+}
+
+// A closed child still holding its effort/<id> branch reads integrate due (ADR 0198 §1.12,
+// the Chart word's sense), worded by bd.HeldHint; idle ⚠ is left for snapshots no rule explains.
+func TestRollupIntegrateDue(t *testing.T) {
+	held := &git.EffortSet{Branches: map[string]bool{"m": true}}
+	integrated := &git.EffortSet{Branches: map[string]bool{"m": true}, Integrated: map[string]bool{"m": true}}
+	rollup := func(efforts *git.EffortSet, kids ...bd.Bead) rollupResult {
+		beads := append([]bd.Bead{dbead("cp", contract.KindCheckpoint, "open", "", 1, isContainer)}, kids...)
+		g := graphData{beads: beads, efforts: efforts}
+		return g.rollup(g.beadByID("cp"))
+	}
+	m := dbead("m", contract.KindCritique, "closed", "cp", 1)
+
+	r := rollup(held, m)
+	if r.Word != "integrate due" || r.Rank != 12 {
+		t.Fatalf("held child: rollup = %q rank %d, want integrate due rank 12", r.Word, r.Rank)
+	}
+	if want := bd.HeldHint([]bd.Bead{m}); r.Why != want || !strings.Contains(r.Why, "effort/m") {
+		t.Errorf("why = %q, want HeldHint %q", r.Why, want)
+	}
+	if r := rollup(integrated, m); r.Word != "review due" {
+		t.Errorf("integrated branch: word = %q, want review due", r.Word)
+	}
+	r = rollup(held, m, dbead("b", contract.KindBuild, "open", "cp", 1))
+	if r.Word != "in build" || strings.Join(r.Also, ",") != "integrate due" {
+		t.Errorf("open Build + held child: word %q also %v, want in build also integrate due", r.Word, r.Also)
 	}
 }

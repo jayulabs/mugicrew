@@ -1,6 +1,6 @@
 # ADR 0422: The landing page is the human's own copy: a split hero, a Learn band and five verb sections
 
-Status: Accepted
+Status: Superseded by ADR 0506 (the-landing-page-is-a-crew-drafted-split-hero…)
 Date: 2026-11-02
 
 Chart mc-k6k1r.7 (landing page redesign of the mugicrew site). Settles

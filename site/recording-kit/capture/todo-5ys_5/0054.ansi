@@ -1,0 +1,29 @@
+[48;2;55;55;55m  [38;2;255;255;255m- Exit 2 with a rebase stopped in your tree: resolve the conflicts, `git add` them, `git rebase --continue`, then [39m
+  [38;2;255;255;255mre-run `mugicrew integrate`.[39m
+  [38;2;255;255;255m- Exit 2 with no rebase stopped: the container is held.[39m
+  [38;2;255;255;255m- Exit 3: the container already landed.[39m
+  [38;2;255;255;255m- Exit 4 or 5: the container was rewritten past your cut or is off its pin. Never repair or rebase branches by hand.[39m
+  [38;2;255;255;255m- Any exit but 0 or a resolved 2 (1 is transient): note the output on your bead, leave it open and stop.[39m
+
+  [38;2;255;255;255m   Only after it exits 0 close with:[39m
+
+  [38;2;255;255;255m       bd close todo-5ys.5 --reason "answered: <one-line summary>"[39m
+
+
+  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you finished your outcome and left the close to mugicrew),[39m
+  [38;2;255;255;255mprint exactly these four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this chat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[38;2;153;153;153m[49m [39m Reading existing ADRs and repo docs
+[38;2;153;153;153m  ⎿  $ cat docs/adr/*.md; ls docs/research; ls GLOSSARY* CONTRIBUTING.md README.md .mugicrew 2>&1; git branch -a[39m
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mMulling… [38;2;153;153;153m(11s · ↓[39m [38;2;153;153;153m974 tokens · [38;2;188;188;188mthinking[38;2;153;153;153m)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

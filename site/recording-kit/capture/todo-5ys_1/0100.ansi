@@ -1,0 +1,29 @@
+
+  ❓ [1mQ7 - How done to-dos look[0m: How should done to-dos appear?
+
+  ➡️ [38;2;177;185;249m[x][39m followed by dimmed, struck-through text, with [38;2;177;185;249m[[39m [38;2;177;185;249m][39m for open to-dos. Done to-dos stay where they are instead of
+  moving to the bottom.
+
+  ---
+
+  ❓ [1mQ8 - Delete safety[0m: Should deleting ask for confirmation, or offer undo?
+
+  ➡️ No to both: [38;2;177;185;249md[39m deletes immediately. Undo would mean extra state to manage, and the list is small. If you want a
+  safety net, I'd make it [38;2;177;185;249md[39m pressed twice in a row rather than a confirmation dialog.
+
+  ---
+
+  ❓ [1mQ9 - Empty input and duplicates[0m: What should happen with empty or whitespace-only input, and with duplicate text?
+
+  ➡️ Ignore empty or whitespace-only input. Allow duplicate text.
+
+  ---
+
+  If you agree with all of these, there's nothing left to decide. I would then finish the Chart in place, with no fog
+  left, and write an ADR for the save format and location (Q1–Q4), because those are hard to change once real data
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

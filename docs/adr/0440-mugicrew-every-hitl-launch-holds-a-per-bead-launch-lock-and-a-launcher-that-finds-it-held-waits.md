@@ -48,6 +48,11 @@ ordinary, and its `--drop-orphan` flag answers the orphan question up front.
    snapshot and can lag another launcher's launch until the next refresh; they
    are advisory, and the launch decides on the read under the lock.
 
+8. **A drop holds the lock too.** The shared drop of a HITL session, from the
+   TUI's `x` or `mugicrew session drop`, takes the same lock for the whole
+   drop and re-reads the bead and its session under it, so a drop and a launch
+   of one bead never race.
+
 ## Considered options
 
 - **`Start` refuses an existing session name before it deletes Drafts.**

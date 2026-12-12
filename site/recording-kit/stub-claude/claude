@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The dry run's stand-in for the claude CLI (reference.sh --dry-run): it shows Claude Code
+# 2.1.345's screens and makes the bd and git writes a crewmate of its session kind makes, so the
+# reference run can be walked end to end with no sign-in and no plan usage. See stub.mjs.
+exec node "$(dirname "$(readlink -f "$0")")/stub.mjs" "$@"

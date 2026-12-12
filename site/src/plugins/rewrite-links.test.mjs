@@ -9,8 +9,8 @@ const ctx = {
   rendered: {
     'docs/install.md': '/try/install',
     'docs/configuration.md': '/learn/customization/configuration',
-    'docs/gitlab.md': '/learn/customization/gitlab',
-    'docs/jira.md': '/learn/customization/jira',
+    'docs/gitlab.md': '/learn/third-party-support/gitlab',
+    'docs/jira.md': '/learn/third-party-support/jira',
   },
   exists: (p) =>
     ['/app/README.md', '/app/docs/install.md', '/app/docs/configuration.md', '/app/docs/gitlab.md', '/app/docs/jira.md', '/app/docs/release.md'].includes(p),
@@ -31,7 +31,7 @@ test('rendered-to-rendered links become site links across all four docs', () => 
       const url = path.posix.relative(path.posix.dirname(from), to);
       assert.equal(rewriteUrl(url, { ...ctx, file: from }), ctx.rendered[to]);
     }
-  assert.equal(rewriteUrl('gitlab.md#setup', ctx), '/learn/customization/gitlab#setup');
+  assert.equal(rewriteUrl('gitlab.md#setup', ctx), '/learn/third-party-support/gitlab#setup');
 });
 
 test('absolute URLs, root paths and fragments are untouched', () => {
@@ -64,17 +64,40 @@ test('a copied Learn page resolves its links from its origin file', () => {
     exists: ctx.exists,
     origins: { 'site/learn/customization/configuration.md': 'docs/configuration.md' },
   })(tree, { path: '/app/site/learn/customization/configuration.md' });
-  assert.equal(tree.children[0].url, '/learn/customization/gitlab');
+  assert.equal(tree.children[0].url, '/learn/third-party-support/gitlab');
   assert.equal(tree.children[1].url, 'https://github.com/jayulabs/mugicrew/blob/main/README.md');
 });
 
 test('a rendered doc linking a hand-written Learn guide lands on its Learn route', () => {
-  const rendered = { ...ctx.rendered, ...learnGuides('site/learn', ['organizing-with-initiatives.mdx', 'index.mdx', 'bead-glossary.md']) };
-  assert.deepEqual(Object.keys(rendered).filter((k) => k.startsWith('site/')), ['site/learn/organizing-with-initiatives.mdx', 'site/learn/index.mdx']);
-  const exists = (p) => p === '/app/site/learn/organizing-with-initiatives.mdx';
+  const rendered = { ...ctx.rendered, ...learnGuides('site/learn', ['troubleshooting.mdx', 'index.mdx', 'bead-glossary.md']) };
+  assert.deepEqual(Object.keys(rendered).filter((k) => k.startsWith('site/')), ['site/learn/troubleshooting.mdx', 'site/learn/index.mdx']);
+  const exists = (p) => p === '/app/site/learn/troubleshooting.mdx';
   assert.equal(
-    rewriteUrl('../site/learn/organizing-with-initiatives.mdx', { file: 'docs/jira.md', root: '/app', rendered, exists }),
-    '/learn/organizing-with-initiatives',
+    rewriteUrl('../site/learn/troubleshooting.mdx', { file: 'docs/jira.md', root: '/app', rendered, exists }),
+    '/learn/troubleshooting',
   );
   assert.equal(rendered['site/learn/index.mdx'], '/learn');
+});
+
+test('learnGuides maps the tutorial and going-further subdirectories to their routes', () => {
+  const routes = learnGuides('site/learn', [
+    'index.mdx',
+    'troubleshooting.mdx',
+    'tutorial',
+    'tutorial/triage.mdx',
+    'going-further/initiatives.mdx',
+    'bead-glossary.md',
+  ]);
+  assert.deepEqual(routes, {
+    'site/learn/index.mdx': '/learn',
+    'site/learn/troubleshooting.mdx': '/learn/troubleshooting',
+    'site/learn/tutorial/triage.mdx': '/learn/tutorial/triage',
+    'site/learn/going-further/initiatives.mdx': '/learn/going-further/initiatives',
+  });
+});
+
+test('Configuration links GitLab and Jira at their Third-party support routes', () => {
+  assert.equal(rewriteUrl('gitlab.md', { ...ctx, file: 'docs/configuration.md' }), '/learn/third-party-support/gitlab');
+  assert.equal(rewriteUrl('jira.md', { ...ctx, file: 'docs/configuration.md' }), '/learn/third-party-support/jira');
+  assert.equal(rewriteUrl('configuration.md', { ...ctx, file: 'docs/gitlab.md' }), '/learn/customization/configuration');
 });

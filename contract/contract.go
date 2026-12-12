@@ -232,6 +232,12 @@ type Edge struct{ From, To, Type string }
 type Bead struct {
 	ID   string
 	Kind Kind
+	// Tree and Sha are a bound Errand's cut tree and the Checkpoint tip it was cut at,
+	// set by the launcher before Launch; "" for every other bead.
+	Tree, Sha string
+	// Landed names the Checkpoint a bound Errand's binding found landed: no tree, the
+	// guide runs at the repo root against mainline.
+	Landed string
 }
 
 // Ctx carries everything a crewmate needs — bd access and the harness — so a

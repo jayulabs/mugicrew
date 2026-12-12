@@ -81,11 +81,28 @@
           '';
         };
 
-        # The site's unit suite (`npm run unit`), hermetic: Nix node, no npm ci,
-        # no network. Its source is a fileset rooted at the app so the suite's
-        # relative reads (the bead-glossary test reads GLOSSARY.md three levels
-        # up) resolve; the binary's src above stays without the site.
-        site-unit = pkgs.runCommand "mugicrew-site-unit"
+        # The site's whole `npm test` (unit suite, docusaurus build, every
+        # check-* guard and the denylist), hermetic: Nix node, node_modules from
+        # site/package-lock.json via importNpmLock (per-package fixed-output
+        # fetches keyed by the lockfile's integrity hashes, so no npmDepsHash to
+        # bump), no network in the build itself. package.json's test script is
+        # the one list of what runs; nothing here re-lists the guards. The
+        # source is a fileset rooted at the app so the site's reads outside
+        # site/ resolve (GLOSSARY.md; the docs it renders, docs/install.md,
+        # configuration.md, gitlab.md, jira.md, and the docs they link, upgrading.md,
+        # landing.md); the binary's src above stays
+        # without the site. A missing input fails the check rather than weakening it.
+        siteNodeModules = pkgs.importNpmLock.buildNodeModules {
+          nodejs = pkgs.nodejs_22;
+          npmRoot = pkgs.lib.fileset.toSource {
+            root = ./site;
+            fileset = pkgs.lib.fileset.unions [
+              ./site/package.json
+              ./site/package-lock.json
+            ];
+          };
+        };
+        site = pkgs.runCommand "mugicrew-site"
           {
             nativeBuildInputs = [ pkgs.nodejs_22 ];
             src = pkgs.lib.fileset.toSource {
@@ -97,17 +114,33 @@
                   (pkgs.lib.fileset.maybeMissing ./site/.docusaurus)
                 ]))
                 ./GLOSSARY.md
+                ./docs/install.md
+                ./docs/configuration.md
+                ./docs/gitlab.md
+                ./docs/jira.md
+                ./docs/upgrading.md
+                ./docs/landing.md
               ];
             };
           }
           ''
-            cd $src/site
-            node --test "src/plugins/*.test.mjs" "scripts/*.test.mjs"
+            # Docusaurus writes .docusaurus/, build/, learn/ copies and caches,
+            # so run in a writable copy of the app tree.
+            cp -r $src app
+            chmod -R u+w app
+            ln -s ${siteNodeModules}/node_modules app/site/node_modules
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME"
+            export XDG_CACHE_HOME="$HOME/.cache" npm_config_cache="$HOME/.npm"
+            export DOCUSAURUS_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 CI=true
+            export npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+            cd app/site
+            npm test
             touch $out
           '';
       in
       {
-        checks.site-unit = site-unit;
+        checks.site = site;
         packages.mugicrew = mugicrew;
         packages.default = mugicrew;
       }

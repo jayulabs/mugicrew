@@ -2,6 +2,8 @@ package launchlock
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -103,4 +105,87 @@ func TestSessionLockHeldAcrossAStubbedExecAndIndependentOfTheLaunchLock(t *testi
 		t.Fatal(err)
 	}
 	r2()
+}
+
+// TestHolderDyingReleasesTheLock holds the lock in a child process and kills it: the
+// kernel drops the flock, so the next launcher gets it without waiting.
+func TestHolderDyingReleasesTheLock(t *testing.T) {
+	if os.Getenv("LAUNCHLOCK_HOLD") != "" {
+		if _, err := Lock("b1"); err != nil {
+			os.Exit(3)
+		}
+		os.Stdout.WriteString("held\n")
+		time.Sleep(time.Minute)
+	}
+	gittest.InScratchRepo(t)
+	defer SetWait(200 * time.Millisecond)()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHolderDyingReleasesTheLock$")
+	cmd.Dir, _ = os.Getwd() // the scratch repo, so both share one lock file
+	cmd.Env = append(os.Environ(), "LAUNCHLOCK_HOLD=1")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := pipe.Read(buf); err != nil || string(buf) != "held\n" {
+		t.Fatalf("child did not take the lock: %q %v", buf, err)
+	}
+	if err := With("b1", func() error { return nil }); !errors.Is(err, ErrBusy) {
+		t.Fatalf("lock free while its holder lives: %v", err)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if err := With("b1", func() error { return nil }); err != nil {
+		t.Fatalf("lock still held after its holder died: %v", err)
+	}
+}
+
+func TestProbeReadsHeldWithoutCreatingOrHolding(t *testing.T) {
+	gittest.InScratchRepo(t)
+	if held, err := Probe("b1"); err != nil || held {
+		t.Fatalf("missing file: held=%v err=%v, want not held", held, err)
+	}
+	p, err := path("b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("Probe created the lock file: %v", err)
+	}
+	release, err := Lock("b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := Probe("b1"); err != nil || !held {
+		t.Fatalf("held lock: held=%v err=%v, want held", held, err)
+	}
+	release()
+	if held, err := Probe("b1"); err != nil || held {
+		t.Fatalf("unheld file: held=%v err=%v, want not held", held, err)
+	}
+	// Probe left the lock free: a launcher still takes it at once.
+	defer SetWait(0)()
+	r2, err := Lock("b1")
+	if err != nil {
+		t.Fatalf("Lock after Probe: %v", err)
+	}
+	r2()
+}
+
+func TestProbeReturnsOtherErrors(t *testing.T) {
+	gittest.InScratchRepo(t)
+	p, _ := path("b1")
+	if err := os.MkdirAll(p, 0o755); err != nil { // a directory where the file should be: flock/open fails
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err == nil {
+		f.Close()
+	}
+	if _, err := Probe("b1"); err == nil {
+		t.Fatal("Probe on an unprobeable path returned no error")
+	}
 }

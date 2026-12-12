@@ -1,0 +1,29 @@
+     [2m  4 [0mpicked the plainest: the list fills the screen, `a` opens an input line at the
+     [2m  5 [0mbottom, and the key help is always shown. They also picked line-by-line
+     [2m  6 [0mscrolling over the page-jump scrolling that is the only mode `bubbles/list`
+     [2m  7 [0mv2.2.2 has (docs/research/bubbles-list-fit-for-todo-list.md §6). So the list is
+     [2m  8 [0mdrawn directly in the Bubble Tea `View`, with its own cursor and scroll offset,
+     [2m  9 [0mnot built on `bubbles/list`. The research found both routes about the same size,
+     [38;2;153;153;153m… +51 lines [39m
+
+  [38;2;153;153;153mRan [1m1[0m[38;2;153;153;153m shell command [39m
+
+[38;2;255;255;255m●[39m Now capture the throwaway. I'll set the default to the winning variant, commit it and push it to the side ref.
+
+  [38;2;153;153;153mRead [1m1[0m[38;2;153;153;153m file, ran [1m1[0m[38;2;153;153;153m shell command [39m
+
+[38;2;255;255;255m●[39m The Chart's only Not-yet-specified patch (how saving and the layout meet at runtime) can now be phrased as a question,
+  so I'm turning it into a Draft grilling bead.
+
+[38;2;153;153;153m●[39m Close the prototype bead
+[38;2;153;153;153m  ⎿  $ bd close todo-5ys.4 --reason "prototyped: layout A (bottom add prompt, [x] dimmed+struck, single-d delete, [39m
+     [38;2;153;153;153malways-on help) with line scrolling, so the list is drawn directly, not via bubbles/list [39m
+     [38;2;153;153;153m(docs/adr/0002-todo-screen-bottom-prompt-drawn-directly.md)"[39m
+
+[38;2;215;119;87m✢[39m [38;2;215;119;87mNebulizing… [38;2;153;153;153m(3m 20s · ↓[39m [38;2;153;153;153m20.4k tokens · [38;2;188;188;188mthinking[38;2;153;153;153m)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

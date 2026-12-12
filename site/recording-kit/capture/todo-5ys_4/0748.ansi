@@ -1,0 +1,29 @@
+[38;2;153;153;153m  ⎿  [39mWrote [1m60[0m lines to
+     [1m]8;id=pqxwoj;file:///tmp/mugicrew-wt-2995155676/wt/docs/adr/0002-todo-screen-bottom-prompt-drawn-directly.md\docs/adr/0002-todo-screen-bottom-prompt-drawn-directly.md[0m]8;;\
+     [2m 1 [0m# The to-do screen is a full-height list with a bottom a
+     [2m   [0mdd prompt, drawn directly rather than with bubbles/list
+     [2m 2 [0m
+     [2m 3 [0mThe human compared three layouts in a running throwaway
+     [2m   [0m(bead todo-5ys.4) and
+     [2m 4 [0mpicked the plainest: the list fills the screen, `a` open
+     [2m   [0ms an input line at the
+     [2m 5 [0mbottom, and the key help is always shown. They also pick
+     [2m   [0med line-by-line
+     [2m 6 [0mscrolling over the page-jump scrolling that is the only
+     [38;2;153;153;153m… +55 lines (~3 KB) [39m
+
+[38;2;153;153;153m●[39m Running [1m1[0m shell command…
+[38;2;153;153;153m  ⎿  $ git add [39m
+     [38;2;153;153;153mdocs/adr/0002-todo-screen-bottom-prompt-drawn-directly.md && git [39m
+     [38;2;153;153;153mcommit -q -m "docs(todo-5ys.4): To-do screen is a bottom-prompt [39m
+     [38;2;153;153;153mlist drawn directly[39m
+     [38;2;153;153;153mCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git [39m
+     [38;2;153;153;153mlog --oneline -1[39m
+
+[38;2;215;119;87m✽[39m [38;2;223;134;102mNebulizing…[38;2;215;119;87m [38;2;153;153;153m(2m 49s · ↓[39m [38;2;153;153;153m17.8k tokens · [38;2;178;178;178mthinking[38;2;153;153;153m)[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.4 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.4[34m)[0m
+

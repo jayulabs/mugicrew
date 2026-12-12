@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/internal/reap"
 	"net"
 	"os"
 	"os/exec"
@@ -71,6 +72,8 @@ func startServer(t *testing.T, dataDir string, port int) {
 	run(t, dataDir, nil, "dolt", "init", "--name", "t", "--email", "t@t")
 	cmd := exec.Command("dolt", "sql-server", "-H", "127.0.0.1", "-P", fmt.Sprint(port))
 	cmd.Dir = dataDir
+	reap.Reap(t, dataDir)
+	reap.DieWithParent(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +169,7 @@ func twoDevices(t *testing.T) (a, b *device) {
 	run(t, home, nil, "dolt", "config", "--global", "--add", "user.name", "t")
 	run(t, home, nil, "dolt", "config", "--global", "--add", "user.email", "t@t")
 	root := t.TempDir()
+	reap.Reap(t, root)
 	remote := filepath.Join(root, "remote")
 	if err := os.MkdirAll(remote, 0o755); err != nil {
 		t.Fatal(err)

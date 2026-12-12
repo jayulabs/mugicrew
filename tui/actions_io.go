@@ -6,87 +6,67 @@ package tui
 
 import (
 	"errors"
-	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
-	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"jayulabs.org/mugicrew/agentprofile"
 	"jayulabs.org/mugicrew/bd"
-	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/dispatch"
-	"jayulabs.org/mugicrew/eventlog"
-	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/graphsync"
+	"jayulabs.org/mugicrew/launch"
 	"jayulabs.org/mugicrew/loop"
-	"jayulabs.org/mugicrew/registry"
-	"jayulabs.org/mugicrew/route"
-	"jayulabs.org/mugicrew/selfexe"
+	"jayulabs.org/mugicrew/runnow"
 	"jayulabs.org/mugicrew/session"
 )
 
-// launchFor returns the command the human runs to launch a bead (spec §9.3).
-// Every HITL kind — a Signal included (ADR 0039 §6; the `signal triage` verb is
-// CLI-only) — resolves to its registry owner and returns that crewmate's Launch command
-// directly, so an agent launch carries the harness's pre-assigned
-// session id; the owner-from-kind seam keeps the command with the kind's owner,
-// not here.
-func launchFor(ctx contract.Ctx, crew map[string]contract.Crewmate, b bd.Bead) (contract.LaunchCommand, error) {
-	owner, err := launchOwner(crew, b.Kind)
-	if err != nil {
-		return nil, err
-	}
-	if b.Kind == contract.KindRemnant { // the owner follows the landed container's kind (ADR 0434 point 2)
-		if owner, err = remnantLaunchOwner(crew, b); err != nil {
-			return nil, err
-		}
-	}
-	return crew[owner].Launch(contract.WithClosingLine(ctx), contract.Bead{ID: b.ID, Kind: b.Kind})
-}
-
-// dropRun is drop's I/O: it returns the status and whether to reload.
-func dropRun(id, sess string, b *bd.Bead) (string, bool) {
-	fresh, err := readSessions()
+// dropRun is drop's I/O: it runs the shared drop under the bead's launch lock
+// (ADR 0440) and returns the status and whether to reload. sess is the session the
+// dialog showed.
+func dropRun(id, sess string) (string, bool) {
+	r, err := launch.Drop(dropIO(), id, sess)
 	if err != nil {
 		return "drop: " + err.Error(), false
 	}
-	if b == nil {
+	switch r.Refusal {
+	case launch.DropBeadMissing:
 		return "drop cancelled: " + id + " is no longer listed", true
-	}
-	s, has := fresh[id]
-	if !has || s.Session != sess {
+	case launch.DropNoSession, launch.DropSessionChanged:
 		return "drop cancelled: " + id + "'s session changed, look again", true
+	case launch.DropClosing:
+		return "drop cancelled: " + id + "'s session is closing", true
+	case launch.DropLockBusy:
+		return "drop: " + id + "'s launch lock is held (" + r.LockFile + ") — not dropped", false
 	}
-	err = dropSession(*b, s)
-	eventlog.RecordHitlDropped(*b, s.Session, string(s.State), err)
-	if err != nil {
-		return "drop: " + err.Error(), true
+	if r.DropErr != nil {
+		return "drop: " + r.DropErr.Error(), true
 	}
 	status := "dropped " + id + "'s session"
-	// Release the launch's claim back to open (Spec FR12); a Surgery stays
-	// in_progress, idle, since its filing holds the claim.
-	// A discussion closes as dropped instead (ADR 0194 §4).
-	if b.Kind == contract.KindDiscussion {
-		if err := bd.Close(id, "dropped"); err != nil {
-			status += "; close: " + err.Error()
-		}
-	} else if b.Kind == contract.KindCheckup {
-		if err := closeCheckup(*b); err != nil {
-			status += "; close: " + err.Error()
-		}
-	} else if b.Status == "in_progress" && b.Kind != contract.KindSurgery {
-		if err := bd.Unclaim(id); err != nil {
-			status += "; unclaim: " + err.Error()
-		}
+	if r.StepErr != nil {
+		status += "; " + r.Step + ": " + r.StepErr.Error()
 	}
 	return status, true
+}
+
+// dropIO is the shared drop's I/O over the TUI's seams.
+func dropIO() launch.DropIO {
+	io := launch.RealDrop()
+	io.Lock = lockLaunch
+	io.Sessions = func() (map[string]session.Info, error) { return readSessions() }
+	io.DropSession = func(b bd.Bead, s session.Info) error { return dropSession(b, s) }
+	return io
+}
+
+// finishIO is the shared finish's I/O over the TUI's seams.
+func finishIO() launch.FinishIO {
+	io := launch.RealFinish()
+	io.Lock = lockLaunch
+	io.Sessions = func() (map[string]session.Info, error) { return readSessions() }
+	io.Finish = func(b bd.Bead) (bool, error) { return finishSession(b) }
+	return io
 }
 
 // launchFailed is a failed launch's status; a Surgery's names it idle, since l
@@ -96,22 +76,6 @@ func launchFailed(b bd.Bead, err error) string {
 		return "launch: " + err.Error() + " — Surgery " + b.ID + " idle, l retries"
 	}
 	return "launch: " + err.Error()
-}
-
-// afkHolder is the live AFK effort whose tree is on branch, "" if none: the loop's
-// tree is a mugicrew-wt-* worktree with no session, yet no orphan. It reads a fresh
-// bead list, so an effort claimed since the last refresh still counts.
-func afkHolder(branch string) (string, error) {
-	live, err := liveAFK()
-	if err != nil {
-		return "", err
-	}
-	for _, b := range live {
-		if d, err := route.Route(b); err == nil && d.Branch == branch {
-			return b.ID, nil
-		}
-	}
-	return "", nil
 }
 
 // liveAFK is loop's shared live-AFK reader over the TUI's list and probe seams:
@@ -124,168 +88,29 @@ func liveAFK() ([]bd.Bead, error) { return loop.LiveAFK(bd.ListAll, probeLivenes
 // context, not the whole run. ponytail: fixed; a scrollable log pane is OOS (Q5).
 const runTailLines = 12
 
-// claimRunNow is t's background half: the press-time eligibility re-check, the
-// crewmate lookup, the AFK pool check, dispatch's profile gate (an unrunnable
-// Agent Profile pauses b paused:profile, a runnable one lifts it, ADR 0123 §3)
-// and the claim, in that order. It returns the crewmate and the minted Inflight
-// once b is claimed, else a nil crewmate and the refusal or error status.
+// runNowIO is the shared run-now's I/O over the TUI's seam variables, read at each call so a
+// test that swaps a seam reaches it.
+func runNowIO() runnow.IO {
+	return runnow.IO{
+		StampModes: stampModes, Sessions: readSessions, Orphans: readOrphans, LandHold: readLandHold,
+		NewView: newPressView, Claim: claimBead, TreeDirty: treeDirty, DropOrphan: dropOrphan,
+		Launch: launchIO, CommonDir: commonDir, StartHost: startHost, Hint: causeHint,
+	}
+}
+
+// RunNowIO is the shared run-now's I/O over the TUI's seams, for the CLI's run-now verb: one
+// wiring, so the verb's gates and refusal words are the TUI's.
+func RunNowIO() runnow.IO { return runNowIO() }
+
+// claimRunNow is the shared claim over the TUI's seams: the refusal status, or the claimed
+// crewmate and Inflight.
 func claimRunNow(ctx contract.Ctx, b bd.Bead, crews map[string]contract.Crewmate, force bool) (string, contract.Crewmate, dispatch.Inflight) {
-	fail := func(err error) (string, contract.Crewmate, dispatch.Inflight) {
-		return "run-now: " + err.Error(), nil, dispatch.Inflight{}
-	}
-	refuse := func(s string) (string, contract.Crewmate, dispatch.Inflight) { return s, nil, dispatch.Inflight{} }
-	// Press-time eligibility is the authoritative gate: bd ready is an I/O read
-	// re-checked now, so a one-refresh-stale row can't run a since-drained bead.
-	ready, err := bd.Ready()
-	if err != nil {
-		return fail(err)
-	}
-	// Widened as the loop's is (Spec D6): bd ready hides an Errand-held Checkpoint.
-	open, err := bd.OpenList()
-	if err != nil {
-		return fail(err)
-	}
-	ready = loop.Readmit(ready, open)
-	if force && !inFrontier(b.ID, ready) { // the human confirmed running it ahead of its open blockers (ADR 0142 §7)
-		ready = append(slices.Clip(ready), b)
-	}
-	// The pause labels come from this fresh read too: a manual pause added, or a
-	// foreign-hold lifted, since the last refresh is honoured now.
-	if i := slices.IndexFunc(ready, func(r bd.Bead) bool { return r.ID == b.ID }); i >= 0 {
-		b.Labels = ready[i].Labels
-	}
-	inProgress, err := bd.InProgress()
-	if err != nil {
-		return fail(err)
-	}
-	stampModes(slices.Concat(open, inProgress)) // this press's mode: IsAFKLeaf and CountInflight read it (Spec D4)
-	// The paused list plus in-progress rows seed the view, so the inherited-pause walk
-	// (ADR 0081 §7) answers them without a bd show; any other hop is read through the view.
-	paused, err := bd.PausedList()
-	if err != nil {
-		return fail(err)
-	}
-	view := newPressView(memoEfforts(bd.EffortRefsAcross), slices.Concat(paused, inProgress), ready)
-	in := loop.Inputs{Force: force, SyncHold: eventlog.CurrentSyncStatus().HoldReason(), LandHold: readLandHold()}
-	if bd.SyncRemote() { // the press reads fresh: a stamp written since the last refresh counts
-		in.Device = bd.DeviceName()
-		in.Gates = func(p bd.Bead) (string, error) { id, _, err := bd.PivotCheckpoint(p.ID); return id, err }
-	}
-	v, err := loop.Judge(b, loop.ModeRunNow, ready, in, view)
-	if err != nil {
-		return fail(err)
-	}
-	if v.Cause == loop.CauseForeignLanding {
-		if err := bd.HoldForeign(b, v.Foreign); err != nil && err != error(v.Foreign) { // HoldForeign returns the refusal itself on the call that files the Errand
-			return fail(err)
-		}
-	}
-	if !v.Runnable {
-		return refuse(causeHint(b, v))
-	}
-	e, err := registry.Lookup(b.Kind)
-	if err != nil {
-		return fail(err)
-	}
-	crew, ok := crews[e.Owner]
-	if !ok {
-		return refuse(fmt.Sprintf("run-now: no crewmate %q wired for %s", e.Owner, b.ID))
-	}
-	// Re-derive the AFK pool's in-flight total from bd and honor the pool BEFORE
-	// claiming (Spec FR9). The loop and TUI are separate processes coordinating
-	// only through bd, so the trigger reuses the loop's own CountInflight and Pool —
-	// the same sources the loop reads, never re-spelled — counting every owner's AFK
-	// against the layered pool size (local override, then the Workspace's config.toml,
-	// then 3; ADR 0110), re-read on every press.
-	// ponytail: this is a check-then-claim across two processes, NOT atomic — bd has no
-	// claim-if-under-pool primitive, so loop and TUI reading the same count on one tick
-	// can overshoot the pool by one. Accepted: the land lock is the safety rule (ADR 0102), the
-	// pool only a throughput/cost budget the next tick re-reads (Spec FR34); NO
-	// cross-process lock is added (Spec FR22, ADR 0070 §4).
-	root, _ := git.RepoRoot() // unresolved ⇒ "" ⇒ the layers read relative to cwd, never a refusal
-	if n, pool := loop.CountInflight(inProgress, readOrphans(inProgress)), loop.Pool(root); n >= pool {
-		return refuse(fmt.Sprintf("AFK pool full (%d/%d) — %s will run once an AFK effort finishes", n, pool, b.ID))
-	}
-	if refused, err := dispatch.Admit(ctx, b, bd.Pause); err != nil {
-		return fail(errors.Join(refused, err))
-	} else if refused != nil {
-		return refuse("run-now: " + refused.Error() + " — paused " + b.ID)
-	}
-	// The profile runs again, the loop's lift condition, so a retry lifts its pause now.
-	if bd.PausedBy(b, bd.PausedProfile) {
-		if err := bd.Unpause(b.ID, bd.PausedProfile); err != nil {
-			return fail(err)
-		}
-		slog.Info("effort.resumed", append(eventlog.BeadAttrs(b), "cause", bd.PausedProfile)...)
-	}
-	// Claim in_progress BEFORE the dispatch goroutine (spec §6.5/FR16), exactly as
-	// the loop does: a concurrent loop tick then sees a truthful busy count and
-	// does not double-dispatch. Claim is deliberately the caller's step, NOT inside
-	// dispatch.Dispatch, to preserve that "claim before goroutine" invariant.
-	if s := dropKeptTree(b); s != "" {
-		return refuse(s)
-	}
-	hold, err := claimBead(b)
-	if err != nil {
-		return refuse("run-now: claim " + b.ID + ": " + err.Error())
-	}
-	return "", crew, dispatch.Inflight{ID: dispatch.NewEffortID(), Bead: b, Hold: hold}
+	r := runnow.Claim(runNowIO(), ctx, b, crews, force)
+	return r.Status, r.Crew, r.Effort
 }
 
-// dropKeptTree is t's handling of an orphaned tree still holding b's effort/<id>
-// before the cut (ADR 0104 §3, ADR 0105 §2): a backstop conflict's kept tree, or a
-// stale loop tree no in-flight effort accounts for. A clean one is dropped so the
-// retry recuts on the reused branch; a dirty one refuses, naming the tree. Any other
-// holder (a session, a live effort, a human checkout) is left to Dispatch's held
-// path. It returns the refusal status, "" to go on.
-func dropKeptTree(b bd.Bead) string {
-	d, ok, _ := route.OnEffort(b)
-	if !ok {
-		return ""
-	}
-	h, ok, err := contexts.WorktreeOn(contexts.Owner(b, d.Container), d.Branch)
-	if err != nil {
-		return "run-now: " + err.Error()
-	}
-	if !ok {
-		return ""
-	}
-	sessions, err := readSessions()
-	if err != nil || !session.Orphan(h.Path, sessions) {
-		return ""
-	}
-	if id, err := afkHolder(d.Branch); err != nil || id != "" {
-		return ""
-	}
-	dirty := false
-	if !h.Prunable { // a prunable tree's directory is already gone
-		if dirty, err = treeDirty(h.Path); err != nil {
-			return "run-now: " + err.Error()
-		}
-		if c := contexts.ChildTree(contexts.Owner(b, d.Container), h.Path); c != "" && !dirty { // the child holds the nested effort's work
-			if dirty, err = treeDirty(c); err != nil {
-				return "run-now: " + err.Error()
-			}
-		}
-	}
-	if dirty {
-		return b.ID + ": " + d.Branch + " is held by an orphaned worktree with uncommitted work, " + h.Path +
-			" — commit or discard it there, or 'git worktree remove --force " + h.Path + "', then enter"
-	}
-	if err := dropOrphan(h.Path); err != nil {
-		return "run-now: drop orphan: " + err.Error()
-	}
-	return ""
-}
-
-func inFrontier(id string, ready []bd.Bead) bool {
-	for _, r := range ready {
-		if r.ID == id {
-			return true
-		}
-	}
-	return false
-}
+// dropKeptTree is the shared kept-tree drop over the TUI's seams.
+func dropKeptTree(b bd.Bead) string { return runnow.DropKeptTree(runNowIO(), b) }
 
 // inheritedPauseHint and chartHeldHint are refusal words causeHint
 // and the row hint (runNowWhy) share, so the press-time and up-front gates can't drift.
@@ -307,55 +132,14 @@ func landHeldNote(titles []string) string {
 // stubs it and no test forks the tui.test binary (apps/mugicrew/.mugicrew/CREW.md).
 var startHost = func(c *exec.Cmd) error { return c.Start() }
 
-// holdFd is the descriptor the host finds its hold on: ExtraFiles[0] is fd 3.
-const holdFd = 3
-
-// runHostCmd is the setsid-detached `<self> run <id> --lock-fd=3` (ADR 0330): the
-// hold rides ExtraFiles, stdin is nil, and stdout and stderr go to out.
+// runHostCmd is the shared host command.
 func runHostCmd(self, id string, hold, out *os.File) *exec.Cmd {
-	c := exec.Command(self, "run", id, fmt.Sprintf("--lock-fd=%d", holdFd))
-	c.ExtraFiles = []*os.File{hold}
-	c.Stdout, c.Stderr = out, out
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return c
+	return runnow.HostCmd(self, id, hold, out)
 }
 
-// spawnRunHost hands the claimed effort r to a detached host running the TUI's own
-// binary (ADR 0330), output on <common>/mugicrew/run-<id>.out opened O_TRUNC. The
-// TUI's copy of the hold closes once Start returns. On a failure the hold never
-// left the TUI: run.failed, unclaim, release (ADR 0331).
+// spawnRunHost is the shared host spawn over the TUI's seams.
 func spawnRunHost(r dispatch.Inflight) (*exec.Cmd, string, error) {
-	cmd, outPath, err := func() (*exec.Cmd, string, error) {
-		self, err := selfexe.Path()
-		if err != nil {
-			return nil, "", err
-		}
-		common, err := commonDir()
-		if err != nil {
-			return nil, "", err
-		}
-		outPath := filepath.Join(common, "mugicrew", "run-"+r.Bead.ID+".out")
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return nil, "", err
-		}
-		out, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-		if err != nil {
-			return nil, "", err
-		}
-		defer out.Close() // the host holds its own copy
-		cmd := runHostCmd(self, r.Bead.ID, r.Hold.File(), out)
-		return cmd, outPath, startHost(cmd)
-	}()
-	if err != nil {
-		slog.Error("run.failed", append(eventlog.BeadAttrs(r.Bead), "effort", r.ID, "err", err.Error())...)
-		if uerr := eventlog.RecordClaim(r.Bead, "claim.released", bd.Unclaim(r.Bead.ID), "effort", r.ID); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("unclaim: %w", uerr))
-		}
-		r.Hold.Release()
-		return nil, "", err
-	}
-	r.Hold.Release() // the host owns the flock now
-	return cmd, outPath, nil
+	return runnow.SpawnHost(runNowIO(), r)
 }
 
 // waitRunHost is the follow-up Cmd: it Waits on the host and reports from its exit
@@ -416,62 +200,25 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// launchProfiled is main's Ctx (ADR 0125) as far as launching goes: a HITL launch
-// resolves its kind's Agent Profile, a resume its session's recorded @profile,
-// each with a harness built for it. A Ctx that isn't one runs everything on its
-// own harness.
-type launchProfiled interface {
-	dispatch.Profiled
-	ForProfile(name string) (contract.Ctx, error)
+// launchIO fills the launch package's funcs from the seam variables at each call, so
+// a test that swaps a seam reaches the launch.
+func launchIO() launch.IO {
+	io := launch.Real() // only the seams the TUI's tests swap are overridden
+	io.ReadPeers = readPeers
+	io.Handover = func(b bd.Bead, holder string) (graphsync.HandoverOutcome, error) {
+		return handoverClaim(os.Getenv("BEADS_DIR"), b, holder)
+	}
+	io.PlaceBound, io.ReleaseBound = placeBound, releaseBound
+	io.Start, io.Resume, io.Sessions = startSession, resumeSession, readSessions
+	io.LiveAFK = liveAFK
+	io.Lock, io.DropOrphan, io.ListByID = lockLaunch, dropOrphan, listByID
+	io.PublishDrafts, io.Reset = publishDrafts, resetSession
+	return io
 }
 
-// launchCtx is the ctx b's HITL launch runs with and its profile name ("" = the
-// built-in); an unrunnable profile is refused.
-func launchCtx(ctx contract.Ctx, b bd.Bead) (contract.Ctx, string, error) {
-	p, ok := ctx.(launchProfiled)
-	if !ok {
-		return ctx, "", nil
-	}
-	pctx, name, err := p.ForKind(b.Kind)
-	return pctx, name, RefuseProfile(b, name, "hitl", err)
-}
-
-// resumeCtx is the ctx b's resume of a session recorded on profile runs with.
-func resumeCtx(ctx contract.Ctx, b bd.Bead, profile string) (contract.Ctx, error) {
-	p, ok := ctx.(launchProfiled)
-	if !ok {
-		return ctx, nil
-	}
-	pctx, err := p.ForProfile(profile)
-	return pctx, RefuseProfile(b, profile, "resume", err)
-}
-
-// RefuseProfile logs an unrunnable profile's refusal once (ADR 0123) and returns
-// the flash, "profile <name>: <reason>"; nil when err is.
-func RefuseProfile(b bd.Bead, name, launch string, err error) error {
-	if err == nil {
-		return nil
-	}
-	slog.Warn("profile.unusable", append(append(eventlog.BeadAttrs(b), "profile", name), agentprofile.ReasonAttrs(err, launch)...)...)
-	return fmt.Errorf("profile %s: %w", name, err)
-}
-
-// remnantLaunchOwner is the crewmate that runs a Remnant: Nami when its landed container
-// is a Chart, else the registry's Zoro.
-func remnantLaunchOwner(crew map[string]contract.Crewmate, b bd.Bead) (string, error) {
-	landedKind := contract.KindCheckpoint
-	if id, ok, err := bd.RemnantLanded(b.ID); err != nil {
-		return "", err
-	} else if ok {
-		landed, err := bd.Show(id)
-		if err != nil {
-			return "", err
-		}
-		landedKind = landed.Kind
-	}
-	owner := registry.RemnantOwner(landedKind)
-	if _, ok := crew[owner]; !ok {
-		return "", fmt.Errorf("no crewmate %q wired for a %s's Remnant", owner, landedKind)
-	}
-	return owner, nil
+// syncedLaunchIO is launchIO running the HITL launch's sync before a launch's refusals.
+func (m Model) syncedLaunchIO() launch.IO {
+	io := launchIO()
+	io.Sync = m.beforeLaunch
+	return io
 }

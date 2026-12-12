@@ -1,24 +1,34 @@
-// Asserts the production build holds exactly the six explainer routes, the Learn routes (plus the 404
+// Asserts the production build holds exactly the two explainer routes, the Learn routes (plus the 404
 // page) and no page rendered from README, GLOSSARY, ADRs or crew docs.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { walk, run } from './lib.mjs';
 
-export const ROUTES = ['index.html', 'try.html', 'try/install.html'];
+export const ROUTES = ['index.html', 'try/install.html'];
 
-// The Learn routes: the guides, the generated glossary, the verbs page and Customization.
+// The Learn routes: the landing page, the tutorial, Going further and the Reference pages.
 export const LEARN_ROUTES = [
   'learn.html',
-  'learn/basic-concepts.html',
-  'learn/working-the-spine.html',
-  'learn/discussions.html',
-  'learn/organizing-with-initiatives.html',
-  'learn/failure-modes.html',
+  'learn/tutorial/set-up-to-follow-along.html',
+  'learn/tutorial/meet-the-tui.html',
+  'learn/tutorial/triage.html',
+  'learn/tutorial/survey-the-fog.html',
+  'learn/tutorial/start-the-loop.html',
+  'learn/tutorial/approve-and-land-the-chart.html',
+  'learn/tutorial/the-spec-and-the-checkpoint.html',
+  'learn/tutorial/review-and-critiques.html',
+  'learn/tutorial/approve-the-checkpoint.html',
+  'learn/tutorial/track-your-checkpoint-to-its-land.html',
+  'learn/tutorial/run-what-you-built.html',
+  'learn/going-further/retrospective-and-discussions.html',
+  'learn/going-further/initiatives.html',
+  'learn/going-further/third-party-support.html',
+  'learn/troubleshooting.html',
   'learn/bead-glossary.html',
   'learn/cli-verbs.html',
   'learn/customization/configuration.html',
-  'learn/customization/gitlab.html',
-  'learn/customization/jira.html',
+  'learn/third-party-support/gitlab.html',
+  'learn/third-party-support/jira.html',
 ];
 
 export function htmlPages(dir) {

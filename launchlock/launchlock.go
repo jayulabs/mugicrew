@@ -32,6 +32,19 @@ func SetWait(d time.Duration) (restore func()) {
 // ErrBusy is what a launcher that waited out the budget gets.
 var ErrBusy = errors.New("a launch of this bead is still in progress")
 
+// BusyError is the error Lock returns past the wait: ErrBusy, carrying the lock file.
+type BusyError struct {
+	Path string // the lock file still held
+	Wait time.Duration
+}
+
+func (e *BusyError) Error() string {
+	return fmt.Sprintf("%v: %s still held after %s", ErrBusy, e.Path, e.Wait)
+}
+
+// Is makes errors.Is(err, ErrBusy) hold.
+func (e *BusyError) Is(target error) bool { return target == ErrBusy }
+
 func path(id string) (string, error) {
 	dir, err := git.CommonDir()
 	if err != nil {
@@ -52,33 +65,43 @@ func open(id string) (*os.File, string, error) {
 	return f, p, err
 }
 
-// With runs fn under id's launch lock. A launcher that finds it held polls until the
-// holder releases, then runs fn (which re-reads the bead and so reports reattached or
-// already running). Still held past the wait, it returns an error wrapping ErrBusy
-// that names the lock file, and fn never runs. Never nest it for one id: each call
-// opens its own fd and would wait on its caller. The fd is close-on-exec, and
-// closing it releases the lock, so fn's return is the release.
+// With runs fn under id's launch lock: Lock, fn, then the release. See Lock.
 func With(id string, fn func() error) error {
-	f, p, err := open(id)
+	release, err := Lock(id)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer release()
+	return fn()
+}
+
+// Lock takes id's launch lock and returns its release. A launcher that finds it
+// held polls until the holder releases, then takes it (and, re-reading the bead,
+// reports reattached or already running). Still held past the wait, it returns an
+// *BusyError (an ErrBusy) that names the lock file, and nothing is left held. Never
+// nest it for one id: each call opens its own fd and would wait on its caller. The
+// fd is close-on-exec, and closing it is the release.
+func Lock(id string) (release func(), err error) {
+	f, p, err := open(id)
+	if err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(wait)
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			break
+			return func() { f.Close() }, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
-			return fmt.Errorf("launch lock %s: %w", p, err)
+			f.Close()
+			return nil, fmt.Errorf("launch lock %s: %w", p, err)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: %s still held after %s", ErrBusy, p, wait)
+			f.Close()
+			return nil, &BusyError{Path: p, Wait: wait}
 		}
 		time.Sleep(poll)
 	}
-	return fn()
 }
 
 // Held reports whether a launch of id holds the lock now. A lock file that cannot be
@@ -93,6 +116,34 @@ func Held(id string) bool {
 		return err == syscall.EWOULDBLOCK
 	}
 	return false
+}
+
+// Probe reports whether a launch of id holds the lock now, for a reader that must not
+// launch, wait or leave a trace (Spec mc-gufqi.11 D4). It opens the lock file without
+// creating it and tries LOCK_EX|LOCK_NB once: acquired is released at once (not held),
+// would-block is held, a missing file is not held. Any other error is returned. It is one
+// attempt, so a launcher polling Lock sees it as at most one more poll.
+func Probe(id string) (held bool, err error) {
+	p, err := path(id)
+	if err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("launch lock %s: %w", p, err)
+	}
+	defer f.Close()
+	switch err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err {
+	case nil:
+		return false, nil // closing f releases it
+	case syscall.EWOULDBLOCK:
+		return true, nil
+	default:
+		return false, fmt.Errorf("launch lock %s: %w", p, err)
+	}
 }
 
 // ErrSessionHeld is what Hold returns when a session of the bead already holds its

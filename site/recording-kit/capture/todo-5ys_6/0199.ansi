@@ -1,0 +1,29 @@
+    answered by the human.
+
+  [1mMerge Danger[0m
+
+  - [1mDoor: two-way.[0m Only docs land, and no code depends on them yet.
+    Each ADR can be superseded by a later one. ADR 0001
+    (todos-saved-as-versioned-json…) only becomes expensive to reverse
+    after the app ships and real [38;2;177;185;249mtodos.json[39m files exist. That cost
+    comes later, not with this land.
+  - [1mBlast Radius: none at runtime.[0m It adds four new files under [38;2;177;185;249mdocs/[39m
+    and changes nothing that already exists. It supersedes or amends no
+    earlier ADR; these are the Workspace's first ADRs.
+
+  [1mExecution Notes[0m
+
+  - No chart-conflicts and no offshoot Signals. The Destination was not
+    narrowed.
+  - The prototype led to one more defog bead, [1mWhat the screen does when
+[0m    [1ma save fails mid-session[0m, which was answered inside this Chart.
+  - Housekeeping: when the Chart drained, [38;2;177;185;249mmugicrew integrate[39m exited 1
+    twice ("chart bead integrates onto no container"). Nothing was left
+    to integrate, so no work was lost.
+
+
+[38;2;136;136;136m────────────────────────────────────────────────────────── todo-5ys.6 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

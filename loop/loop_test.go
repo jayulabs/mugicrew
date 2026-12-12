@@ -4373,3 +4373,66 @@ func TestBoundIfDueGuardsTheSwapWithAFreshSessionRead(t *testing.T) {
 		t.Error("guard idle with the session table unreadable")
 	}
 }
+
+// A Critique on a Base-pinned Checkpoint is Replace-integrated, then paused with no
+// teardown (branch and cut ref left) and closed by hand: it no longer holds the
+// Checkpoint's drain, the re-review is due, and the reap deletes both refs
+// (ADR 0394 §3, §5).
+func TestReplaceIntegratedThenClosedCritiqueDrainsAndIsReaped(t *testing.T) {
+	origC, origD := reapCheckedOut, reapDelete
+	t.Cleanup(func() { reapCheckedOut, reapDelete = origC, origD })
+	// git.IntegrateReplace runs its own git commit --amend, which a -c flag on
+	// the test's helper cannot reach; a sandbox has no global identity.
+	for _, kv := range [][2]string{{"GIT_AUTHOR_NAME", "t"}, {"GIT_AUTHOR_EMAIL", "t@t"}, {"GIT_COMMITTER_NAME", "t"}, {"GIT_COMMITTER_EMAIL", "t@t"}} {
+		t.Setenv(kv[0], kv[1])
+	}
+	dir := t.TempDir()
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-q", "-b", "main")
+	run("commit", "-q", "--allow-empty", "-m", "root")
+	run("branch", "checkpoint/cp")
+	pin := run("rev-parse", "HEAD")
+	run("checkout", "-q", "-b", "effort/crit", "checkpoint/cp")
+	run("update-ref", git.CutRef("crit"), pin)
+	run("commit", "-q", "--allow-empty", "-m", "fix")
+	t.Chdir(dir)
+	sha, _, err := git.IntegrateReplace("checkpoint/cp", pin, "Critique: crit")
+	if err != nil || sha == "" {
+		t.Fatalf("IntegrateReplace = (%q, %v)", sha, err)
+	}
+	run("checkout", "-q", "main") // paused with no teardown: branch and cut ref stay, no tree on it
+
+	set, err := git.Repo("").EffortRefs()
+	if err != nil || !set.Integrated["crit"] {
+		t.Fatalf("EffortRefs = %+v, %v; want crit Integrated", set, err)
+	}
+	kids := []bd.Bead{
+		{ID: "crit", Kind: contract.KindCritique, Status: "closed", CloseReason: "Closed"},
+		{ID: "b", Kind: contract.KindBuild, Status: "closed", CloseReason: "Closed"},
+	}
+	set.Branches["b"], set.Integrated["b"] = true, true
+	if !bd.MembersDrainedOver(kids, set) {
+		t.Error("MembersDrainedOver = false, want the Checkpoint drained")
+	}
+	if !bd.ReviewDueOver(kids, set, nil, func(string) bool { return false }) {
+		t.Error("ReviewDueOver = false, want the re-review due")
+	}
+	delete(set.Branches, "b")
+	delete(set.Integrated, "b")
+
+	bdtest.New(t, kids...)
+	reapCheckedOut = func(git.Repo) (map[string]bool, error) { return map[string]bool{}, nil }
+	reapDelete = func(r git.Repo, b string) error { return r.DeleteBranch(b) }
+	reapIntegrated(set)
+	if out := run("for-each-ref", "refs/heads/effort", "refs/mugicrew/cut"); out != "" {
+		t.Errorf("refs left after the reap: %q", out)
+	}
+}

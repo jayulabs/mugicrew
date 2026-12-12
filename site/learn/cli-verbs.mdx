@@ -1,6 +1,8 @@
 ---
 id: cli-verbs
 title: CLI verbs
+pagination_prev: null
+pagination_next: null
 ---
 
 # CLI verbs
@@ -22,6 +24,9 @@ Put work into the bead graph and decide what it becomes.
 - `mugicrew signal triage <id>`  
   Triage a Signal in an interactive session. TUI: `enter` on a Signal row in the Graph tab (key `4`).
 
+- `mugicrew signal reject <signal> [--reason R]`  
+  Decline a Signal by closing it `rejected` (or `rejected: R`). Refused unless the Signal is open and unclaimed. TUI: `z` on a Signal row.
+
 ## Driving the loop and efforts
 
 Start the dispatch loop and steer what it runs.
@@ -30,10 +35,34 @@ Start the dispatch loop and steer what it runs.
   Run or control the dispatch loop; `loop start` detaches it, `loop status` reports it and `loop stop` ends it. TUI: `o` starts the loop.
 
 - `mugicrew ps [--json]`  
-  List active AFK efforts. TUI: `S` opens the sessions list.
+  List active AFK efforts. TUI: `S` opens the sessions list. HITL sessions are listed by `mugicrew session list`.
+
+- `mugicrew actionable [--json]`  
+  Print the beads waiting on the human, as the Ideate, Defog and Execute tabs list them, without starting a TUI. In the Execute list a Build held behind mainline has band `paused` and state `behind-mainline`: the remedy is a rebase (TUI: `r`), not removing a label; a Build with its own `paused:*` label keeps state `paused`. Read-only; a failed tmux, bd, actor, Checkpoint-tip or ancestry read fails it.
 
 - `mugicrew abort <bead-id>`  
   Abort a bead's running effort. TUI: `x` on a running bead.
+
+- `mugicrew run-now <bead> [--allow-blocked] [--allow-behind] [--json]`  
+  Run an AFK bead now (a Build, a Spec's slicing, a Landing or any other AFK leaf), or retry a failed or profile-paused one: claim it, spawn its detached host and return without waiting; follow it with `mugicrew ps` and `mugicrew transcript`. TUI: `enter` on an AFK row. It applies the TUI's gates and refusal words (legacy tasks, an Initiative, the foreign-Landing hold, a full AFK pool, the profile gate). A bead with open blockers is refused unless `--allow-blocked`, and one behind mainline unless `--allow-behind`; each flag answers only its own refusal. Prints `<bead>: running, output <path>`, or with `--json` `{bead, result, effort, output}`; every refusal and failure exits 1 having claimed nothing.
+
+- `mugicrew pause <bead>`  
+  Stop the loop dispatching a bead by adding `paused:manual`; other `paused:*` labels are never touched. Idempotent, and refused on a closed bead. TUI: `p` on an unpaused row.
+
+- `mugicrew unpause <bead>`  
+  Let the loop dispatch a bead again by lifting `paused:manual`. Idempotent; reports a pause still inherited from an ancestor. TUI: `p` on a paused row.
+
+- `mugicrew session launch <bead> [--detach] [--allow-blocked] [--drop-orphan] [--takeover] [--json]`  
+  Launch, reattach to or resume a bead's HITL session; attaches unless `--detach`. TUI: `enter` or `b` on the bead row. `--takeover` takes over another Device's idle claim, the yes of the TUI's second enter.
+
+- `mugicrew session finish <bead> [--json]`  
+  Finish an Auto-exit-armed HITL session that has done its job: its deadline is pulled forward to now, and the session then closes cleanly and publishes its Drafts. TUI: `x` then `y` on an armed session. Refused when the bead has no session or its session isn't armed (`mugicrew session drop` discards one), and under the bead's launch lock; it never falls back to a drop.
+
+- `mugicrew session list [--json]`  
+  List the Workspace's HITL sessions in the Sessions modal's words. TUI: `S` opens the Sessions modal. AFK efforts are listed by `mugicrew ps`; between the two every running effort is covered. `--json` rows carry the agent pane's id (`pane`), for `tmux -S <socket> … -t <pane>`.
+
+- `mugicrew session drop <bead> [--json]`  
+  Drop a bead's HITL session, discarding its uncommitted work, under the bead's launch lock. TUI: `x` on a session row, then drop.
 
 - `mugicrew surgery new --title T [--problem P] [--checkpoint ID]`  
   File a Surgery: hands-on work on a fresh Checkpoint, or join an existing one. TUI: `n` opens the New menu, then `u`.
@@ -61,11 +90,14 @@ Fix what a crash, a pause or a conflict left behind.
 - `mugicrew recover [<bead-id> [--force] [--discard]]`  
   List stranded beads, or repair one. TUI: `x` on a stranded bead recovers it.
 
-- `mugicrew checkup <bead> [--problem "<one line>"]`  
-  Repair a broken bead in a Chopper session. TUI: `c` on any bead row.
+- `mugicrew checkup <bead> [--problem "<one line>"] [--detach]`  
+  Repair a broken bead in a Chopper session. TUI: `c` on any bead row. With `--detach` it starts or resumes the Checkup's session without attaching, and prints the Checkup's id.
 
 - `mugicrew checkup close <checkup> --reason "<reason>"`  
   Close a Checkup and lift its target's fence.
+
+- `mugicrew history undo <checkpoint-id> --evidence <text> [--title <text>]`  
+  File a Rollback of a landed Checkpoint, under the History tab's refusal rules: no land on mainline, a Chart land, a Spec anchor, a revert, a Rollback already pending, or a land already rolled back or fixed forward. `--evidence` is required and is the whole guard (no `--yes`); `--title` defaults to `Roll back <checkpoint title>`. It prints `filed Rollback <id> of <checkpoint>` and never moves mainline: that happens later, when the Rollback runs. A crewmate session is refused. TUI: `u` on the History tab.
 
 - `mugicrew duplicate <dup> <original>`  
   Close a duplicate as `duplicate: <original>`, keeping the supersedes lineage.
@@ -130,6 +162,16 @@ Hold work on Jira tickets and GitLab merge requests, and back the graph up.
 
 - `mugicrew history bound`  
   Bounding: push to the backup remote, then bring the backup relay, the sync relay (when a sync remote is set) and the live store back within the History window (the live-store swap stops the bd server briefly and rolls back on any failure).
+
+## Reporting upstream
+
+Look for an existing mugicrew issue before reporting one.
+
+- `mugicrew report search <terms>`  
+  List the jayulabs/mugicrew issues, open and closed, that match the terms, each with its state and URL. Needs no GitHub login and no Workspace.
+
+- `mugicrew report file <draft.md> [--allow <rule>]`  
+  Read a draft (`kind: bug|feature`, `title:`, then one `## <field id>` section per form field), scan it for secrets, and open GitHub's issue form prefilled with it; you read it and press Submit. A scan hit blocks the URL until you edit the draft or pass `--allow <rule>` for that rule. A URL over the length cap is refused with the number of characters to cut. With no browser the URL is printed. Writes nothing to your Bead Graph.
 
 ## Run by agents
 

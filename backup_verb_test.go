@@ -47,7 +47,14 @@ type backupWorld struct {
 	liveShallow bool
 	// verdict is the location record's answer; nil reads as Owned.
 	verdict *location.Verdict
+	// destEmpty makes the destination's main read as Dolt's empty starting commit (hash
+	// emptyHead); otherwise a main the branch listing shows holds real history.
+	destEmpty bool
+	// noSync makes the graph's sync remote read as absent.
+	noSync bool
 }
+
+const emptyHead = "c25i2k0hbsg575r6um7hcqooc7la90dq"
 
 type doltCall struct {
 	dir  string
@@ -128,6 +135,12 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 				return "", err
 			}
 		}
+		if strings.HasPrefix(line, "sql -r csv -q select dolt_hashof_db(") {
+			if w.destEmpty {
+				return "root,head,parents\n" + backup.EmptyRootHash + "," + emptyHead + ",\"\"\n", nil
+			}
+			return "root,head,parents\nsomeroot,somehead,parenthash\n", nil
+		}
 		return w.doltOut[line], nil
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&w.events, nil)))
@@ -146,6 +159,8 @@ func (w *backupWorld) run(t *testing.T, holdLock bool, env map[string]string) (i
 			return "url\nfile://" + store + "\n", nil
 		case strings.Contains(q, "dolt_remote_branches"):
 			return "count(*)\n1\n", nil
+		case w.noSync && strings.Contains(q, "dolt_remotes") && strings.Contains(q, "'"+backup.SyncRemoteName+"'"):
+			return "url\n", nil
 		case strings.Contains(q, "dolt_remotes"):
 			if w.remoteErr != nil {
 				return "", w.remoteErr
@@ -245,9 +260,24 @@ func TestBackupPushVerb(t *testing.T) {
 	}
 }
 
+const oldestRead = "sql -r csv -q select min(date) from dolt_log('main')"
+const wholeRead = "sql -r csv -q select count(*) from dolt_log('main', '--parents') where parents = ''"
+
 // relayRun runs the verb for a graph with unpushed commits and returns the world.
 func relayRun(t *testing.T, w backupWorld, env map[string]string) (*backupWorld, int, string) {
 	t.Helper()
+	if w.liveShallow && w.doltOut == nil {
+		w.doltOut = map[string]string{}
+	}
+	if w.liveShallow && w.doltOut[oldestRead] == "" {
+		w.doltOut[oldestRead] = "min(date)\n2026-11-01 00:00:00\n"
+	}
+	orig := backup.LiveBoundary
+	backup.LiveBoundary = func(string) ([]string, error) { return nil, nil } // the stubbed server has no dolt_log to read
+	t.Cleanup(func() { backup.LiveBoundary = orig })
+	if w.liveShallow && w.doltOut[wholeRead] == "" { // a --seed-from clone is a whole copy unless a test says otherwise
+		w.doltOut[wholeRead] = "count(*)\n1\n"
+	}
 	w.remote, w.unpushed = "https://bob@host/db", "2,2026-10-28 01:00:00"
 	rc, out, _ := w.run(t, false, env)
 	return &w, rc, out
@@ -465,10 +495,10 @@ func TestBackupUsageNamesForce(t *testing.T) {
 	}
 }
 
-func TestBackupForceRefusesDestinationWithMain(t *testing.T) {
+func TestBackupForceRefusesDestinationWhoseMainHoldsMore(t *testing.T) {
 	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, doltOut: map[string]string{
 		"branch -r": "  remotes/backup/main\n  remotes/origin/main\n"}}, nil)
-	if rc != 1 || !strings.Contains(out, "has main") || !strings.Contains(out, "tamper evidence") {
+	if rc != 1 || !strings.Contains(out, "empty starting commit") || !strings.Contains(out, "tamper evidence") {
 		t.Errorf("rc %d: %s", rc, out)
 	}
 	for _, l := range lines(w) {
@@ -483,7 +513,7 @@ func TestBackupForceRefusesDestinationWithMain(t *testing.T) {
 
 func TestBackupForceSeedsDestinationWithoutMain(t *testing.T) {
 	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, doltOut: map[string]string{
-		"branch -r": "  remotes/origin/main\n"}}, nil)
+		"branch -r": "  remotes/origin/main\n  remotes/backup/other\n"}}, nil)
 	if rc != 0 {
 		t.Fatalf("rc %d: %s", rc, out)
 	}
@@ -493,6 +523,36 @@ func TestBackupForceSeedsDestinationWithoutMain(t *testing.T) {
 	}
 	if !forced {
 		t.Error("seed not pushed")
+	}
+	if strings.Contains(out, emptyHead) || strings.Contains(out, "empty starting commit") {
+		t.Errorf("a hash line printed though nothing was overwritten: %s", out)
+	}
+}
+
+func TestBackupForceSeedsOverEmptyStartingCommitAndPrintsItsHash(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, destEmpty: true, doltOut: map[string]string{
+		"branch -r": "  remotes/backup/main\n  remotes/origin/main\n"}}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	var forced bool
+	for _, l := range lines(w) {
+		forced = forced || strings.HasPrefix(l, "push --force")
+	}
+	if !forced {
+		t.Error("seed not pushed")
+	}
+	if strings.Count(out, emptyHead) != 1 || strings.Count(strings.TrimSpace(out), "\n") != 0 {
+		t.Errorf("want one stdout line naming %s: %q", emptyHead, out)
+	}
+}
+
+func TestBackupFailedSeedPrintsNoHash(t *testing.T) {
+	_, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, destEmpty: true,
+		doltOut:  map[string]string{"branch -r": "  remotes/backup/main\n"},
+		doltFail: map[string]error{"push --force": errors.New("denied")}}, nil)
+	if rc != 1 || strings.Contains(out, emptyHead) {
+		t.Errorf("rc %d: %s", rc, out)
 	}
 }
 
@@ -552,4 +612,220 @@ func TestNoRemoteAnswersBeforeTheRecordIsRead(t *testing.T) {
 	if rc != 1 || !strings.Contains(out, "install.md's Backup section") || strings.Contains(out, "refused") {
 		t.Errorf("rc %d out %q", rc, out)
 	}
+}
+
+// relayForced counts the server's pushes to the relay that carry --force.
+func relayForced(w *backupWorld) (forced, plain int) {
+	for _, q := range w.calls {
+		if !strings.Contains(q, "DOLT_PUSH") {
+			continue
+		}
+		if strings.Contains(q, "--force") {
+			forced++
+		} else {
+			plain++
+		}
+	}
+	return
+}
+
+func wholeSyncClones(w *backupWorld) (n int) {
+	for _, l := range lines(w) {
+		if strings.HasPrefix(l, "clone ") && !strings.Contains(l, "--depth") && strings.Contains(l, "https://bob@host/db") {
+			n++
+		}
+	}
+	return
+}
+
+// Only the first relay push after a sync-database seed is forced: a seed from the destination, a
+// whole live store, a run without --force and the loop's Sync never force it.
+func TestBackupRelayPushForcedOnlyAfterASyncDatabaseSeed(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		w          backupWorld
+		forced     int
+		syncClones int
+		refused    bool
+	}{
+		{"force over the empty starting commit", backupWorld{args: []string{"--force"}, liveShallow: true, destEmpty: true}, 1, 1, false},
+		{"force over no Dolt data", backupWorld{args: []string{"--force"}, liveShallow: true,
+			doltFail: map[string]error{"clone --depth": errors.New("contains no Dolt data")}}, 1, 1, false},
+		{"force over a destination holding history", backupWorld{args: []string{"--force"}, liveShallow: true,
+			doltOut: map[string]string{"branch -r": "  remotes/backup/main\n"}}, 0, 0, true},
+		{"force on a whole live store", backupWorld{args: []string{"--force"}}, 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, rc, out := relayRun(t, tc.w, nil)
+			if (rc != 0) != tc.refused {
+				t.Fatalf("rc %d: %s %v", rc, out, w.calls)
+			}
+			forced, plain := relayForced(w)
+			if forced != tc.forced || forced+plain != 1 {
+				t.Errorf("relay pushes: %d forced, %d plain; want %d forced of 1: %v", forced, plain, tc.forced, w.calls)
+			}
+			if got := wholeSyncClones(w); got != tc.syncClones {
+				t.Errorf("%d whole clones, want %d: %v", got, tc.syncClones, lines(w))
+			}
+		})
+	}
+}
+
+func TestBackupPushWithoutForceNeverSeedsFromTheSyncDatabase(t *testing.T) {
+	w, rc, _ := relayRun(t, backupWorld{liveShallow: true, destEmpty: true}, nil)
+	if forced, _ := relayForced(w); rc == 0 || forced != 0 || wholeSyncClones(w) != 0 {
+		t.Errorf("rc %d, %d forced, %d whole clones", rc, forced, wholeSyncClones(w))
+	}
+}
+
+func TestBackupLoopPathNeverForcesTheRelayPush(t *testing.T) {
+	w := backupWorld{remote: "https://bob@host/db", unpushed: "2,2026-10-28 01:00:00", liveShallow: true, destEmpty: true}
+	for _, run := range []func(string) error{
+		func(d string) error { _, err := backup.Sync(d, "loop"); return err },
+		func(d string) error {
+			lock, err := backup.TakeLock()
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			_, err = backup.SyncHolding(lock, d, "bounding")
+			return err
+		},
+	} {
+		w.args = nil
+		w.run(t, false, nil) // sets up the stubs; the verb's own run fails on the empty starting commit
+		w.calls, w.dolt = nil, nil
+		if err := run(os.Getenv("BEADS_DIR")); err == nil {
+			t.Error("a loop push seeded over the empty starting commit")
+		}
+		if forced, _ := relayForced(&w); forced != 0 || wholeSyncClones(&w) != 0 {
+			t.Errorf("%d forced relay pushes, %d whole clones", forced, wholeSyncClones(&w))
+		}
+	}
+}
+
+// The sync-database clone carries the backup.env password in that child's environment only,
+// and a refusal's error is scrubbed of it.
+func TestBackupSyncDatabaseCloneKeepsItsPasswordInTheChildEnvironment(t *testing.T) {
+	_, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, liveShallow: true, destEmpty: true,
+		envFile:  "DOLT_REMOTE_USER=bob\nDOLT_REMOTE_PASSWORD=hunter2\n",
+		doltFail: map[string]error{"clone --user bob https://": errors.New("denied with hunter2")}}, nil)
+	if rc != 1 || strings.Contains(out, "hunter2") || !strings.Contains(out, "denied with ***") {
+		t.Errorf("rc %d: %s", rc, out)
+	}
+}
+
+func TestBackupSyncDatabaseCloneUsesTheBackupUser(t *testing.T) {
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force"}, liveShallow: true, destEmpty: true,
+		envFile: "DOLT_REMOTE_USER=bob\nDOLT_REMOTE_PASSWORD=hunter2\n"}, nil)
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	found := false
+	for _, d := range w.dolt {
+		if strings.HasPrefix(d.args, "clone --user bob ") && !strings.Contains(d.args, "--depth") {
+			found = true
+			if !strings.Contains(strings.Join(d.env, "\n"), "hunter2") || strings.Contains(d.args, "hunter2") {
+				t.Errorf("password not confined to the child's environment: %q %v", d.args, d.env)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no whole sync clone as bob: %v", lines(w))
+	}
+}
+
+func seedFromClones(w *backupWorld, src string) (n int) {
+	for _, l := range lines(w) {
+		if strings.HasPrefix(l, "clone ") && !strings.Contains(l, "--depth") && strings.Contains(l, src) {
+			n++
+		}
+	}
+	return
+}
+
+func TestBackupSeedFromNeedsForceAndRunsNothing(t *testing.T) {
+	for _, argv := range [][]string{
+		{"push", "--seed-from", "file:///src"},
+		{"push", "--seed-from"},
+		{"push", "--force", "--seed-from"},
+		{"push", "--force", "--seed-from", ""},
+		{"push", "--force", "--seed-from", "a", "--seed-from", "b"},
+		{"push", "--force", "--force"},
+		{"push", "--force", "--seed-from", "a", "x"},
+	} {
+		w := backupWorld{args: argv[1:], remote: "https://bob@host/db"}
+		rc, out, _ := w.run(t, false, nil)
+		if rc != 1 || !strings.Contains(out, "usage: mugicrew backup push [--force [--seed-from <url>]]") || len(w.calls) != 0 || len(w.dolt) != 0 {
+			t.Errorf("%v: rc %d out %q calls %v %v", argv, rc, out, w.calls, lines(&w))
+		}
+		if argv[1] == "--seed-from" && len(argv) == 3 && !strings.Contains(out, "--seed-from needs --force") {
+			t.Errorf("%v: usage does not say --force is needed: %q", argv, out)
+		}
+	}
+}
+
+func TestBackupSeedFromParsesInEitherOrder(t *testing.T) {
+	for _, args := range [][]string{
+		{"--force", "--seed-from", "https://alice:pw@host/old"},
+		{"--seed-from", "https://alice:pw@host/old", "--force"},
+	} {
+		w, rc, out := relayRun(t, backupWorld{args: args, liveShallow: true, noSync: true, destEmpty: true}, nil)
+		if rc != 0 {
+			t.Fatalf("%v: rc %d: %s", args, rc, out)
+		}
+		want := "backup: seeded from https://***@host/old\n"
+		if out != want {
+			t.Errorf("%v: printed %q, want %q", args, out, want)
+		}
+		if strings.Contains(out, "pw") || strings.Contains(out, "alice") {
+			t.Errorf("credential printed: %q", out)
+		}
+		if forced, plain := relayForced(w); forced != 1 || plain != 0 {
+			t.Errorf("relay pushes: %d forced, %d plain", forced, plain)
+		}
+	}
+}
+
+func TestBackupSeedFromWithNoDestinationDataPrintsTheSourceOnly(t *testing.T) {
+	_, rc, out := relayRun(t, backupWorld{args: []string{"--force", "--seed-from", "file:///old"}, liveShallow: true, noSync: true,
+		doltFail: map[string]error{"clone --depth": errors.New("contains no Dolt data")}}, nil)
+	if rc != 0 || out != "backup: seeded from file:///old\n" {
+		t.Errorf("rc %d out %q", rc, out)
+	}
+}
+
+// The source clone and the destination's Dolt children carry the password; the server's relay
+// push never does, and the password is scrubbed from a clone error.
+func TestBackupSeedFromPasswordReachesOnlyDoltChildren(t *testing.T) {
+	env := "DOLT_REMOTE_USER=bob\nDOLT_REMOTE_PASSWORD=hunter2\n"
+	w, rc, out := relayRun(t, backupWorld{args: []string{"--force", "--seed-from", "https://bob:hunter2@host/old"},
+		liveShallow: true, noSync: true, destEmpty: true, envFile: env}, nil)
+	if rc != 0 || strings.Contains(out, "hunter2") {
+		t.Fatalf("rc %d: %s", rc, out)
+	}
+	if seedFromClones(w, "https://bob:hunter2@host/old") != 1 {
+		t.Errorf("want one whole clone of the source: %v", lines(w))
+	}
+	for _, d := range w.dolt {
+		if strings.Contains(d.args, "hunter2") && !strings.HasPrefix(d.args, "clone ") {
+			t.Errorf("password in args %q", d.args)
+		}
+	}
+	for _, q := range w.calls {
+		if strings.Contains(q, "hunter2") {
+			t.Errorf("password reached the server: %q", q)
+		}
+	}
+	_, rc, out = relayRun(t, backupWorld{args: []string{"--force", "--seed-from", "https://host/old"}, liveShallow: true, noSync: true, destEmpty: true,
+		envFile: env, doltFail: map[string]error{"clone --user bob https://host/old": errors.New("denied with hunter2 at https://bob:hunter2@host/old")}}, nil)
+	if rc != 1 || strings.Contains(out, "hunter2") || !strings.Contains(out, "seed the relay store from https://host/old") || strings.Contains(out, "bob:") {
+		t.Errorf("rc %d: %s", rc, out)
+	}
+}
+
+// Sync, SyncHolding and the loop have no way to name a source.
+func TestBackupSyncPathsCannotSeedFromASource(t *testing.T) {
+	var _ func(string, string) (backup.Outcome, error) = backup.Sync
+	var _ func(*os.File, string, string) (backup.Outcome, error) = backup.SyncHolding
 }

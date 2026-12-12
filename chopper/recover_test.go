@@ -36,23 +36,24 @@ func hitl() bd.Bead {
 // lock and a probe taken once the bead is fenced paused:recovering say so, which keeps ADR 0127's
 // check → fence → re-check order proven (ADR 0463 item 1). The bd writes are read off the fake.
 type world struct {
-	bead   bd.Bead // seeded; a claimed (in_progress) bead is held by the test actor
-	g      *bdtest.Fake
-	tree   string
-	files  int
-	rebase bool // the tree is stopped mid-rebase, its HEAD detached
-	after  int  // the files the tree holds once its rebase is aborted
-	drafts []string
-	probe  func(n int) []int // the n-th probe's pids, n from 1
-	cwd    []int
-	cwdErr error            // the cwd scan fails
-	sess   session.Info     // the bead's session; zero is gone
-	fail   map[string]error // a seam's name → its error: an abort rebase or drop, by the logged call
-	bare   bool             // a shell with no graph dir: stub leaves BEADS_DIR unset
-	calls  []string
-	probes int
-	excl   []int  // the exclude set the cwd scan was handed
-	loop   string // the loop lock's state; "" reads off
+	bead               bd.Bead // seeded; a claimed (in_progress) bead is held by the test actor
+	g                  *bdtest.Fake
+	tree               string
+	files              int
+	rebase             bool // the tree is stopped mid-rebase, its HEAD detached
+	after              int  // the files the tree holds once its rebase is aborted
+	drafts             []string
+	probe              func(n int) []int // the n-th probe's pids, n from 1
+	cwd                []int
+	cwdErr             error            // the cwd scan fails
+	sess               session.Info     // the bead's session; zero is gone
+	fail               map[string]error // a seam's name → its error: an abort rebase or drop, by the logged call
+	bare               bool             // a shell with no graph dir: stub leaves BEADS_DIR unset
+	calls              []string
+	probes             int
+	excl               []int  // the exclude set the cwd scan was handed
+	loop               string // the loop lock's state; "" reads off
+	branch, integrated bool   // effort/<id> exists; its tip equals its cut ref
 }
 
 // set points seam p at v until the test ends.
@@ -130,6 +131,11 @@ func stub(t *testing.T, w *world) {
 			return git.Holder{}, "", nil
 		}
 		return git.Holder{Path: w.tree, Rebasing: w.rebase}, "", nil
+	})
+	set(t, &effortRefs, func() (*git.EffortSet, error) {
+		es := git.NewEffortSet()
+		es.Branches[w.bead.ID], es.Integrated[w.bead.ID] = w.branch, w.integrated
+		return es, nil
 	})
 	set(t, &abortRebase, func(p string) error {
 		return write("abort rebase "+p, func() { w.rebase, w.files = false, w.after })
@@ -964,5 +970,63 @@ func TestRecoverForeignAssigneeNothingToRecover(t *testing.T) {
 	}
 	if _, v, err := Assess("mc-a", Opts{}); err != nil || v != "" {
 		t.Errorf("Assess = %q, %v, want nothing", v, err)
+	}
+}
+
+// A closed bead whose effort branch still holds unintegrated work names it, with
+// HeldHint's ways out, in the report and the inventory; recover deletes nothing, and
+// a re-run says the same. An integrated or absent branch is not reported.
+func TestRecoverNamesAHeldEffortBranch(t *testing.T) {
+	cases := []struct {
+		name               string
+		branch, integrated bool
+		held               bool
+	}{
+		{"held", true, false, true},
+		{"integrated", true, true, false},
+		{"absent", false, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			eventlogtest.Capture(t)
+			w := &world{bead: bd.Bead{ID: "mc-a", Kind: contract.KindCritique, Parent: "mc-cp", Status: "closed"}, branch: c.branch, integrated: c.integrated}
+			stub(t, w)
+			inv, _, err := Assess("mc-a", Opts{})
+			if err != nil || inv.HeldBranch != c.held {
+				t.Fatalf("Assess inventory HeldBranch = %v, %v; want %v", inv.HeldBranch, err, c.held)
+			}
+			if got := strings.Contains(Leftovers(inv, false), "effort/mc-a"); got != c.held {
+				t.Errorf("Leftovers names the branch = %v, want %v", got, c.held)
+			}
+			for range 2 { // a repeat run still deletes nothing
+				r, err := Recover("mc-a", Opts{})
+				if err != nil || r.Verdict != "" {
+					t.Fatalf("Recover = %+v, %v; want nothing to recover", r, err)
+				}
+				want := ""
+				if c.held {
+					want = bd.HeldHint([]bd.Bead{w.bead})
+				}
+				if r.Held != want {
+					t.Errorf("Held = %q, want %q", r.Held, want)
+				}
+				if len(w.writes()) != 0 {
+					t.Errorf("writes = %q, want none", w.writes())
+				}
+			}
+		})
+	}
+}
+
+// The held branch is display only: a failed read of the effort refs leaves it unreported
+// instead of refusing a closed bead's recover.
+func TestRecoverSurvivesAnUnreadableEffortRefSet(t *testing.T) {
+	eventlogtest.Capture(t)
+	w := &world{bead: bd.Bead{ID: "mc-a", Kind: contract.KindCritique, Parent: "mc-cp", Status: "closed"}, branch: true}
+	stub(t, w)
+	set(t, &effortRefs, func() (*git.EffortSet, error) { return nil, errors.New("for-each-ref failed") })
+	inv, _, err := Assess("mc-a", Opts{})
+	if err != nil || inv.HeldBranch {
+		t.Fatalf("Assess = HeldBranch %v, %v; want unreported and no error", inv.HeldBranch, err)
 	}
 }

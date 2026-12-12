@@ -1,0 +1,29 @@
+  This is the first Approval on this Checkpoint.
+
+  ---
+
+  You can ask me about any file in the change, ask for edits to the
+  packet, or tell me what's wrong if something needs rework. Approving
+  is what lands this Checkpoint; until you approve, the Approval stays
+  open and nothing ships.
+
+  Do you approve the Checkpoint "Go Bubble Tea to-do app saving to
+  versioned JSON in the XDG data dir" for landing?
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCooked for 52s · done 3:26 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mI approve.[39m
+
+[38;2;153;153;153m[49m●[39m Writing packet to Approval and close it approved
+[38;2;153;153;153m  ⎿  $ bd update todo-3bg.10 --body-file /tmp/claude-1000/s/40087938692
+[39m     [38;2;153;153;153m0/scratchpad/mugicrew-todo-3bg.10/packet.md && bd close [39m
+     [38;2;153;153;153mtodo-3bg.10 --reason=approved && bd show todo-3bg.10 | head -12[39m
+
+[38;2;215;119;87m·[39m [38;2;223;134;102mTopsy-turvying…[38;2;215;119;87m [38;2;153;153;153m(2s · ↓[39m [38;2;153;153;153m164 tokens)[39m
+
+
+[38;2;136;136;136m───────────────────────────────────────────────────────── todo-3bg.10 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────
+[39m  [36mtodo[38;2;153;153;153m [1m[34mgit:([31mmain[34m)
+

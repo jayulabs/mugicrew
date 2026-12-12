@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -266,7 +267,7 @@ func TestRunSignalsIgnoreSIGHUP(t *testing.T) {
 }
 
 func TestRunIsHiddenFromUsage(t *testing.T) {
-	if strings.Contains(usage, "\n  mugicrew run") || strings.Contains(usage, "--lock-fd=") && strings.Contains(usage, "mugicrew run") {
+	if regexp.MustCompile(`(?m)^  mugicrew run( |$)`).MatchString(usage) || strings.Contains(usage, "--lock-fd=") && strings.Contains(usage, "mugicrew run") {
 		t.Error("usage lists the hidden run verb")
 	}
 }

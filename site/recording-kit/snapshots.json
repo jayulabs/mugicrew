@@ -1,0 +1,462 @@
+{
+  "stages": [
+    "empty",
+    "signal",
+    "charted",
+    "surveyed",
+    "researching",
+    "grilling-turn",
+    "grilling-closed",
+    "approval",
+    "landed",
+    "spec-cut",
+    "in-build",
+    "review-due",
+    "in-review",
+    "fixing",
+    "round-2",
+    "awaiting-approval",
+    "approved",
+    "landing",
+    "cp-landed",
+    "due-dates",
+    "initiative",
+    "drained",
+    "jira-latch",
+    "gitlab-mr"
+  ],
+  "figures": [
+    {
+      "name": "doctor",
+      "stage": "empty",
+      "run": "mugicrew doctor",
+      "file": "doctor.ansi"
+    },
+    {
+      "name": "ideate-empty",
+      "stage": "empty",
+      "keys": [],
+      "file": "ideate-empty.ansi"
+    },
+    {
+      "name": "new-menu",
+      "stage": "empty",
+      "keys": [
+        "n"
+      ],
+      "file": "new-menu.ansi"
+    },
+    {
+      "name": "new-signal-form",
+      "stage": "empty",
+      "file": "new-signal-form.ansi",
+      "keys": [
+        "n",
+        "s",
+        "type:A terminal to-do list that keeps my to-dos between runs",
+        "Tab",
+        "Tab",
+        "type:I want a small terminal app, written in Go with Bubble Tea, for keeping a to-do list. I can add a to-do, tick it done, and delete it, and the list is still there the next time I start the app. I haven't decided how the to-dos should be saved or where the file should live. I don't know whether Bubble Tea's ready-made list component fits this or whether I should draw the list myself. And I'm unsure how the screen should be laid out: where the input goes, and how done items look. The repo is empty apart from go.mod."
+      ]
+    },
+    {
+      "name": "ideate-signal",
+      "stage": "signal",
+      "keys": [],
+      "file": "ideate-signal.ansi"
+    },
+    {
+      "name": "graph-charted",
+      "stage": "charted",
+      "keys": [
+        "4",
+        "s",
+        "k",
+        "Enter",
+        "wait:2000"
+      ],
+      "file": "graph-charted.ansi"
+    },
+    {
+      "name": "defog-drawer",
+      "stage": "charted",
+      "keys": [
+        "2",
+        "j",
+        "j",
+        "j",
+        "j",
+        "d"
+      ],
+      "file": "defog-drawer.ansi"
+    },
+    {
+      "name": "defog-surveyed",
+      "stage": "surveyed",
+      "keys": [
+        "2"
+      ],
+      "file": "defog-surveyed.ansi"
+    },
+    {
+      "name": "loop-off",
+      "stage": "surveyed",
+      "keys": [
+        "o"
+      ],
+      "file": "loop-off.ansi"
+    },
+    {
+      "name": "defog-research-live",
+      "stage": "researching",
+      "keys": [
+        "2"
+      ],
+      "file": "defog-research-live.ansi"
+    },
+    {
+      "name": "grilling-actionable",
+      "stage": "researching",
+      "keys": [
+        "2",
+        "j"
+      ],
+      "file": "grilling-actionable.ansi",
+      "stepper": "grilling-row",
+      "step": 1,
+      "label": "Actionable",
+      "caption": "While the Grilling waits to be started, it sits under Actionable."
+    },
+    {
+      "name": "grilling-your-turn",
+      "stage": "grilling-turn",
+      "keys": [
+        "2",
+        "j"
+      ],
+      "file": "grilling-your-turn.ansi",
+      "stepper": "grilling-row",
+      "step": 2,
+      "label": "Your turn",
+      "caption": "With the session open and waiting on you, the row stays under Actionable and reads your turn."
+    },
+    {
+      "name": "grilling-closed",
+      "stage": "grilling-closed",
+      "keys": [
+        "2"
+      ],
+      "file": "grilling-closed.ansi",
+      "stepper": "grilling-row",
+      "step": 3,
+      "label": "Closed",
+      "caption": "When the bead closes, the row leaves. It never moved under Live."
+    },
+    {
+      "name": "defog-approval",
+      "stage": "approval",
+      "keys": [
+        "2"
+      ],
+      "file": "defog-approval.ansi"
+    },
+    {
+      "name": "history-chart-land",
+      "stage": "landed",
+      "keys": [
+        "6"
+      ],
+      "file": "history-chart-land.ansi"
+    },
+    {
+      "name": "exec-in-build",
+      "stage": "in-build",
+      "keys": [
+        "3",
+        "g",
+        "b",
+        "Space",
+        "j",
+        "Space"
+      ],
+      "file": "exec-in-build.ansi"
+    },
+    {
+      "name": "exec-fixing",
+      "stage": "fixing",
+      "keys": [
+        "3",
+        "g",
+        "b",
+        "Space",
+        "j",
+        "Space"
+      ],
+      "file": "exec-fixing.ansi"
+    },
+    {
+      "name": "exec-awaiting-approval-view",
+      "stage": "awaiting-approval",
+      "keys": [
+        "3"
+      ],
+      "file": "exec-awaiting-approval-view.ansi"
+    },
+    {
+      "name": "exec-landing",
+      "stage": "landing",
+      "keys": [
+        "3"
+      ],
+      "file": "exec-landing.ansi",
+      "callouts": [
+        {
+          "row": 4,
+          "label": "Actionable"
+        },
+        {
+          "row": 7,
+          "label": "Live"
+        },
+        {
+          "row": 10,
+          "label": "Specs"
+        },
+        {
+          "row": 13,
+          "label": "Checkpoints"
+        },
+        {
+          "row": 16,
+          "label": "Initiatives"
+        },
+        {
+          "row": 19,
+          "label": "No Initiative"
+        }
+      ]
+    },
+    {
+      "name": "exec-landing-drawer",
+      "stage": "landing",
+      "keys": [
+        "3",
+        "g",
+        "b",
+        "Space",
+        "j",
+        "d"
+      ],
+      "file": "exec-landing-drawer.ansi"
+    },
+    {
+      "name": "history-cp-land",
+      "stage": "cp-landed",
+      "keys": [
+        "6"
+      ],
+      "file": "history-cp-land.ansi"
+    },
+    {
+      "name": "word-spec-cut",
+      "stage": "spec-cut",
+      "keys": [
+        "3"
+      ],
+      "file": "word-spec-cut.ansi",
+      "stepper": "checkpoint-word",
+      "step": 1,
+      "label": "cut",
+      "caption": "Zoro cut the branch: the Checkpoint reads `cut`, with no Builds yet."
+    },
+    {
+      "name": "word-in-build",
+      "stage": "in-build",
+      "keys": [
+        "3"
+      ],
+      "file": "word-in-build.ansi",
+      "stepper": "checkpoint-word",
+      "step": 2,
+      "label": "in build",
+      "caption": "Franky is working the Builds: `in build`."
+    },
+    {
+      "name": "word-review-due",
+      "stage": "review-due",
+      "keys": [
+        "3"
+      ],
+      "file": "word-review-due.ansi",
+      "stepper": "checkpoint-word",
+      "step": 3,
+      "label": "review due",
+      "caption": "Every Build is in and Usopp is next: `review due`."
+    },
+    {
+      "name": "word-in-review",
+      "stage": "in-review",
+      "keys": [
+        "3"
+      ],
+      "file": "word-in-review.ansi",
+      "stepper": "checkpoint-word",
+      "step": 4,
+      "label": "in review",
+      "caption": "Usopp is reviewing: `in review`."
+    },
+    {
+      "name": "word-fixing",
+      "stage": "fixing",
+      "keys": [
+        "3"
+      ],
+      "file": "word-fixing.ansi",
+      "stepper": "checkpoint-word",
+      "step": 5,
+      "label": "fixing",
+      "caption": "A Critique is open: `fixing`. Your run may have skipped this."
+    },
+    {
+      "name": "word-round-2",
+      "stage": "round-2",
+      "keys": [
+        "3"
+      ],
+      "file": "word-round-2.ansi",
+      "stepper": "checkpoint-word",
+      "step": 6,
+      "label": "in review · round 2",
+      "caption": "Usopp reviews the fixed branch: `in review · round 2`."
+    },
+    {
+      "name": "word-awaiting-approval",
+      "stage": "awaiting-approval",
+      "keys": [
+        "3"
+      ],
+      "file": "word-awaiting-approval.ansi",
+      "stepper": "checkpoint-word",
+      "step": 7,
+      "label": "awaiting approval",
+      "caption": "A clean pass: `awaiting approval`. Your turn."
+    },
+    {
+      "name": "word-approved",
+      "stage": "approved",
+      "keys": [
+        "3"
+      ],
+      "file": "word-approved.ansi",
+      "stepper": "checkpoint-word",
+      "step": 8,
+      "label": "approved",
+      "caption": "You approved; the Landing is next: `approved`."
+    },
+    {
+      "name": "word-landing",
+      "stage": "landing",
+      "keys": [
+        "3"
+      ],
+      "file": "word-landing.ansi",
+      "stepper": "checkpoint-word",
+      "step": 9,
+      "label": "landing",
+      "caption": "Jinbe is landing it: `landing`."
+    },
+    {
+      "name": "word-cp-landed",
+      "stage": "cp-landed",
+      "keys": [
+        "3",
+        "j",
+        "j",
+        "j",
+        "j",
+        "Space"
+      ],
+      "file": "word-cp-landed.ansi",
+      "stepper": "checkpoint-word",
+      "step": 10,
+      "label": "landed",
+      "caption": "It is on main: `landed`, and the row moves into Landed in last 24h."
+    },
+    {
+      "name": "new-menu-retro",
+      "stage": "cp-landed",
+      "keys": [
+        "4",
+        "s",
+        "k",
+        "Enter",
+        "wait:3000",
+        "j",
+        "j",
+        "n"
+      ],
+      "file": "new-menu-retro.ansi"
+    },
+    {
+      "name": "ideate-due-dates",
+      "stage": "due-dates",
+      "keys": [],
+      "file": "ideate-due-dates.ansi"
+    },
+    {
+      "name": "initiatives-open",
+      "stage": "initiative",
+      "keys": [
+        "5"
+      ],
+      "file": "initiatives-open.ansi"
+    },
+    {
+      "name": "ideate-drained",
+      "stage": "drained",
+      "keys": [],
+      "file": "ideate-drained.ansi"
+    },
+    {
+      "name": "new-menu-jira",
+      "stage": "jira-latch",
+      "keys": [
+        "n"
+      ],
+      "file": "new-menu-jira.ansi"
+    },
+    {
+      "name": "new-jira-dialog",
+      "stage": "jira-latch",
+      "keys": [
+        "n",
+        "j"
+      ],
+      "file": "new-jira-dialog.ansi"
+    },
+    {
+      "name": "latch-blocked",
+      "stage": "jira-latch",
+      "keys": [
+        "1",
+        "j",
+        "j",
+        "j",
+        "j",
+        "Space",
+        "j",
+        "d"
+      ],
+      "file": "latch-blocked.ansi"
+    },
+    {
+      "name": "exec-merge-requests",
+      "stage": "gitlab-mr",
+      "keys": [
+        "3"
+      ],
+      "file": "exec-merge-requests.ansi"
+    }
+  ],
+  "measures": []
+}

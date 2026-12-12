@@ -1,0 +1,29 @@
+
+  ➡️ (a) start empty silently, and write nothing until the first change.
+
+  ---
+
+  ❓ [1mQ7: Unreadable or corrupt file at startup.[0m The file exists but can't be read, isn't valid JSON, or has a [38;2;177;185;249mversion[39m
+  newer than the app knows. What happens?
+  - (a) Print an error naming the path and the problem to stderr, exit non-zero, and leave the file untouched. You fix
+    it or move it aside yourself.
+  - (b) Rename it aside (e.g. [38;2;177;185;249mtodos.json.corrupt-<timestamp>[39m), start empty, and show a warning.
+  - (c) Start empty and overwrite it on the next save. This silently loses data.
+
+  ➡️ (a) refuse and exit untouched. The app never destroys data it doesn't understand.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mChurned[39m [38;2;153;153;153mfor[39m [38;2;153;153;153m20s[39m [38;2;153;153;153m·[39m [38;2;153;153;153mdone[39m [38;2;153;153;153m3:02[39m [38;2;153;153;153mAM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mOne todos.json in the user data dir.[39m
+[49m
+[38;2;255;255;255m●[39m
+
+[38;2;215;119;87m✻[39m [38;2;215;119;87mRecombobul[38;2;235;159;127mati[38;2;215;119;87mng…[39m [38;2;153;153;153m(3s · ↓[39m [38;2;153;153;153m185 tokens · thought for 3s)[39m
+
+     [38;2;177;185;249m/config[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

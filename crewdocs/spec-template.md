@@ -1,4 +1,4 @@
-<!-- hand-kept · summarises ADR 0035 (a fast-laned Spec takes the standard template), ADR 0088 (one Spec template), ADR 0113 (a Spec's Errands section), ADR 0499 (an Errand ordered after: build) -->
+<!-- hand-kept · summarises ADR 0035 (a fast-laned Spec takes the standard template), ADR 0088 (one Spec template), ADR 0113 (a Spec's Errands section), ADR 0499 (an Errand ordered after: build), ADR 0507 (an Errand ordered before: build) -->
 
 # The Spec template
 
@@ -73,8 +73,20 @@ for this Spec's Checkpoint to land), `before: land` (the land waits for the
 Errand), `after: <Errand title>` (another Errand in this section) or
 `after: build <work>` (the Errand needs the work of one of this Spec's
 Build-sliceable Implementation Decisions, named by heading or clear gist; it may
-repeat, and slicing makes each Build delivering that work block the Errand). The
+repeat, and slicing makes each Build delivering that work block the Errand) or
+`before: build <work>` (the named work needs the Errand's step: slicing lays each
+Build delivering it blocked by the Errand; it may repeat, and implies `before: land`,
+so the Errand also holds the land). Slicing fails loudly on a `before: build` line that
+resolves to no Build, and on a cycle: the Errand (or an Errand it follows) is
+`after: land`, or waits for `after: build X` while gating a Build that is, or comes
+before, a Build of X. The
 ordering lines become blocks edges; the Errand's own body never carries them.
+
+An entry may also carry `on: checkpoint`, beside any mix of ordering lines or none: it
+binds the Errand to the Checkpoint this Spec is sliced into, so its guide runs in a
+tree of that Checkpoint's branch. It takes no id (it always means this Spec's own
+Checkpoint) and is no edge; slicing turns it into a `checkpoint:<id>` label, and the
+Errand's own body never carries it.
 
 An entry may instead adopt an existing open Errand by id, so a corrected Spec holds
 an Errand rather than filing a duplicate:
@@ -84,6 +96,6 @@ an Errand rather than filing a duplicate:
 errand: <id>
 before: land
 
-An adopted entry has an `errand: <id>` line, its ordering lines (`after: build <work>` included) and no Steps body.
+An adopted entry has an `errand: <id>` line, its ordering lines (`after: build <work>` and `before: build <work>` included; the latter implies `before: land`), an optional `on: checkpoint` and no Steps body.
 Slicing files nothing for it and only adds its missing ordering edges; the Errand
 keeps its own body and origin.

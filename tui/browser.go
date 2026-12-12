@@ -1,57 +1,20 @@
 package tui
 
 import (
-	"os"
-	"os/exec"
-	"runtime"
-	"strings"
-	"syscall"
-
 	tea "github.com/charmbracelet/bubbletea"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/browser"
 	"jayulabs.org/mugicrew/git"
 )
 
 var keyOpenMR = verbKey("w", "open MR")
 
-// browserCmds are the launch candidates for url, tried in order: each $BROWSER entry run
-// through sh like explorerCmd (url as $1, never parsed by the shell), else xdg-open on a
-// linux with a display, else open on darwin. A var so tests assert argv without running it.
-var browserCmds = func(url string) []*exec.Cmd {
-	var out []*exec.Cmd
-	if env := os.Getenv("BROWSER"); env != "" {
-		for _, e := range strings.Split(env, ":") {
-			if e = strings.TrimSpace(e); e == "" {
-				continue
-			}
-			if strings.Contains(e, "%s") {
-				e = strings.ReplaceAll(e, "%s", `"$1"`)
-			} else {
-				e += ` "$1"`
-			}
-			out = append(out, exec.Command("sh", "-c", e, "sh", url))
-		}
-		return out
-	}
-	switch runtime.GOOS {
-	case "linux":
-		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" { // as xdg-open's own has_display: no tab on a far screen over SSH
-			out = append(out, exec.Command("xdg-open", url))
-		}
-	case "darwin":
-		out = append(out, exec.Command("open", url))
-	}
-	return out
-}
+// browserCmds are the launch candidates for url (see browser.Cmds). A var so tests assert argv without running it.
+var browserCmds = browser.Cmds
 
-// runDetached runs c to completion without touching the terminal: stdio is /dev/null and
-// it leads its own session. Run, not Start, so no zombie is left and the exit status is
-// kept. A var so tests run nothing.
-var runDetached = func(c *exec.Cmd) error {
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return c.Run()
-}
+// runDetached runs c to completion without touching the terminal. A var so tests run nothing.
+var runDetached = browser.RunDetached
 
 // browserDoneMsg is a launch's outcome: err is nil when a candidate ran clean, else the
 // last failure (noBrowserErr when there was none).

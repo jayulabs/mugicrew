@@ -1,0 +1,29 @@
+  ---
+
+  ❓ [1mQ5 - Quitting with unsaved changes[0m: On [38;2;177;185;249mq[39m or [38;2;177;185;249mctrl+c[39m while the last save has failed, what happens?
+
+  ➡️ [1mTry[0m [1mone[0m [1mlast[0m [1msave,[0m [1mthen:[0m
+  - If it works, quit normally.
+  - If it fails, quit anyway and print the path and the error to stderr with a non-zero exit. Example: [38;2;177;185;249mtodo: could not [39m
+    [38;2;177;185;249msave[39m [38;2;177;185;249m~/.local/share/todo/todos.json:[39m [38;2;177;185;249mno[39m [38;2;177;185;249mspace[39m [38;2;177;185;249mleft[39m [38;2;177;185;249mon[39m [38;2;177;185;249mdevice;[39m [38;2;177;185;249mlast[39m [38;2;177;185;249mchanges[39m [38;2;177;185;249mlost[39m.
+
+  There is no confirmation prompt. [38;2;177;185;249mctrl+c[39m should always get you out, and stderr leaves a lasting record of what was
+  lost. This matches how startup failures are reported in ADR 0001.
+
+[38;2;153;153;153m✻[39m [38;2;153;153;153mCrunched for 9s · done 3:08 AM[39m
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mTake your recommended option for the rest.[39m
+
+[49m  [38;2;153;153;153mRead [1m1[0m[38;2;153;153;153m file [39m
+
+[38;2;153;153;153m●[39m [1mWrite[0m(]8;id=zz7x6s;file:///tmp/mugicrew-wt-526183905/wt/docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md\docs/adr/0003-failed-save-keeps-change-and-warns-until-next-save.md]8;;\)
+
+[38;2;153;153;153m [39m Running [1m1[0m shell command…
+
+[38;2;215;119;87m✶[39m [38;2;215;119;87mSketching… [38;2;153;153;153m(10s · ↓[39m [38;2;153;153;153m761 tokens)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.5 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.5[34m)[0m
+

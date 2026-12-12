@@ -20,7 +20,9 @@ import (
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/git"
+	"jayulabs.org/mugicrew/loop"
 	"jayulabs.org/mugicrew/registry"
+	"jayulabs.org/mugicrew/session"
 )
 
 // Row kinds.
@@ -295,7 +297,7 @@ func (g graphData) actionBands() (wait, dead, front, paused []eRow) {
 		for _, m := range open {
 			if (m.Kind == contract.KindSurgery && cp.Kind == contract.KindCheckpoint || m.Kind == contract.KindApproval && (isHITL(m) || bd.AwaitingUndraft(*m))) && !m.Container { // an AFK Approval is the loop's, not Actionable's (Spec D5), unless it awaits the human's un-draft
 				cand, rel = append(cand, m), append(rel, "member")
-			} else if cp.Kind == contract.KindCheckpoint && !m.Container && g.ownPausedReady(m) { // paused band only (Spec mc-llx8 FR 1-2, 9)
+			} else if cp.Kind == contract.KindCheckpoint && !m.Container && (g.ownPausedReady(m) || g.heldBehindMainline(m)) { // paused band only: own-paused (Spec mc-llx8 FR 1-2, 9) or held by the computed behind-mainline leg (Spec mc-gufqi.13 FR 1)
 				memberPaused = append(memberPaused, eRow{kind: eAct, key: "act:" + m.ID, b: m, cp: cp, rel: "member", depth: 1})
 			}
 		}
@@ -349,6 +351,18 @@ func (g graphData) actionBands() (wait, dead, front, paused []eRow) {
 	}
 	slices.SortStableFunc(paused, func(a, b eRow) int { return g.rowCmp(*a.b, *b.b) })
 	return
+}
+
+// heldBehindMainline is whether open non-container Build b joins Actionable's paused band as
+// held behind mainline: no own paused:* label (those join as own-paused), not blocked, no live,
+// launching or exited session, and the verdict's behind-mainline leg alone names a holder (never
+// loop.Judge, whose earlier legs need the bd ready frontier).
+func (g graphData) heldBehindMainline(b *bd.Bead) bool {
+	if b.Kind != contract.KindBuild || b.Container || b.Status != "open" || bd.Paused(*b) || g.blocked(b) || g.running(b) || g.sessions[b.ID].State == session.Exited {
+		return false
+	}
+	held, err := loop.BehindMainlineBy(*b, snapView{g})
+	return err == nil && len(held) > 0
 }
 
 // errandAt is the hint relation of Errand b: "before land" with the first listed Checkpoint
@@ -486,40 +500,66 @@ func (g graphData) mrRows(cont contract.Kind) (rows []eRow, shown bool) {
 // A closed container instead reads closing out · N due · M failing from the Watch's own lines.
 func (g graphData) mrLine(w, cp *bd.Bead) string {
 	var parts []string
-	if path, iid := git.RecordedMRPath(w.Description); iid != 0 {
-		ctxName := ""
-		if path != "" {
-			ctxName = bd.ContextOf(*cp)
-		}
-		parts = append(parts, git.MRRef(ctxName, iid))
+	if ref := mrRef(w, cp); ref != "" {
+		parts = append(parts, ref)
 	}
 	parts = append(parts, cp.Title)
-	if !cp.Unclosed() { // an outliving Watch: its container is closed, so it has no Landing word
-		parts = append(parts, "closing out")
-		for _, c := range []struct{ prefix, word string }{{contract.CloseOutsDuePrefix, "due"}, {contract.CloseOutsFailingPrefix, "failing"}} {
-			raw, _ := git.ParseLine(w.Description, strings.TrimSpace(c.prefix))
-			n, _, _ := strings.Cut(raw, ":")
-			if k, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && k > 0 {
-				parts = append(parts, fmt.Sprintf("%d %s", k, c.word))
-			}
+	status, due, failing := g.mrStatus(w, cp)
+	if status != "" {
+		parts = append(parts, status)
+	}
+	if status == mrClosingOut {
+		if due > 0 {
+			parts = append(parts, fmt.Sprintf("%d due", due))
 		}
-		return strings.Join(parts, " · ")
-	}
-	if len(g.stabilizing(cp)) > 0 {
-		parts = append(parts, "stabilizing")
-		return strings.Join(parts, " · ")
-	}
-	if parseMRFacts(w.Description).allGreen() {
-		parts = append(parts, "all green")
-		return strings.Join(parts, " · ")
-	}
-	if l := g.openLanding(cp); l != nil {
-		raw, _ := git.ParseLine(l.Description, "MR status:")
-		if word := mrStatusWord[raw]; word != "" {
-			parts = append(parts, word)
+		if failing > 0 {
+			parts = append(parts, fmt.Sprintf("%d failing", failing))
 		}
 	}
 	return strings.Join(parts, " · ")
+}
+
+// mrRef is the Watch's recorded MR ref as the tab prints it, "" when it records none.
+func mrRef(w, cp *bd.Bead) string {
+	path, iid := git.RecordedMRPath(w.Description)
+	if iid == 0 {
+		return ""
+	}
+	ctxName := ""
+	if path != "" {
+		ctxName = bd.ContextOf(*cp)
+	}
+	return git.MRRef(ctxName, iid)
+}
+
+// mrClosingOut is the status word of a Watch whose container is closed.
+const mrClosingOut = "closing out"
+
+// mrStatus is an MR row's status word, "" when the tab prints none, and, only for closing
+// out, the Watch's own close-out counts (0 when its line is absent or not positive).
+func (g graphData) mrStatus(w, cp *bd.Bead) (status string, due, failing int) {
+	if !cp.Unclosed() { // an outliving Watch: its container is closed, so it has no Landing word
+		count := func(prefix string) int {
+			raw, _ := git.ParseLine(w.Description, strings.TrimSpace(prefix))
+			n, _, _ := strings.Cut(raw, ":")
+			if k, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && k > 0 {
+				return k
+			}
+			return 0
+		}
+		return mrClosingOut, count(contract.CloseOutsDuePrefix), count(contract.CloseOutsFailingPrefix)
+	}
+	if len(g.stabilizing(cp)) > 0 {
+		return "stabilizing", 0, 0
+	}
+	if parseMRFacts(w.Description).allGreen() {
+		return "all green", 0, 0
+	}
+	if l := g.openLanding(cp); l != nil {
+		raw, _ := git.ParseLine(l.Description, "MR status:")
+		return mrStatusWord[raw], 0, 0
+	}
+	return "", 0, 0
 }
 
 // openLanding is cp's first open, unpaused Landing, nil when it has none.

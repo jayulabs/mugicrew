@@ -1,0 +1,29 @@
+  ➡️ No override.
+
+  ---
+
+  ❓ [1mQ4:[0m [1mWhen[0m [1mit's[0m [1mwritten.[0m Is the file saved after every add, toggle and delete, or only on clean quit?
+
+  ➡️ After every change.
+
+  ---
+
+  ❓ [1mQ5:[0m [1mAtomic[0m [1mwrite.[0m Should each save write a temp file in the same folder, fsync it and rename it into place, or
+  overwrite the file in place?
+
+  ➡️ Write atomically, with the temp file and rename.
+
+  ---
+
+  ❓ [1mQ6:[0m [1mMissing[0m [1mfile[0m [1mat[0m [1mstartup.[0m What happens when the file doesn't exist?
+
+  ➡️ Start with an empty list silently, and create nothing until the first change.
+
+  ---
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

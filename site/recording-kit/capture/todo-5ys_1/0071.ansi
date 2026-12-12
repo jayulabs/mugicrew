@@ -1,0 +1,29 @@
+[48;2;55;55;55m  [38;2;255;255;255m  a prefix of its own. mugicrew duplicate writes "duplicate: <original-id>" as[39m
+  [38;2;255;255;255m  the reason before it adds the supersedes edge, refuses an unknown original or[39m
+  [38;2;255;255;255m  a self-duplicate before any write, and closes the Chart even though the Survey[39m
+  [38;2;255;255;255m  is still open.[39m
+
+  [38;2;255;255;255mDo exactly one of: keep the Chart with its fog seeded, finish it in place, hand[39m
+  [38;2;255;255;255mit back, reject it, or mark it a duplicate, before you finish. A push-back[39m
+  [38;2;255;255;255mcloses only the Chart; finishing in place closes neither bead. mugicrew closes[39m
+  [38;2;255;255;255mthe Survey when this session exits cleanly.[39m
+
+
+  [38;2;255;255;255mWhen your session's work is done (you closed your bead, or you finished your outcome and left the close to mugicrew),[39m
+  [38;2;255;255;255mprint exactly these four lines and stop:[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+  [38;2;255;255;255m✅ **The work for this session is finished.** You may close this chat.[39m
+  [38;2;255;255;255m`/exit` or hit Ctrl+C twice to close.[39m
+  [38;2;255;255;255m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[39m
+
+[38;2;153;153;153m[49m●[39m Survey repo contents
+[38;2;153;153;153m  ⎿  $ ls -la; cat go.mod; ls .mugicrew docs 2>/dev/null; cat CONTRIBUTING.md README.md .mugicrew/CREW.md GLOSSARY*.md [39m
+     [38;2;153;153;153m2>/dev/null[39m
+
+[38;2;215;119;87m✻[39m [38;2;215;119;87mEnchan[38;2;235;159;127mtin[38;2;215;119;87mg… [38;2;153;153;153m(15s · ↓[39m [38;2;153;153;153m974 tokens · [38;2;193;193;193mthinking[38;2;153;153;153m)[39m
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.1 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.1[34m)[0m
+

@@ -150,21 +150,38 @@ Errand, naming which Critique to wait for.
 ### Held Errands on confirm and escalate
 
 An Errand holds the Checkpoint's land, or waits on one of its Builds
-(`after: build`), and the sweep neither closes nor carries it, so the corrected
+(`after: build`), or is bound to it (a `checkpoint:<id>` label naming the obsoleted
+Checkpoint), and the sweep neither closes nor carries it, so the corrected
 Spec must re-declare it. In step 1 of Confirm, list the held Errands (the open
-`kind:errand` rows from step 2, raising or not, from both sources) and put each
+`kind:errand` rows from step 2, raising or not, from both sources, plus every open
+Errand bound to the obsoleted Checkpoint, read by label with
+`bd list --label checkpoint:%[2]s --json`, keeping the open `kind:errand` rows, ordered or not) and put each
 to the human: adopt it or leave it out. Write each adopted Errand into the
 corrected Spec's `## Errands` as `### <Errand title>`, `errand: <id>`, then
 `after: build <work>` naming the corrected Spec's Implementation Decision that
 now delivers the work (for an Errand blocked by a Build), then `before: land` if
-the Errand also blocked the old Checkpoint, with no Steps body. An Errand left
-out stays open for the human to abandon.
+the Errand also blocked the old Checkpoint, then `on: checkpoint` if the Errand was
+bound to the old Checkpoint, with no Steps body. An Errand left out stays open for the
+human to abandon, and one that was bound keeps its dead binding, so a launch refuses it.
+
+A `before: build` Errand needs no new evidence source: it blocks the Checkpoint through
+its implied `before: land`, so step 2's held-Errands read already lists it. To tell
+which held Errands gated Builds, read its `blocks` dependents
+(`bd dep list <errandID> --direction=up -t blocks --json`): if any is a `kind:build`
+member of this Checkpoint, the Errand gated Builds. Write an adopted Errand that gated
+Builds as `### <Errand title>`, `errand: <id>`, `before: land`, then
+`before: build <work>` naming the corrected Spec's Implementation Decision that now
+needs it, with no Steps body. If it was also an `after: build` Errand, write its
+`after: build` line too. An Errand left out stays open, and its Builds are swept anyway.
 
 On escalate, the evidence must name each held Errand and whether the human wants it
-adopted; the new Chart's Spec carries the entry.
+adopted, and each bound Errand and whether the human wants it bound (`on: checkpoint`); the new Chart's Spec carries the entry.
+The evidence also names each held Errand that gated Builds and whether the human wants
+it adopted, so that the new Chart's Spec carries the `before: build` line.
 
-The sweep is unchanged: an Errand blocked only by a Build is released until the
-corrected slice re-adds its edges. Nothing holds it in the gap, since only a
+The sweep is unchanged: `mugicrew pivot confirm` / `escalate` close the old Builds
+obsolete, and the Errand's edges onto them go with them. An Errand blocked only by a
+Build is released until the corrected slice re-adds its edges. Nothing holds it in the gap, since only a
 human launches an Errand and the human has just decided on it.
 
 ### Dismiss

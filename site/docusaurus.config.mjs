@@ -8,24 +8,25 @@ const appRoot = path.resolve(here, '..');
 
 // The only Markdown the site renders (ADR 0366), relative to the Application root.
 // Docs also shown as Learn pages: repo file -> Learn doc id. The docs plugin keys a file by its
-// real path, so Learn gets a gitignored byte-for-byte copy, refreshed on every config load.
+// real path, so Learn gets a gitignored copy (its text unedited, after a pagination front matter), refreshed on every config load.
 const learnPages = {
   'docs/configuration.md': 'customization/configuration',
-  'docs/gitlab.md': 'customization/gitlab',
-  'docs/jira.md': 'customization/jira',
+  'docs/gitlab.md': 'third-party-support/gitlab',
+  'docs/jira.md': 'third-party-support/jira',
 };
 const learnDir = 'site/learn';
 const origins = {};
 const rendered = {
   'docs/install.md': '/try/install',
-  ...learnGuides(learnDir, fs.readdirSync(path.join(appRoot, learnDir))),
+  ...learnGuides(learnDir, fs.readdirSync(path.join(appRoot, learnDir), { recursive: true }).map((f) => f.split(path.sep).join('/'))),
 };
-// Build-time generators: this loop copies each rendered doc into site/learn/customization as a side
+// Build-time generators: this loop copies each rendered doc into site/learn/customization or site/learn/third-party-support as a side
 // effect of loading the config; scripts/gen-glossary.mjs writes learn/bead-glossary.md. Both outputs are git-ignored.
 for (const [src, id] of Object.entries(learnPages)) {
   const dest = path.join(appRoot, learnDir, `${id}.md`);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(path.join(appRoot, src), dest);
+  // The copy opts out of pagination: Reference pages have no previous or next.
+  fs.writeFileSync(dest, `---\npagination_prev: null\npagination_next: null\n---\n\n${fs.readFileSync(path.join(appRoot, src), 'utf8')}`);
   origins[`${learnDir}/${id}.md`] = src;
   rendered[src] = `/learn/${id}`;
 }
@@ -46,6 +47,11 @@ export default {
     hooks: { onBrokenMarkdownLinks: 'throw', onBrokenMarkdownImages: 'throw' },
   },
   plugins: [
+    // The tutorial's TUI snapshots are committed ANSI files, imported as plain text.
+    () => ({
+      name: 'ansi-as-text',
+      configureWebpack: () => ({ module: { rules: [{ test: /(\.ansi|capture\/critique\.txt)$/, type: 'asset/source' }] } }),
+    }),
     [
       '@docusaurus/plugin-content-docs',
       {
@@ -82,7 +88,7 @@ export default {
       logo: { alt: 'mugicrew compass rose', src: 'img/compass-rose.svg' },
       items: [
         { to: '/learn', label: 'Learn', position: 'left' },
-        { to: '/try', label: 'Try it', position: 'left' },
+        { to: '/try/install', label: 'Install', position: 'left' },
         { href: 'https://github.com/jayulabs/mugicrew', label: 'GitHub', position: 'right' },
         { href: 'https://www.npmjs.com/package/@jayulabs/mugicrew', label: 'npm', position: 'right' },
       ],

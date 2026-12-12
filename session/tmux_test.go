@@ -1291,19 +1291,21 @@ func TestTmuxFailureLeavesNoHandoffFiles(t *testing.T) {
 // under hitl-run, which exits 128+n for it), and an untagged
 // session is skipped (ADR 0036 §1).
 func TestParseList(t *testing.T) {
-	out := "ws-1.2\tsid-a\t/wt/a\t0\t\t\t\t\t\t\n" +
-		"ws-3\tsid-b\t\t1\t2\t\t\t\t\t\n" +
-		"ws-4\tsid-c\t\t1\t\t9\t\t\t\t\n" +
-		"ws-5\tsid-d\t\t1\t143\t\t\t\t\t\n" +
-		"ws-6\tsid-e\t\t1\t255\t\t\t\t\t\n" +
-		"ws-7\tsid-f\t\t0\t\t\tturn\t\t\t\n" +
-		"ws-8\tsid-g\t\t0\t\t\task\t\t\t\n" +
-		"ws-9\tsid-h\t\t0\t\t\tbogus\t\t\t\n" +
-		"ws-10\tsid-i\t\t0\t\t\tturn\t1\t\t\n" +
-		"ws-11\tsid-j\t\t1\t1\t\t\t1\t\t\n" +
-		"ws-12\tsid-k\t\t0\t\t\tturn\t\t1760000000\t\n" +
-		"ws-13\tsid-l\t\t1\t1\t\t\t\t\tdeepseek\n" +
-		"\t\t\t0\t\t\t\t\t\t\n"
+	out := "ws-1.2\tsid-a\t/wt/a\t0\t\t\t\t\t\t\t\n" +
+		"ws-3\tsid-b\t\t1\t2\t\t\t\t\t\t\n" +
+		"ws-4\tsid-c\t\t1\t\t9\t\t\t\t\t\n" +
+		"ws-5\tsid-d\t\t1\t143\t\t\t\t\t\t\n" +
+		"ws-6\tsid-e\t\t1\t255\t\t\t\t\t\t\n" +
+		"ws-7\tsid-f\t\t0\t\t\tturn\t\t\t\t\n" +
+		"ws-8\tsid-g\t\t0\t\t\task\t\t\t\t\n" +
+		"ws-9\tsid-h\t\t0\t\t\tbogus\t\t\t\t\n" +
+		"ws-10\tsid-i\t\t0\t\t\tturn\t1\t\t\t\n" +
+		"ws-11\tsid-j\t\t1\t1\t\t\t1\t\t\t\n" +
+		"ws-12\tsid-k\t\t0\t\t\tturn\t\t1760000000\t\t\n" +
+		"ws-13\tsid-l\t\t1\t1\t\t\t\t\tdeepseek\t\n" +
+		"ws-14\tsid-m\t\t0\t\t\t\t\t\t\t%714\n" +
+		"ws-15\tsid-n\t\t0\t\t\t\t\t\t\n" + // an old-width row: malformed, skipped
+		"\t\t\t0\t\t\t\t\t\t\t\n"
 	got := parseList(out)
 	want := map[string]Info{
 		"ws-1.2": {Session: "sid-a", Worktree: "/wt/a", State: Alive},
@@ -1324,13 +1326,15 @@ func TestParseList(t *testing.T) {
 		"ws-12": {Session: "sid-k", State: Alive, Waiting: WaitTurn, AutoExit: time.Unix(1760000000, 0)},
 		// The Agent Profile the session runs on, @profile (ADR 0122 §6); empty is the built-in.
 		"ws-13": {Session: "sid-l", State: Exited, RC: 1, Profile: "deepseek"},
+		// The agent pane id, the last column; empty (none found) stays empty.
+		"ws-14": {Session: "sid-m", State: Alive, Pane: "%714"},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("parseList = %+v, want %+v", got, want)
 	}
 	// A live TUI session carries no @bead: not listed, not counted (ADR 0065 §3).
-	if n := Live(parseList(out + "\t\t\t0\t\t\t\t\t\t\n")); n != 6 {
-		t.Errorf("Live = %d, want 6: an untagged session must not count", n)
+	if n := Live(parseList(out + "\t\t\t0\t\t\t\t\t\t\n")); n != 7 {
+		t.Errorf("Live = %d, want 7: an untagged session must not count", n)
 	}
 	if len(parseList("")) != 0 {
 		t.Error("empty output (no server) must list nothing")
@@ -1813,6 +1817,38 @@ func TestHitlRunBackstopsEffortTree(t *testing.T) {
 				if e.Name == "hitl.exited" && ((e.Attrs["stranded"] == true) != tc.stranded || (e.Attrs["kept"] == true) != tc.kept) {
 					t.Errorf("hitl.exited stranded, kept = %v, %v; want %v, %v", e.Attrs["stranded"], e.Attrs["kept"], tc.stranded, tc.kept)
 				}
+			}
+		})
+	}
+}
+
+// A bound Errand's tree holds no branch and no work, so hitl-run removes it at every
+// session end, a failed one too, deciding from the bead; an unbound Errand and every
+// other kind keep their tree on a non-zero exit.
+func TestHitlRunTearsDownABoundErrandsTreeOnAFailedExit(t *testing.T) {
+	origRun, origRemove := runAgent, removeWorktree
+	defer func() { runAgent, removeWorktree = origRun, origRemove }()
+	for _, tc := range []struct {
+		name    string
+		bead    bd.Bead
+		removed bool
+	}{
+		{"bound errand", bd.Bead{ID: "er", Kind: contract.KindErrand, Labels: []string{"checkpoint:cp"}}, true},
+		{"unbound errand", bd.Bead{ID: "er", Kind: contract.KindErrand}, false},
+		{"surgery", bd.Bead{ID: "er", Kind: contract.KindSurgery, Parent: "cp"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eventlogtest.Capture(t)
+			_, g := stubDrafts(t, nil)
+			g.Seed(bdtest.Claimed(tc.bead))
+			runAgent = func([]string, <-chan struct{}) error { return exec.Command("sh", "-c", "exit 3").Run() }
+			removed := false
+			removeWorktree = func(string) error { removed = true; return nil }
+			if rc := HitlRun([]string{"--bead=er", "--worktree=/tmp/mugicrew-wt-x/wt", argvArg(t, "claude")}, meter(t)); rc != 3 {
+				t.Errorf("rc = %d, want 3", rc)
+			}
+			if removed != tc.removed {
+				t.Errorf("tree removed = %v, want %v", removed, tc.removed)
 			}
 		})
 	}

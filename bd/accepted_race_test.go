@@ -37,6 +37,7 @@ var acceptedRaceSites = []string{
 	"tui/graphforms.go:0438 2: surgery joins checkpoint",
 	"tui/graphforms.go:0438 2: adopt",
 	"tui/history.go:0438 2: rollback create",
+	"history_verb.go:0438 2: rollback create",
 	"tui/signalform.go:0438 2: initiative external ref",
 	"errandnew.go:0459 3: errand new placement",
 	"offshoot.go:0459 3: signal offshoot placement",

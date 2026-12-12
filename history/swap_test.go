@@ -3,6 +3,7 @@ package history
 import (
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/internal/reap"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"jayulabs.org/mugicrew/backup"
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/bdserver"
 	"jayulabs.org/mugicrew/location"
 )
 
@@ -48,6 +50,7 @@ func newBDScratch(t *testing.T, days, window int) *bdScratch {
 	origRow := graphRow
 	graphRow = func(string) (string, bd.RowState, error) { return "root", bd.RowConfirmed, nil }
 	t.Cleanup(func() { graphRow = origRow })
+	reap.Reap(t, root)
 	sh(t, root, "bd", "init", "--server", "-p", "hb", "--non-interactive")
 	t.Cleanup(func() { exec.Command("bd", "dolt", "stop").Run() })
 	sh(t, root, "bd", "create", "first", "-t", "task")
@@ -495,6 +498,191 @@ func TestSwapRollsBackWhenNoServerHoldsTheRecut(t *testing.T) {
 	}
 	out, err := s.bound(t)
 	storeHolders = orig
+	if out != Failed || err == nil {
+		t.Fatalf("Bound = %v, %v", out, err)
+	}
+	if got := s.logCount(t); got != before {
+		t.Errorf("live store holds %d commits, was %d", got, before)
+	}
+	s.bd(t, "create", "after", "-t", "task")
+}
+
+// rollbackFault fails the swap after its own start, with a bd count mismatch.
+func rollbackFault() func() { return failBd("count") }
+
+// A bd call cannot autostart a server between the rollback's stop and its delete: the mutex
+// is held there, and the rollback ends serving the restored store.
+func TestRollbackHoldsBdsStartMutexWhileTheStoreMoves(t *testing.T) {
+	s := newBDScratch(t, 40, 7)
+	before, head := s.logCount(t), s.head(t)
+	undo := rollbackFault()
+	t.Cleanup(undo)
+	failing := bdRun
+	origRename := rename
+	t.Cleanup(func() { rename = origRename })
+	stops, startsFree := 0, []bool{}
+	var heldAfterStop []bool
+	var heldAtRename []bool
+	bdRun = func(beadsDir string, args ...string) (string, error) {
+		if len(args) == 2 && args[0] == "dolt" && args[1] == "stop" {
+			stops++
+		}
+		if len(args) == 2 && args[0] == "dolt" && args[1] == "start" {
+			startsFree = append(startsFree, lockFree(beadsDir))
+		}
+		return failing(beadsDir, args...)
+	}
+	origHolders := storeHolders
+	t.Cleanup(func() { storeHolders = origHolders })
+	holderChecks := 0
+	storeHolders = func(dir string) ([]int, error) {
+		if holderChecks++; holderChecks == 2 { // the rollback's check, after its stop
+			heldAfterStop = append(heldAfterStop, !lockFree(s.beadsDir)) // the race window
+		}
+		return origHolders(dir)
+	}
+	rename = func(a, b string) error {
+		heldAtRename = append(heldAtRename, !lockFree(s.beadsDir))
+		return origRename(a, b)
+	}
+	out, err := s.bound(t)
+	bdRun = failing
+	if out != Failed || err == nil {
+		t.Fatalf("Bound = %v, %v", out, err)
+	}
+	if stops != 2 {
+		t.Errorf("server stopped %d times, want 2", stops)
+	}
+	if len(heldAfterStop) != 1 || !heldAfterStop[0] {
+		t.Errorf("mutex held after the rollback's stop = %v, want held", heldAfterStop)
+	}
+	if len(heldAtRename) != 3 || !heldAtRename[2] {
+		t.Errorf("mutex held at the renames = %v, want held at the rollback's", heldAtRename)
+	}
+	if n := len(startsFree); n != 2 || !startsFree[1] {
+		t.Errorf("mutex free at each start = %v, want free at the rollback's", startsFree)
+	}
+	if got := s.logCount(t); got != before || s.head(t) != head {
+		t.Errorf("live store holds %d commits, was %d", got, before)
+	}
+	s.bd(t, "create", "after", "-t", "task")
+	if !lockFree(s.beadsDir) {
+		t.Error("the mutex is still held after the swap")
+	}
+}
+
+// A holder on the rollback's first check, then none: the rollback retries and restores.
+func TestRollbackRetriesWhenAServerAutostartedAfterTheStop(t *testing.T) {
+	s := newBDScratch(t, 40, 7)
+	before, head := s.logCount(t), s.head(t)
+	undo := rollbackFault()
+	orig := storeHolders
+	t.Cleanup(func() { storeHolders = orig })
+	var calls int
+	storeHolders = func(dir string) ([]int, error) {
+		calls++
+		switch calls {
+		case 1: // the forward path's pre-move check sees the real server
+			return orig(dir)
+		case 2: // the rollback's first check
+			return []int{4242}, nil
+		}
+		return orig(dir)
+	}
+	out, err := s.bound(t)
+	undo()
+	if out != Failed || err == nil {
+		t.Fatalf("Bound = %v, %v", out, err)
+	}
+	if got := s.logCount(t); got != before || s.head(t) != head {
+		t.Errorf("live store holds %d commits, was %d", got, before)
+	}
+	s.bd(t, "create", "after", "-t", "task")
+	if !lockFree(s.beadsDir) {
+		t.Error("the mutex is still held after the swap")
+	}
+}
+
+// A holder that never goes: the old store stays aside, nothing deleted, the error says where.
+func TestRollbackLeavesTheOldStoreAsideWhenAServerHoldsTheLiveStore(t *testing.T) {
+	s := newBDScratch(t, 40, 7)
+	undo := rollbackFault()
+	orig := storeHolders
+	t.Cleanup(func() { storeHolders = orig })
+	calls := 0
+	storeHolders = func(dir string) ([]int, error) {
+		calls++
+		if calls == 1 {
+			return orig(dir)
+		}
+		return []int{4242}, nil
+	}
+	out, err := s.bound(t)
+	undo()
+	if out != Failed || err == nil {
+		t.Fatalf("Bound = %v, %v", out, err)
+	}
+	wantAside := filepath.Join(asideDir(s.beadsDir), "hb")
+	rec, ok := ReadRecord(s.mugicrew)
+	if !ok || rec.SetAside != wantAside || rec.Step != StepCount {
+		t.Fatalf("record = %+v, %v; want step count, set-aside %s", rec, ok, wantAside)
+	}
+	if !strings.Contains(err.Error(), "a server (pid [4242]) held the live store") {
+		t.Errorf("error = %q", err)
+	}
+	if _, err := os.Stat(filepath.Join(wantAside, ".dolt")); err != nil {
+		t.Errorf("the old store is not aside: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(liveStore(s.beadsDir, "hb"), ".dolt")); err != nil {
+		t.Errorf("the live store was deleted: %v", err)
+	}
+	if !lockFree(s.beadsDir) {
+		t.Error("the mutex is still held after the swap")
+	}
+}
+
+// The post-start holder check: none at first heals with one stop/start; never fails visibly.
+func TestRollbackChecksTheRestoredStoreIsServed(t *testing.T) {
+	for _, never := range []bool{false, true} {
+		s := newBDScratch(t, 40, 7)
+		undo := rollbackFault()
+		orig := storeHolders
+		calls := 0
+		storeHolders = func(dir string) ([]int, error) {
+			calls++
+			// 1 forward pre-move, 2 rollback pre-delete, 3 post-start, 4 after the retry
+			if calls == 3 || (never && calls == 4) {
+				return nil, nil
+			}
+			return orig(dir)
+		}
+		out, err := s.bound(t)
+		storeHolders = orig
+		undo()
+		if out != Failed || err == nil {
+			t.Fatalf("Bound = %v, %v", out, err)
+		}
+		rec, _ := ReadRecord(s.mugicrew)
+		got := strings.Contains(err.Error(), "did not restart on the restored store")
+		if got != never || rec.Step != StepCount {
+			t.Errorf("never=%v: record = %+v, err %q", never, rec, err)
+		}
+		if !lockFree(s.beadsDir) {
+			t.Error("the mutex is still held after the swap")
+		}
+	}
+}
+
+// An unsupported lookup skips every holder check; the rollback still completes.
+func TestRollbackSkipsHolderChecksWhereLookupIsUnsupported(t *testing.T) {
+	s := newBDScratch(t, 40, 7)
+	before := s.logCount(t)
+	undo := rollbackFault()
+	orig := storeHolders
+	storeHolders = func(string) ([]int, error) { return nil, bdserver.ErrUnsupported }
+	out, err := s.bound(t)
+	storeHolders = orig
+	undo()
 	if out != Failed || err == nil {
 		t.Fatalf("Bound = %v, %v", out, err)
 	}

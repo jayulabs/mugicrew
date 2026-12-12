@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"jayulabs.org/mugicrew/internal/reap"
 	"net"
 	"os"
 	"os/exec"
@@ -114,6 +115,8 @@ func newScratch(t *testing.T, days, window int) *scratch {
 	l.Close()
 	cmd := exec.Command("dolt", "sql-server", "-H", "127.0.0.1", "-P", fmt.Sprint(port))
 	cmd.Dir = data
+	reap.Reap(t, data)
+	reap.DieWithParent(cmd)
 	sh(t, data, "dolt", "init", "--name", "t", "--email", "t@t") // a root repo the server tolerates beside its dbs
 	sh(t, data, "dolt", "sql", "-q", "create database g")
 	if err := cmd.Start(); err != nil {
@@ -680,5 +683,462 @@ func TestRealACopiedGraphRefusesABackupPushWhileTheOwnedOriginalPushes(t *testin
 	}
 	if out, err := backup.Sync(s.beadsDir, "cli"); out != backup.Pushed {
 		t.Fatalf("the original: %v %v; want Pushed", out, err)
+	}
+}
+
+// pushedTo makes the scratch's destination hold a dolt-init repo (plus a table commit when
+// real), and returns the head the destination's main now has.
+func (s *scratch) pushedTo(t *testing.T, real bool) string {
+	t.Helper()
+	src := t.TempDir()
+	sh(t, src, "dolt", "init")
+	if real {
+		sh(t, src, "dolt", "sql", "-q", "create table x (id int primary key)")
+		sh(t, src, "dolt", "add", ".")
+		sh(t, src, "dolt", "commit", "-m", "x")
+	}
+	sh(t, src, "dolt", "remote", "add", "r", "file://"+s.remote)
+	sh(t, src, "dolt", "push", "r", "main")
+	return s.destHead(t)
+}
+
+func (s *scratch) destHead(t *testing.T) string {
+	t.Helper()
+	out := sh(t, cloneOf(t, "file://"+s.remote), "dolt", "sql", "-r", "csv", "-q", "select hashof('main')")
+	return strings.TrimSpace(strings.Split(out, "\n")[1])
+}
+
+// --force seeds a destination whose main is only Dolt's empty starting commit, naming its hash.
+func TestForceSeedsOverAnEmptyStartingCommit(t *testing.T) {
+	s := newScratch(t, 3, 7)
+	old := s.pushedTo(t, false)
+	out, overwritten, _, err := backup.SyncForce(s.beadsDir, "cli", "")
+	if out != backup.Pushed || err != nil || overwritten != old {
+		t.Fatalf("SyncForce = %v, %q, %v; want Pushed over %q", out, overwritten, err, old)
+	}
+	if got := countCommits(t, cloneOf(t, "file://"+s.remote)); got != s.commits+1 {
+		t.Errorf("destination holds %d commits, want the graph's %d", got, s.commits+1)
+	}
+}
+
+// --force over a destination with real history refuses and leaves it untouched.
+func TestForceRefusesADestinationWithRealHistory(t *testing.T) {
+	s := newScratch(t, 3, 7)
+	old := s.pushedTo(t, true)
+	out, overwritten, _, err := backup.SyncForce(s.beadsDir, "cli", "")
+	if out != backup.Failed || err == nil || err.Error() != backup.ErrForceRefused.Error() || overwritten != "" {
+		t.Fatalf("SyncForce = %v, %q, %v; want a refusal", out, overwritten, err)
+	}
+	if got := s.destHead(t); got != old {
+		t.Errorf("destination moved from %s to %s", old, got)
+	}
+}
+
+func (s *scratch) shallowLive(t *testing.T) {
+	t.Helper()
+	orig := backup.LiveShallow
+	backup.LiveShallow = func(string) bool { return true }
+	t.Cleanup(func() { backup.LiveShallow = orig })
+}
+
+// A bounded Device never adopts a destination whose main is only the empty starting commit: the
+// push fails in two sentences, the relay keeps no manifest, and a rerun fails the same way.
+func TestBoundedRelaySeedNeverAdoptsTheEmptyStartingCommit(t *testing.T) {
+	for _, withSync := range []bool{true, false} {
+		t.Run(fmt.Sprintf("syncRemote=%v", withSync), func(t *testing.T) {
+			s := newScratch(t, 3, 7)
+			if withSync {
+				s.sql(t, "CALL DOLT_REMOTE('add', 'sync', 'file://"+filepath.Join(t.TempDir(), "sync")+"')")
+			}
+			head := s.pushedTo(t, false)
+			s.shallowLive(t)
+			rl := backup.BackupRelayAt(s.mugicrew)
+			for run := 0; run < 2; run++ {
+				out, err := backup.Sync(s.beadsDir, "cli")
+				if out != backup.Failed || err == nil {
+					t.Fatalf("run %d: Sync = %v, %v; want Failed", run, out, err)
+				}
+				msg := err.Error()
+				if strings.Contains(msg, "no common ancestor") || !strings.Contains(msg, head) || !strings.Contains(msg, s.remote) {
+					t.Errorf("run %d: first sentence wrong: %q", run, msg)
+				}
+				if withSync == strings.Contains(msg, "--seed-from") {
+					t.Errorf("run %d: second sentence wrong for withSync=%v: %q", run, withSync, msg)
+				}
+				if !withSync && !strings.HasSuffix(msg, backup.NoSyncRemoteSentence) {
+					t.Errorf("run %d: want the FR 12 sentence, got %q", run, msg)
+				}
+				if hasManifest(rl.Store()) {
+					t.Fatalf("run %d: the relay adopted the empty starting commit", run)
+				}
+			}
+			if got := s.destHead(t); got != head {
+				t.Errorf("destination moved from %s to %s", head, got)
+			}
+		})
+	}
+}
+
+// --force on a bounded Device with no sync remote is refused, for an empty starting commit and
+// for a destination with no Dolt data, and nothing reaches the destination.
+func TestBoundedForceWithNoSyncRemoteRefuses(t *testing.T) {
+	s := newScratch(t, 3, 7)
+	s.shallowLive(t)
+	head := s.pushedTo(t, false)
+	out, _, _, err := backup.SyncForce(s.beadsDir, "cli", "")
+	if out != backup.Failed || err == nil || !strings.HasSuffix(err.Error(), backup.NoSyncRemoteSentence) {
+		t.Fatalf("SyncForce over the empty starting commit = %v, %v", out, err)
+	}
+	if got := s.destHead(t); got != head {
+		t.Errorf("destination moved from %s to %s", head, got)
+	}
+
+	s2 := newScratch(t, 3, 7)
+	s2.shallowLive(t)
+	out, _, _, err = backup.SyncForce(s2.beadsDir, "cli", "")
+	if out != backup.Failed || err == nil || !strings.HasSuffix(err.Error(), backup.NoSyncRemoteSentence) {
+		t.Fatalf("SyncForce over no Dolt data = %v, %v", out, err)
+	}
+	if hasManifest(backup.BackupRelayAt(s2.mugicrew).Store()) {
+		t.Error("the relay was seeded")
+	}
+}
+
+// A bounded Device whose graph has a full-history sync remote seeds a fresh destination from a
+// whole clone of it under --force: the destination ends with the sync database's history plus
+// the live head, even when the sync database is ahead of live main, and the relay's oldest is
+// the root's date.
+func TestBoundedForceSeedsFromTheSyncDatabase(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		emptyDst bool // a dolt init destination, else no Dolt data
+		ahead    bool // the sync database holds a commit live main lacks
+	}{
+		{"empty starting commit", true, false},
+		{"empty starting commit, sync ahead", true, true},
+		{"no Dolt data", false, false},
+		{"no Dolt data, sync ahead", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScratch(t, 3, 7)
+			_, syncURL := s.withSyncRelay(t)
+			s.shallowLive(t)
+			if tc.ahead {
+				c := cloneOf(t, syncURL)
+				sh(t, c, "dolt", "sql", "-q", "insert into t values (9999, 1)")
+				sh(t, c, "dolt", "add", ".")
+				sh(t, c, "dolt", "commit", "-m", "sibling")
+				sh(t, c, "dolt", "push", "origin", "main")
+			}
+			if tc.emptyDst {
+				s.pushedTo(t, false)
+			}
+			out, _, _, err := backup.SyncForce(s.beadsDir, "cli", "")
+			if out != backup.Pushed || err != nil {
+				t.Fatalf("SyncForce = %v, %v", out, err)
+			}
+			live := strings.TrimSpace(strings.Split(s.sql(t, "select hashof('main')"), "\n")[1])
+			if got := s.destHead(t); got != live {
+				t.Errorf("destination main %s, want the live head %s", got, live)
+			}
+			if got := countCommits(t, cloneOf(t, "file://"+s.remote)); got < s.commits+1 {
+				t.Errorf("destination holds %d commits, want the sync database's %d", got, s.commits+1)
+			}
+			rl := backup.BackupRelayAt(s.mugicrew)
+			if hasGhosts(rl.Store()) {
+				t.Error("the relay store is shallow")
+			}
+			b, err := os.ReadFile(filepath.Join(filepath.Dir(rl.Store()), backup.OldestFile))
+			oldest, perr := backup.ParseDate(strings.TrimSpace(string(b)))
+			if err != nil || perr != nil || time.Since(oldest) < 3*24*time.Hour {
+				t.Errorf("relay oldest %q (%v, %v); want the root's date", b, err, perr)
+			}
+			// a later run never forces: the relay push is plain
+			s.commit(t, 0)
+			if out, err := backup.Sync(s.beadsDir, "cli"); out != backup.Pushed || err != nil {
+				t.Errorf("next Sync = %v, %v", out, err)
+			}
+		})
+	}
+}
+
+// A bounded Device with no sync remote seeds a fresh destination from a whole file:// copy of the
+// graph named by --seed-from: the destination ends with live main's head over the source's
+// history, whether the source is level with, behind or beside live main; the relay is whole, its
+// oldest is the root's date and the next plain Sync pushes unforced.
+func TestBoundedForceSeedsFromANamedSource(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		emptyDst bool // a dolt init destination, else no Dolt data
+		behind   bool // live main holds a commit the source lacks
+		ahead    bool // the source holds a commit live main lacks
+	}{
+		{"empty starting commit", true, false, false},
+		{"no Dolt data", false, false, false},
+		{"empty starting commit, source behind", true, true, false},
+		{"no Dolt data, source behind", false, true, false},
+		{"empty starting commit, source beside", true, false, true},
+		{"no Dolt data, source beside", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScratch(t, 3, 7)
+			srcDir := filepath.Join(t.TempDir(), "source")
+			os.MkdirAll(srcDir, 0o755)
+			s.sql(t, "CALL DOLT_REMOTE('add', 'src', 'file://"+srcDir+"'); CALL DOLT_PUSH('src', 'main'); CALL DOLT_REMOTE('remove', 'src')")
+			srcURL := "file://" + srcDir
+			if tc.behind {
+				s.commit(t, 0)
+			}
+			if tc.ahead {
+				c := cloneOf(t, srcURL)
+				sh(t, c, "dolt", "sql", "-q", "insert into t values (9999, 1)")
+				sh(t, c, "dolt", "add", ".")
+				sh(t, c, "dolt", "commit", "-m", "sibling")
+				sh(t, c, "dolt", "push", "origin", "main")
+			}
+			s.shallowLive(t)
+			old := ""
+			if tc.emptyDst {
+				old = s.pushedTo(t, false)
+			}
+			out, overwritten, source, err := backup.SyncForce(s.beadsDir, "cli", srcURL)
+			if out != backup.Pushed || err != nil || source != srcURL || overwritten != old {
+				t.Fatalf("SyncForce = %v, %q, %q, %v; want over %q from %q", out, overwritten, source, err, old, srcURL)
+			}
+			live := strings.TrimSpace(strings.Split(s.sql(t, "select hashof('main')"), "\n")[1])
+			if got := s.destHead(t); got != live {
+				t.Errorf("destination main %s, want the live head %s", got, live)
+			}
+			if got := countCommits(t, cloneOf(t, "file://"+s.remote)); got < s.commits+1 {
+				t.Errorf("destination holds %d commits, want the source's %d", got, s.commits+1)
+			}
+			rl := backup.BackupRelayAt(s.mugicrew)
+			if hasGhosts(rl.Store()) {
+				t.Error("the relay store is shallow")
+			}
+			b, err := os.ReadFile(filepath.Join(filepath.Dir(rl.Store()), backup.OldestFile))
+			oldest, perr := backup.ParseDate(strings.TrimSpace(string(b)))
+			if err != nil || perr != nil || time.Since(oldest) < 3*24*time.Hour {
+				t.Errorf("relay oldest %q (%v, %v); want the root's date", b, err, perr)
+			}
+			s.commit(t, 0)
+			if out, err := backup.Sync(s.beadsDir, "cli"); out != backup.Pushed || err != nil {
+				t.Errorf("next Sync = %v, %v", out, err)
+			}
+		})
+	}
+}
+
+// --seed-from is refused in one sentence, before any push, whenever the named source would not be
+// used: the graph has a sync remote, the relay already holds chunks, the live store is whole, or
+// the destination holds data. Nothing moves, and the source's credential never appears.
+func TestSeedFromRefusesWhenTheSourceWouldNotBeUsed(t *testing.T) {
+	const src = "https://seeduser:seedpass@example.invalid/old"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, s *scratch) (head string)
+		want  string
+	}{
+		{"sync remote", func(t *testing.T, s *scratch) string {
+			s.withSyncRelay(t)
+			s.shallowLive(t)
+			return s.pushedTo(t, false)
+		}, "sync remote"},
+		{"relay holds chunks", func(t *testing.T, s *scratch) string {
+			if out, err := backup.Sync(s.beadsDir, "cli"); out != backup.Pushed || err != nil {
+				t.Fatalf("Sync = %v, %v", out, err)
+			}
+			s.shallowLive(t)
+			return s.destHead(t)
+		}, "already holds data"},
+		{"live store whole", func(t *testing.T, s *scratch) string {
+			return s.pushedTo(t, false)
+		}, "is whole"},
+		{"destination holds data", func(t *testing.T, s *scratch) string {
+			s.shallowLive(t)
+			return s.pushedTo(t, true)
+		}, "destination"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScratch(t, 3, 7)
+			head := tc.setup(t, s)
+			store := backup.BackupRelayAt(s.mugicrew).Store()
+			had := hasManifest(store)
+			out, _, _, err := backup.SyncForce(s.beadsDir, "cli", src)
+			if out != backup.Failed || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("SyncForce = %v, %v; want a refusal mentioning %q", out, err, tc.want)
+			}
+			if msg := err.Error(); strings.Contains(msg, "seedpass") || strings.Contains(msg, "seeduser") || !strings.Contains(msg, "example.invalid") || strings.Contains(msg, "\n") {
+				t.Errorf("refusal %q leaks the credential or is not one sentence naming the source", msg)
+			}
+			if got := s.destHead(t); got != head {
+				t.Errorf("destination moved from %s to %s", head, got)
+			}
+			if hasManifest(store) != had {
+				t.Errorf("relay manifest presence changed from %v", had)
+			}
+		})
+	}
+}
+
+// seedSource pushes the scratch graph's whole history to a fresh file:// source and returns its url.
+func (s *scratch) seedSource(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "source")
+	os.MkdirAll(dir, 0o755)
+	s.sql(t, "CALL DOLT_REMOTE('add', 'src', 'file://"+dir+"'); CALL DOLT_PUSH('src', 'main'); CALL DOLT_REMOTE('remove', 'src')")
+	return "file://" + dir
+}
+
+// boundaryAt makes the live boundary the commit n commits below main's head (a whole harness
+// store stands in for a shallow one), returning its hash.
+func (s *scratch) boundaryAt(t *testing.T, n int) string {
+	t.Helper()
+	out := s.sql(t, fmt.Sprintf("select commit_hash from dolt_log('main') limit 1 offset %d", n))
+	h := strings.TrimSpace(strings.Split(out, "\n")[1])
+	orig := backup.LiveBoundary
+	backup.LiveBoundary = func(string) ([]string, error) { return []string{h}, nil }
+	t.Cleanup(func() { backup.LiveBoundary = orig })
+	return h
+}
+
+// A plain dolt clone of a shallow store records no ghosts but cannot walk its log past the
+// boundary, so the whole guard rests on the failed walk (and on a ghosts file where one exists).
+func TestPlainCloneOfAShallowSourceRecordsNoGhostsButCannotWalk(t *testing.T) {
+	s := newScratch(t, 5, 30)
+	src := s.seedSource(t)
+	shallow := t.TempDir()
+	sh(t, shallow, "dolt", "clone", "--depth", "2", src, "c")
+	store := filepath.Join(t.TempDir(), "store")
+	if err := backup.AdoptClone(filepath.Join(shallow, "c"), store); err != nil {
+		t.Fatal(err)
+	}
+	if !hasGhosts(store) {
+		t.Fatal("a --depth clone's store holds no ghosts")
+	}
+	c := cloneOf(t, "file://"+store)
+	if hasGhosts(c + "/.dolt/noms") {
+		t.Error("a plain clone of a shallow source records ghosts: the guard can test for them alone")
+	}
+	cmd := exec.Command("dolt", "sql", "-q", "select commit_hash from dolt_log('main')")
+	cmd.Dir = c
+	if err := cmd.Run(); err == nil {
+		t.Error("a plain clone of a shallow source walks its whole log")
+	}
+}
+
+// On a shallow live store the boundary query returns the oldest commit main holds, and a merge
+// straddling the cut gives each commit with a missing parent.
+func TestBoundaryCommitsAreThoseWithAParentMissingFromTheLog(t *testing.T) {
+	s := newScratch(t, 5, 30)
+	src := s.seedSource(t)
+	parent := t.TempDir()
+	sh(t, parent, "dolt", "clone", "--depth", "3", src, "g")
+	c := filepath.Join(parent, "g")
+	q := func() []string {
+		out := sh(t, c, "dolt", "sql", "-r", "csv", "-q", "select commit_hash, parents from dolt_log('main', '--parents')")
+		rows, err := backup.ParseRows(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return backup.BoundaryOf(rows)
+	}
+	oldest := strings.TrimSpace(strings.Split(sh(t, c, "dolt", "sql", "-r", "csv", "-q",
+		"select commit_hash from dolt_log('main') order by date asc limit 1"), "\n")[1])
+	if got := q(); len(got) != 1 || got[0] != oldest {
+		t.Fatalf("boundary = %v, want only the oldest commit %s", got, oldest)
+	}
+	// a whole store has none
+	whole := cloneOf(t, src)
+	out := sh(t, whole, "dolt", "sql", "-r", "csv", "-q", "select commit_hash, parents from dolt_log('main', '--parents')")
+	rows, _ := backup.ParseRows(out)
+	if got := backup.BoundaryOf(rows); len(got) != 0 {
+		t.Errorf("a whole store has boundary commits %v", got)
+	}
+	// a merge straddling the cut: two commits each listing a parent below it
+	if got := backup.BoundaryOf([][]string{{"m", "a, g1"}, {"a", "b"}, {"b", "g2"}, {"top", "m"}}); len(got) != 2 || got[0] != "m" || got[1] != "b" {
+		t.Errorf("boundary of a straddling merge = %v, want m and b", got)
+	}
+}
+
+// The live server's boundary read returns the oldest commit main holds when live is shallow; here
+// the harness store is whole, so it returns none.
+func TestLiveBoundaryOfAWholeStoreIsEmpty(t *testing.T) {
+	s := newScratch(t, 3, 7)
+	got, err := backup.BoundaryCommits(s.beadsDir)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("BoundaryCommits = %v, %v; want none", got, err)
+	}
+}
+
+// A --seed-from source that is shallow, unrelated, or older than the boundary is refused in one
+// sentence before adoption: the relay is not seeded, the destination does not move and no
+// ghost-free manifest appears.
+func TestSeedFromRefusesAWrongSource(t *testing.T) {
+	for _, tc := range []string{"shallow", "unrelated", "older than the boundary"} {
+		t.Run(tc, func(t *testing.T) {
+			s := newScratch(t, 4, 30)
+			var src, want string
+			var boundary string
+			switch tc {
+			case "shallow":
+				full := s.seedSource(t)
+				parent := t.TempDir()
+				sh(t, parent, "dolt", "clone", "--depth", "2", full, "c")
+				store := filepath.Join(t.TempDir(), "store")
+				if err := backup.AdoptClone(filepath.Join(parent, "c"), store); err != nil {
+					t.Fatal(err)
+				}
+				src, want = "file://"+store, "is not a whole copy of the graph's history."
+			case "unrelated":
+				d := t.TempDir()
+				sh(t, d, "dolt", "init")
+				sh(t, d, "dolt", "sql", "-q", "create table z (id int primary key)")
+				sh(t, d, "dolt", "add", ".")
+				sh(t, d, "dolt", "commit", "-m", "z")
+				r := filepath.Join(t.TempDir(), "r")
+				os.MkdirAll(r, 0o755)
+				sh(t, d, "dolt", "remote", "add", "r", "file://"+r)
+				sh(t, d, "dolt", "push", "r", "main")
+				src = "file://" + r
+			case "older than the boundary":
+				src = s.seedSource(t)
+				s.commit(t, 0)
+				s.commit(t, 0)
+			}
+			boundary = s.boundaryAt(t, 0) // the newest commit: neither an unrelated nor an older source holds it
+			if tc != "shallow" {
+				want = "does not hold the live store's boundary commit " + boundary + " on main."
+			}
+			s.shallowLive(t)
+			head := s.pushedTo(t, false)
+			out, _, source, err := backup.SyncForce(s.beadsDir, "cli", src)
+			if out != backup.Failed || err == nil || source != "" || !strings.HasSuffix(err.Error(), want) ||
+				strings.Count(err.Error(), ". ") != 0 {
+				t.Fatalf("SyncForce = %v, %q, %v; want a refusal ending %q", out, source, err, want)
+			}
+			rl := backup.BackupRelayAt(s.mugicrew)
+			if hasManifest(rl.Store()) {
+				t.Error("the relay was seeded")
+			}
+			if _, err := os.Stat(rl.Store() + ".seed"); err == nil {
+				t.Error("the scratch clone was left behind")
+			}
+			if got := s.destHead(t); got != head {
+				t.Errorf("destination moved from %s to %s", head, got)
+			}
+		})
+	}
+}
+
+// A source that holds the live boundary commit still seeds.
+func TestSeedFromAcceptsASourceHoldingTheBoundary(t *testing.T) {
+	s := newScratch(t, 4, 30)
+	src := s.seedSource(t)
+	s.boundaryAt(t, 3)
+	s.shallowLive(t)
+	out, _, source, err := backup.SyncForce(s.beadsDir, "cli", src)
+	if out != backup.Pushed || err != nil || source != src {
+		t.Fatalf("SyncForce = %v, %q, %v", out, source, err)
 	}
 }

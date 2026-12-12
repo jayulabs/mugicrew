@@ -3,6 +3,7 @@ package bddirect
 import (
 	"context"
 	"database/sql"
+	"jayulabs.org/mugicrew/internal/reap"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,7 @@ func TestRealBdProbe(t *testing.T) {
 		t.Skip("no bd on PATH")
 	}
 	g := &realGraph{t: t, dir: t.TempDir()}
+	reap.Reap(t, g.dir)
 	g.bdd = filepath.Join(g.dir, ".beads")
 	g.run("init", "--server", "--prefix", "bdct", "--non-interactive", "-q", "--skip-agents", "--skip-hooks")
 	t.Cleanup(func() { g.run("dolt", "stop") })

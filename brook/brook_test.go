@@ -123,6 +123,8 @@ func TestErrandPromptPinsGuide(t *testing.T) {
 		"merge a merge request on the Forge",
 		contract.DraftInstruction("ws-task"),
 		"mugicrew pivot raise ws-task",
+		"the Checkpoint this Errand is bound to (a `checkpoint:<id>` label",
+		"bound first, else held",
 		"git diff main...checkpoint/<id>", "git show checkpoint/<id>:<path>",
 		"unsure: Signal",
 		"Raised by Errand ws-task, step N (<title>)", "Unblocks Errand ws-task step N",
@@ -153,7 +155,7 @@ func TestErrandPromptPinsGuide(t *testing.T) {
 // Spec D6 over the rendered Errand prompt: no skill call, no ADR
 // citation, no kind-prefixed title, every crew-doc reference resolves.
 func TestErrandPromptSkillFree(t *testing.T) {
-	got := errandPrompt("mc-x")
+	got := errandPrompt(contract.Bead{ID: "mc-x", Kind: contract.KindErrand})
 	promptguard.Check(t, "task", got)
 	if refs := promptguard.CrewDocRefs(got); !slices.Contains(refs, "errand-body.md") {
 		t.Errorf("Errand prompt reads no crew doc errand-body.md (refs %q)", refs)
@@ -554,5 +556,52 @@ func TestDeployReachOrphanClosesWithoutItsCondition(t *testing.T) {
 	err, pub, _ := drRun(t, body, false, f)
 	if err != nil || len(f.reads) != 0 || len(pub) != 1 || pub[0] != "orphaned: no open bead waits on mr grp/sub/proj!7" {
 		t.Fatalf("err=%v pub=%q reads=%q", err, pub, f.reads)
+	}
+}
+
+// A bound Errand's prompt names the tree Go cut and the commit it was cut at, says the
+// Steps run there and that the guide commits and checks out nothing, and keeps the
+// no-worktree, no-commit, no-integrate rule; an unbound Errand's prompt is unchanged.
+func TestErrandPromptNamesABoundTree(t *testing.T) {
+	bound := &stubHarness{}
+	if _, err := (Brook{}).Launch(contract.WithClosingLine(stubCtx{bound}), contract.Bead{ID: "ws-task", Kind: contract.KindErrand, Tree: "/tmp/mugicrew-wt-9/wt", Sha: "0123abc"}); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	p := bound.inv.Prompt
+	for _, want := range []string{
+		"/tmp/mugicrew-wt-9/wt", "0123abc",
+		"Run every Step's commands in the\ntree at",
+		"make no\ncommits in it, and never check a branch out from it",
+		"you make no worktree, no commits and no integrate",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("bound prompt missing %q", want)
+		}
+	}
+	unbound, err := launch(t, contract.KindErrand)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if strings.Contains(unbound.inv.Prompt, "Where the Steps run") {
+		t.Error("unbound prompt carries the bound-tree section")
+	}
+	if got, want := strings.Replace(p, "## Where the Steps run", "", 1), unbound.inv.Prompt; len(got) <= len(want) {
+		t.Error("bound prompt is not an addition to the unbound one")
+	}
+}
+
+// A landed binding's prompt carries the one note: the Checkpoint landed and the Errand
+// runs at the repo root against mainline; it names no tree.
+func TestErrandPromptNotesALandedBinding(t *testing.T) {
+	h := &stubHarness{}
+	if _, err := (Brook{}).Launch(contract.WithClosingLine(stubCtx{h}), contract.Bead{ID: "ws-task", Kind: contract.KindErrand, Landed: "cp-1"}); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	p := h.inv.Prompt
+	if strings.Count(p, "has landed") != 1 || !strings.Contains(p, "cp-1") || !strings.Contains(p, "against mainline") {
+		t.Errorf("landed prompt lacks the one note:\n%s", p)
+	}
+	if strings.Contains(p, "tree at") {
+		t.Error("landed prompt names a tree")
 	}
 }

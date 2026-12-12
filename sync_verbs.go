@@ -12,6 +12,10 @@ import (
 // longer, and a failure or a timeout proceeds (Spec mc-wuaek.10 D7, FR 21–22).
 const verbSyncTimeout = 15 * time.Second
 
+// launchSyncTimeout bounds the sync before a HITL launch, as the TUI's does: it never
+// blocks the launch for longer, and a failure or a timeout proceeds.
+const launchSyncTimeout = 10 * time.Second
+
 // autoSync is graphsync.Auto on this graph; a var so tests replace it. A graph with no
 // sync remote makes it a silent no-op.
 var autoSync = func(trigger string, timeout time.Duration) {

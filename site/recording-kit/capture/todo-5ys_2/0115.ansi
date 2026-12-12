@@ -1,0 +1,29 @@
+
+
+[38;2;153;153;153m[48;2;55;55;55m❯ [38;2;255;255;255mOne todos.json in the user data dir.[39m
+
+[38;2;255;255;255m[49m●[39m That settles the format and the location. Here's how I read your answer:
+  - [1mQ1:[0m JSON.
+  - [1mQ2:[0m the file is named [38;2;177;185;249mtodos.json[39m and lives in the user data directory.
+  - [1mQ3:[0m "one" means a single file with no override.
+
+  Go's standard library has no [38;2;177;185;249mUserDataDir[39m (it only has [38;2;177;185;249mUserConfigDir[39m and [38;2;177;185;249mUserCacheDir[39m), so "user data dir" needs an
+  exact rule. Please confirm the details below, and answer Q4–Q7, which are still open.
+
+  ❓ [1mQ1′: Version field.[0m Does the JSON carry a version, as in [38;2;177;185;249m{"version": 1, "todos": [{"text": "...", "done": false}]}[39m?
+  The alternative is a bare array, [38;2;177;185;249m[{"text": "...", "done": false}][39m.
+
+  ➡️ Include the version field. It costs one line and lets the format change later without guessing.
+
+  ---
+
+  ❓ [1mQ2′: What "user data dir" means.[0m Is it [38;2;177;185;249m$XDG_DATA_HOME/todo/todos.json[39m, falling back to
+  [38;2;177;185;249m~/.local/share/todo/todos.json[39m when [38;2;177;185;249mXDG_DATA_HOME[39m is unset or empty? The app would create the [38;2;177;185;249mtodo/[39m folder on the
+  first save.
+
+
+[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────── todo-5ys.2 ─
+[38;2;153;153;153m❯ [39m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [36mwt[38;2;153;153;153m [1m[34mgit:([31meffort/todo-5ys.2[34m)[0m
+

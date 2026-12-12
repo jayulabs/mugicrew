@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"jayulabs.org/mugicrew/bd"
+	"jayulabs.org/mugicrew/claudeenv"
 	"jayulabs.org/mugicrew/contexts"
 	"jayulabs.org/mugicrew/contract"
 	"jayulabs.org/mugicrew/eventlog"
@@ -111,6 +112,8 @@ const envFileVar = "MUGICREW_ENV_FILE"
 // it captured at its own start, and a tmux client command is too small to carry
 // the env inline, so the pane's hitl-run reads it from here. KEY=VAL entries are
 // NUL-separated, like /proc/self/environ, so a newline in a value survives.
+// The launcher's CLAUDE* variables outside claudeenv's keep-list are dropped too,
+// so a crew session never acts with its launcher's session id, socket or token.
 // extra (an AgentCommand's profile Env) follows the launcher's env, so applying
 // the file in order lets it win (ADR 0125): a credential rides here, never in
 // argv.
@@ -124,7 +127,7 @@ func writeEnvFile(extra map[string]string) (string, error) {
 // writeEnvFileWithout is writeEnvFile with every inherited entry of the named
 // variables dropped before extra is added, so extra is their only source.
 func writeEnvFileWithout(extra map[string]string, drop ...string) (string, error) {
-	env := slices.DeleteFunc(withoutLauncherOnly(noTMUX(os.Environ())), func(kv string) bool {
+	env := slices.DeleteFunc(claudeenv.Scrub(withoutLauncherOnly(noTMUX(os.Environ()))), func(kv string) bool {
 		k, _, _ := strings.Cut(kv, "=")
 		return slices.Contains(drop, k)
 	})
@@ -649,6 +652,11 @@ func resumePane(pane []string) []string {
 // would fall back to $HOME. A repo-root leaf ("" worktree) resumes from the repo
 // root. Attach with SwitchTo.
 func Resume(b bd.Bead, s Info, h contract.Harness) error {
+	if d, rerr := route.Route(b); rerr == nil && d.Reads {
+		// A bound Errand's tree goes at every session end and its old transcript names it:
+		// a resume would replay a stale prompt, so it is relaunched instead.
+		return fmt.Errorf("%s is a bound Errand: relaunch it, don't resume", b.ID)
+	}
 	sock, err := serverSocket()
 	if err != nil {
 		return err
@@ -667,10 +675,8 @@ func Resume(b bd.Bead, s Info, h contract.Harness) error {
 		if _, err := os.Stat(cwd); err != nil {
 			return fmt.Errorf("worktree %s is gone: %w", cwd, err)
 		}
-	} else {
-		if cwd, err = git.RepoRoot(); err != nil {
-			return err
-		}
+	} else if cwd, err = git.RepoRoot(); err != nil {
+		return err
 	}
 	env, err := writeEnvFile(ac.Env)
 	if err != nil {
@@ -748,7 +754,22 @@ func Kill(name string) error {
 // is free again. An effort/<id> with nothing ahead of its container goes too, so
 // it never holds the container's drain (Spec FR 53). A failed kill
 // removes nothing. A repo-root leaf ("" worktree) has no tree to remove.
-func Drop(b bd.Bead, s Info) error {
+func Drop(b bd.Bead, s Info) error { return drop(b, s, true) }
+
+// AfterKillError is a drop's failure once the session was already killed (removing
+// its Drafts, tree or empty effort branch): the session is gone, so the drop counts,
+// unlike a failed kill, which returns its error bare.
+type AfterKillError struct{ Err error }
+
+func (e *AfterKillError) Error() string { return e.Err.Error() }
+func (e *AfterKillError) Unwrap() error { return e.Err }
+
+// Reset is Drop that keeps b's Drafts: the session and its tree go, the Drafts stay
+// drafted-by b for a relaunched session's clean exit to publish. It is a bound
+// Errand's enter on an exited session, which relaunches afresh rather than resumes.
+func Reset(b bd.Bead, s Info) error { return drop(b, s, false) }
+
+func drop(b bd.Bead, s Info, drafts bool) error {
 	sock, err := serverSocket()
 	if err != nil {
 		return err
@@ -756,7 +777,18 @@ func Drop(b bd.Bead, s Info) error {
 	if err := killSession(sock, []string{"kill-session", "-t", exact(tmuxName(b.ID))}); err != nil {
 		return err
 	}
-	err = DropDrafts(b, bd.UnderClaim(b.ID)) // both run: the session is gone, so a retried drop can't kill again
+	if err := afterKill(b, s, drafts); err != nil {
+		return &AfterKillError{Err: err}
+	}
+	return nil
+}
+
+// afterKill is drop past the kill: the Drafts, the tree and the empty effort branch.
+func afterKill(b bd.Bead, s Info, drafts bool) error {
+	var err error
+	if drafts {
+		err = DropDrafts(b, bd.UnderClaim(b.ID)) // both run: the session is gone, so a retried drop can't kill again
+	}
 	if s.Worktree == "" {
 		return err
 	}
@@ -1183,6 +1215,7 @@ type Info struct {
 	Waiting           Waiting
 	Closing           bool      // a live pane whose hitl-run close is running (ADR 0108 §2)
 	AutoExit          time.Time // its armed Auto-exit deadline, @autofinish (ADR 0111); zero is disarmed
+	Pane              string    // the agent pane's tmux id (%N): the window's top-left pane, whichever pane is active
 }
 
 // Waiting is a session's waiting bit, its @waiting option (ADR 0099 §3): what the
@@ -1214,8 +1247,13 @@ func Live(sessions map[string]Info) int {
 	return n
 }
 
+// agentPane is a format naming the window's agent pane: its top-left one, the layout rule
+// (bead-detail and prototype panes split below it, the doc and Watch panes to its right).
+// It holds whichever pane is active, and after the agent exited under remain-on-exit.
+const agentPane = "#{P:#{?#{&&:#{pane_at_top},#{pane_at_left}},#{pane_id},}}"
+
 // listFormat is the list-sessions -F row parseList reads, tab-separated.
-const listFormat = "#{@bead}\t#{@session}\t#{@worktree}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{@waiting}\t#{@closing}\t#{@autofinish}\t#{@profile}"
+const listFormat = "#{@bead}\t#{@session}\t#{@worktree}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{@waiting}\t#{@closing}\t#{@autofinish}\t#{@profile}\t" + agentPane
 
 // Sessions reads the repo's mugicrew tmux server's session table, keyed by bead id
 // — the only liveness source (ADR 0036 §1, §4–5). No tmux, or a server that isn't
@@ -1279,10 +1317,10 @@ func parseList(out string) map[string]Info {
 	m := map[string]Info{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 10 || f[0] == "" {
+		if len(f) != 11 || f[0] == "" {
 			continue
 		}
-		s := Info{Session: f[1], Worktree: f[2], Profile: f[9], State: Alive}
+		s := Info{Session: f[1], Worktree: f[2], Profile: f[9], Pane: f[10], State: Alive}
 		if f[3] == "1" {
 			s.State = Exited
 		}
@@ -1401,3 +1439,6 @@ func setSessionMouse(sock, target string, on bool) error {
 	}
 	return nil
 }
+
+// SocketPath is the repo's mugicrew tmux server socket, for a caller that reports it.
+func SocketPath() (string, error) { return socket() }

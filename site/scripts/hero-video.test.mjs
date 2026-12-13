@@ -17,8 +17,8 @@ const video = (attrs = GOOD_VIDEO_ATTRS, src = MP4) =>
   `<div data-recording="hero-loop"><video ${attrs}><source src="${src}" type="video/mp4"></video></div>`;
 const DESCRIPTION = '<p>mugicrew helps you build in your repository with a well-defined process.</p>';
 const OPEN_SOURCE = '<p>Free and open-source forever.</p>';
-const LEARN = '<a href="/mugicrew/learn">Start learning &rarr;</a>';
-const INSTALL_LINK = '<a href="/mugicrew/try/install">or install it now &rarr;</a>';
+const LEARN = '<a href="/mugicrew/learn/">Start learning &rarr;</a>';
+const INSTALL_LINK = '<a href="/mugicrew/try/install/">or install it now &rarr;</a>';
 const CTAS = `<div>${LEARN}${INSTALL_LINK}</div>`;
 const strip = (headings = ONE_LINER_HEADINGS) =>
   `<ul>${headings.map((h) => `<li><strong>${h}</strong><span>x</span></li>`).join('')}</ul>`;
@@ -33,7 +33,7 @@ const page = ({
   oneLiners = strip(),
   extra = '',
 } = {}) =>
-  `<nav><a href="/mugicrew/workspace">Workspace</a><a href="/mugicrew/try/install">Install</a></nav><div class="main-wrapper"><main><h1>mugicrew</h1><p id="what-it-is">Build</p>${description}${openSource}${ctas}${recording}${oneLiners}${extra}</main></div><footer><a href="/mugicrew/game">Game</a></footer>`;
+  `<nav><a href="/mugicrew/workspace/">Workspace</a><a href="/mugicrew/try/install/">Install</a></nav><div class="main-wrapper"><main><h1>mugicrew</h1><p id="what-it-is">Build</p>${description}${openSource}${ctas}${recording}${oneLiners}${extra}</main></div><footer><a href="/mugicrew/game/">Game</a></footer>`;
 
 function site(html, { built = true } = {}) {
   const d = tmp();
@@ -60,7 +60,7 @@ test('checkHero wants the hero loop playing as a muted looping MP4 with a poster
 });
 
 test('checkHero fails on retired doors and spine', () => {
-  assert.ok(checkHero(site(page({ extra: '<a href="/mugicrew/workspace">Course 01</a>' }))).includes('index.html: link to /workspace is back'));
+  assert.ok(checkHero(site(page({ extra: '<a href="/mugicrew/workspace/">Course 01</a>' }))).includes('index.html: link to /workspace is back'));
   assert.ok(checkHero(site(page({ extra: '<div id="doors"></div>' }))).includes('index.html: lens doors are back'));
   assert.ok(checkHero(site(page({ extra: '<svg class="chart-figure"></svg>' }))).includes('index.html: spine figure is back'));
 });

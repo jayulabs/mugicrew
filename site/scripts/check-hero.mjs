@@ -12,7 +12,7 @@ import { run } from './lib.mjs';
 
 // Markers in document order: [name, test] where test finds the marker's index.
 const link = (to, text) => (html) => {
-  const m = new RegExp(`<a [^>]*href="[^"]*${to}"[^>]*>(?:(?!</a>).)*${text ?? ''}`, 's').exec(html);
+  const m = new RegExp(`<a [^>]*href="[^"]*${to}/?"[^>]*>(?:(?!</a>).)*${text ?? ''}`, 's').exec(html);
   return m ? m.index : -1;
 };
 export const ONE_LINER_HEADINGS = [

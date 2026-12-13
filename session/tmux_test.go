@@ -760,7 +760,7 @@ func TestStartArgs(t *testing.T) {
 	assertBar(t, args, "○ GRILLING P0 · Grill ##1 · mc-a.2")
 	assertUnmarks(t, args)
 	// -c is a tmux format too: a # in the cwd is escaped, in launch and respawn alike.
-	for _, a := range [][]string{launchArgs("s", "/w#t", nil, t1), respawnArgs("s", "/w#t", nil, t1.bead)} {
+	for _, a := range [][]string{launchArgs("s", "/w#t", nil, t1), respawnArgs("s", "%1", "/w#t", nil, t1.bead)} {
 		if i := slices.Index(a, "-c"); i < 0 || a[i+1] != "/w##t" {
 			t.Errorf("-c not escaped in %v", a)
 		}
@@ -1305,6 +1305,7 @@ func TestParseList(t *testing.T) {
 		"ws-13\tsid-l\t\t1\t1\t\t\t\t\tdeepseek\t\n" +
 		"ws-14\tsid-m\t\t0\t\t\t\t\t\t\t%714\n" +
 		"ws-15\tsid-n\t\t0\t\t\t\t\t\t\n" + // an old-width row: malformed, skipped
+		"ws-16\tsid-o\t\t\t\t\t\t1\t\t\t%9\n" +
 		"\t\t\t0\t\t\t\t\t\t\t\n"
 	got := parseList(out)
 	want := map[string]Info{
@@ -1328,6 +1329,8 @@ func TestParseList(t *testing.T) {
 		"ws-13": {Session: "sid-l", State: Exited, RC: 1, Profile: "deepseek"},
 		// The agent pane id, the last column; empty (none found) stays empty.
 		"ws-14": {Session: "sid-m", State: Alive, Pane: "%714"},
+		// No agent pane left (empty pane-dead column): exited, status 0, never Closing.
+		"ws-16": {Session: "sid-o", State: Exited, Pane: "%9"},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("parseList = %+v, want %+v", got, want)
@@ -1353,7 +1356,8 @@ func TestMarkClosingRealTmux(t *testing.T) {
 	socket = func() (string, error) { return sock, nil }
 	t.Cleanup(func() { socket = origSock; tmuxCmd(sock, "kill-server").Run() })
 	pane, err := tmuxCmd(sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-c", "-P", "-F", "#{pane_id}",
-		";", "set-option", "-t", "=mc-c:", "@bead", "mc-c").CombinedOutput()
+		";", "set-option", "-t", "=mc-c:", "@bead", "mc-c",
+		";", "set-option", "-p", "-t", "=mc-c:", "remain-on-exit", "failed").CombinedOutput()
 	if err != nil {
 		t.Fatalf("tmux new-session: %v: %s", err, pane)
 	}
@@ -1406,10 +1410,10 @@ func TestResume(t *testing.T) {
 	}
 
 	pane := resumePane(paneArgs("/abs/mugicrew", sessionTags{bd.Bead{ID: "g"}, "s1", "/wt", ""}, "/run/argv", "/run/env"))
-	args := respawnArgs(tmuxName("mc-a.2"), "/wt", pane, bd.Bead{ID: "mc-a.2", Title: "Grill #1"})
+	args := respawnArgs(tmuxName("mc-a.2"), "%7", "/wt", pane, bd.Bead{ID: "mc-a.2", Title: "Grill #1"})
 	assertEnvArg(t, args)
 	got := strings.Join(args, " ")
-	if want := "set-option -p -t =mc-a_2: remain-on-exit failed ; respawn-pane -t =mc-a_2: -c /wt -- /abs/mugicrew hitl-run --resume --bead=g --parent= --crewmate= --kind= --session=s1 --worktree=/wt --argv-file=/run/argv --env-file=/run/env ; "; !strings.HasPrefix(got, want) {
+	if want := "set-option -p -t %7 remain-on-exit failed ; respawn-pane -t %7 -c /wt -- /abs/mugicrew hitl-run --resume --bead=g --parent= --crewmate= --kind= --session=s1 --worktree=/wt --argv-file=/run/argv --env-file=/run/env ; "; !strings.HasPrefix(got, want) {
 		t.Errorf("respawn argv =\n%s\nwant prefix\n%s", got, want)
 	}
 	// A resumed session gets the same bar and key table as a launch (ADR 0066 §3).

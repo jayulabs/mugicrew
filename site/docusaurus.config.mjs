@@ -37,7 +37,7 @@ export default {
   tagline: 'Chart the fog before you build.',
   url: 'https://jayulabs.github.io',
   baseUrl: '/mugicrew/',
-  trailingSlash: false,
+  trailingSlash: true,
   favicon: 'img/compass-rose.svg',
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',

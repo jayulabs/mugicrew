@@ -10,16 +10,16 @@ import { run } from './lib.mjs';
 import { noiseErrors } from '../recording-kit/session.mjs';
 
 const SIDEBAR = /<[a-z]+[^>]*class="[^"]*theme-doc-sidebar-container/;
-const LEARN_ITEM = /<a[^>]*class="[^"]*navbar__link[^"]*"[^>]*href="[^"]*\/learn"[^>]*>\s*Learn\s*<\/a>/;
+const LEARN_ITEM = /<a[^>]*class="[^"]*navbar__link[^"]*"[^>]*href="[^"]*\/learn\/?"[^>]*>\s*Learn\s*<\/a>/;
 const FORBIDDEN_LINK = /href="[^"]*(?:\/docs\/adr\/|\/adr\/\d|crewdocs)[^"]*"/;
 
 // The five diagrams Learn draws for the to-do example, each under its section's <h2>.
 export const DIAGRAMS = [
-  { page: 'learn/tutorial/meet-the-tui.html', heading: 'The Signal', title: 'The spine' },
-  { page: 'learn/tutorial/survey-the-fog.html', heading: 'What the Survey left', title: 'Fog on the to-do Chart' },
-  { page: 'learn/tutorial/approve-and-land-the-chart.html', heading: 'Watch the Chart land', title: 'Branch topology' },
-  { page: 'learn/tutorial/the-spec-and-the-checkpoint.html', heading: 'The Checkpoint and its Builds', title: 'Checkpoint lifecycle' },
-  { page: 'learn/tutorial/run-what-you-built.html', heading: 'What you walked', title: 'The walked chain' },
+  { page: 'learn/tutorial/meet-the-tui/index.html', heading: 'The Signal', title: 'The spine' },
+  { page: 'learn/tutorial/survey-the-fog/index.html', heading: 'What the Survey left', title: 'Fog on the to-do Chart' },
+  { page: 'learn/tutorial/approve-and-land-the-chart/index.html', heading: 'Watch the Chart land', title: 'Branch topology' },
+  { page: 'learn/tutorial/the-spec-and-the-checkpoint/index.html', heading: 'The Checkpoint and its Builds', title: 'Checkpoint lifecycle' },
+  { page: 'learn/tutorial/run-what-you-built/index.html', heading: 'What you walked', title: 'The walked chain' },
 ];
 
 // The section under `heading`: from its <h2> to the next <h2>, or null.
@@ -32,7 +32,7 @@ function section(html, heading) {
 }
 
 // The header is asserted elsewhere; only the page body is searched.
-const LENS_LINK = /href="[^"]*\/(?:workspace|framework|game)(?:[#?"][^"]*)?"/;
+const LENS_LINK = /href="[^"]*\/(?:workspace|framework|game)\/?(?:[#?"][^"]*)?"/;
 const SURFACE_TABS = /role="tablist"|class="[^"]*\btabs-container\b/;
 const PRONOUN = /\b(?:he|him|his|she|her)\b/i;
 const TUTORIAL_LINK = /href="[^"]*TUTORIAL-[^"]*"/;
@@ -41,8 +41,8 @@ export const UNFILLED = [/\[(?:snapshot|diagram|recording|session stills?|sessio
 const PAGINATION_LINK = /<a\b[^>]*class="[^"]*\bpagination-nav__link--(prev|next)\b[^"]*"[^>]*href="([^"]*)"|<a\b[^>]*href="([^"]*)"[^>]*class="[^"]*\bpagination-nav__link--(prev|next)\b[^"]*"/g;
 
 // The reading order: the landing page, sections 0-10, then G1-G3. Every other Learn page is Reference.
-const ORDER = ['learn.html', ...LEARN_ROUTES.filter((r) => r.startsWith('learn/tutorial/') || r.startsWith('learn/going-further/'))];
-const routeOf = (r) => '/' + r.replace(/\.html$/, '');
+const ORDER = ['learn/index.html', ...LEARN_ROUTES.filter((r) => r.startsWith('learn/tutorial/') || r.startsWith('learn/going-further/'))];
+const routeOf = (r) => '/' + r.replace(/index\.html$/, '');
 
 // The page's previous and next hrefs, with the site's base path removed.
 function pagination(html) {
@@ -57,20 +57,20 @@ const DOOR = (html, to) => new RegExp(`<a\\b[^>]*class="[^"]*\\blearn-door\\b[^"
 
 export function landingErrors(html) {
   const errs = [];
-  if (!DOOR(html, '/learn/tutorial/set-up-to-follow-along')) errs.push('learn.html: no Follow along door to section 0');
-  if (!DOOR(html, '/learn/tutorial/meet-the-tui')) errs.push('learn.html: no Just read door to section 1');
+  if (!DOOR(html, '/learn/tutorial/set-up-to-follow-along/')) errs.push('learn/index.html: no Follow along door to section 0');
+  if (!DOOR(html, '/learn/tutorial/meet-the-tui/')) errs.push('learn/index.html: no Just read door to section 1');
   const cols = [...html.matchAll(/<section\b[^>]*class="[^"]*\blearn-columns__col\b[^"]*"[^>]*>([\s\S]*?)<\/section>/g)].map((m) => m[1]);
-  if (cols.length !== 3) errs.push(`learn.html: ${cols.length} page columns, want 3`);
+  if (cols.length !== 3) errs.push(`learn/index.html: ${cols.length} page columns, want 3`);
   const want = [
     ['Tutorial', LEARN_ROUTES.filter((r) => r.startsWith('learn/tutorial/'))],
     ['Going further', LEARN_ROUTES.filter((r) => r.startsWith('learn/going-further/'))],
-    ['Reference', LEARN_ROUTES.filter((r) => r !== 'learn.html' && !/^learn\/(tutorial|going-further)\//.test(r))],
+    ['Reference', LEARN_ROUTES.filter((r) => r !== 'learn/index.html' && !/^learn\/(tutorial|going-further)\//.test(r))],
   ];
   want.forEach(([name, routes], i) => {
     if (!cols[i]) return;
-    if (!new RegExp(`<h3[^>]*>\\s*${name}\\s*<`).test(cols[i])) errs.push(`learn.html: column ${i + 1} is not ${name}`);
+    if (!new RegExp(`<h3[^>]*>\\s*${name}\\s*<`).test(cols[i])) errs.push(`learn/index.html: column ${i + 1} is not ${name}`);
     const got = hrefs(cols[i]);
-    for (const r of routes) if (!got.includes(routeOf(r))) errs.push(`learn.html: ${name} column does not list ${routeOf(r)}`);
+    for (const r of routes) if (!got.includes(routeOf(r))) errs.push(`learn/index.html: ${name} column does not list ${routeOf(r)}`);
   });
   return errs;
 }
@@ -105,7 +105,7 @@ export function stepperErrors(rendered, page) {
 }
 
 // The annotated snapshots: a built page must carry each callout its manifest entry names, in order.
-export const CALLOUT_FIGS = [{ page: 'learn/tutorial/track-your-checkpoint-to-its-land.html', figure: 'exec-landing' }];
+export const CALLOUT_FIGS = [{ page: 'learn/tutorial/track-your-checkpoint-to-its-land/index.html', figure: 'exec-landing' }];
 
 export function calloutErrors(rendered, page, figure, callouts) {
   const got = [...rendered.matchAll(/data-callout="([^"]*)"/g)].map((m) => m[1]);
@@ -115,18 +115,18 @@ export function calloutErrors(rendered, page, figure, callouts) {
 
 // Learn pages that carry a stepper, and its step count in the kit's manifest.
 export const STEPPERS = [
-  { page: 'learn/tutorial/start-the-loop.html', stepper: 'grilling-row' },
-  { page: 'learn/tutorial/track-your-checkpoint-to-its-land.html', stepper: 'checkpoint-word' },
+  { page: 'learn/tutorial/start-the-loop/index.html', stepper: 'grilling-row' },
+  { page: 'learn/tutorial/track-your-checkpoint-to-its-land/index.html', stepper: 'checkpoint-word' },
 ];
 
 // Session-still steppers (stills.json): page and stepper name; each must render all its steps.
 export const STILL_STEPPERS = [
-  { page: 'learn/tutorial/triage.html', stepper: 'triage-stepper' },
-  { page: 'learn/tutorial/survey-the-fog.html', stepper: 'survey' },
-  { page: 'learn/tutorial/start-the-loop.html', stepper: 'grilling-session' },
-  { page: 'learn/tutorial/start-the-loop.html', stepper: 'prototype' },
-  { page: 'learn/tutorial/approve-and-land-the-chart.html', stepper: 'chart-approval' },
-  { page: 'learn/tutorial/approve-the-checkpoint.html', stepper: 'checkpoint-approval' },
+  { page: 'learn/tutorial/triage/index.html', stepper: 'triage-stepper' },
+  { page: 'learn/tutorial/survey-the-fog/index.html', stepper: 'survey' },
+  { page: 'learn/tutorial/start-the-loop/index.html', stepper: 'grilling-session' },
+  { page: 'learn/tutorial/start-the-loop/index.html', stepper: 'prototype' },
+  { page: 'learn/tutorial/approve-and-land-the-chart/index.html', stepper: 'chart-approval' },
+  { page: 'learn/tutorial/approve-the-checkpoint/index.html', stepper: 'checkpoint-approval' },
 ];
 
 export function checkLearn(dir) {
@@ -209,7 +209,7 @@ export function checkLearn(dir) {
     if (stackedCount(html, stepper) !== want) errs.push(`${page}: no stepper ${stepper} of ${want} figures`);
     errs.push(...stepperErrors(html, page));
   }
-  const landing = read('learn.html');
+  const landing = read('learn/index.html');
   if (landing !== null) errs.push(...landingErrors(landing));
   for (const r of LEARN_ROUTES) {
     const html = read(r);

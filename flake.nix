@@ -59,7 +59,13 @@
           # The git package's tests shell out to a real `git`; without it in the
           # check sandbox `go test ./...` fails and the build never produces a
           # binary. forge's process-group test reads its pgid with `ps`.
-          nativeCheckInputs = [ pkgs.git pkgs.procps ];
+          # tmux (nixpkgs' current) lets the real-tmux tests run here instead of
+          # skipping; the 3.4 floor runs in checks.tmux-floor. less is the pager
+          # the F1 menu's bead pane pipes into, which keeps that pane alive.
+          # Check inputs are part of the derivation, so adding tmux and less
+          # changed the outPath once. A doc-only land keeps it, because the
+          # source fileset excludes docs.
+          nativeCheckInputs = [ pkgs.git pkgs.procps pkgs.tmux pkgs.less ];
           # contract.NewInvocation materializes the Crew docs under
           # os.UserCacheDir(); the sandbox HOME (/homeless-shelter) is unwritable.
           # The tui test binary's instruction guard is armed here; its rules are
@@ -68,6 +74,9 @@
           # MUGICREW_TUI_CPU_LOG makes every gate run log its reading.
           preCheck = ''
             export HOME="$TMPDIR"
+            # tmux replaces non-ASCII with "_" without a UTF-8 locale, and the
+            # real-tmux tests read non-ASCII separators and borders.
+            export LANG=C.UTF-8
             export MUGICREW_TUI_CPU_GUARD=1
             # go test drops a passing package's stderr; the guard also appends its reading here.
             export MUGICREW_TUI_CPU_LOG="$TMPDIR/tui-cpu.log"
@@ -80,6 +89,49 @@
             GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./...
           '';
         };
+
+        # The tmux floor (ADR 0303), defined once: nixpkgs' tmux on the 3.4
+        # release source. Moving the floor is this one definition (version and
+        # hash). The override builds against current nixpkgs dependencies, so
+        # no second nixpkgs input is needed.
+        tmuxFloor = pkgs.tmux.overrideAttrs (_: rec {
+          version = "3.4";
+          src = pkgs.fetchurl {
+            url = "https://github.com/tmux/tmux/releases/download/${version}/tmux-${version}.tar.gz";
+            hash = "sha256-VRq43qC/UFwK1re7Ne9WfN3gzLhDV98ULCVPNaI+Gao=";
+          };
+        });
+
+        # Real-tmux tests on the floor tmux. Reuses the mugicrew package's
+        # source and vendored modules (overrideAttrs on it: no re-vendoring),
+        # builds nothing, and only runs `go test -v` on the packages found at
+        # run time whose tests use the shared `exec.LookPath("tmux")` lookup, so a
+        # new real-tmux package needs no list edit. The TUI CPU guard is not armed.
+        tmuxFloorCheck = mugicrew.overrideAttrs (old: {
+          pname = "mugicrew-tmux-floor";
+          nativeCheckInputs = [ tmuxFloor pkgs.git pkgs.procps pkgs.less ];
+          doCheck = true;
+          dontBuild = true;
+          # No binary: the check just records success.
+          installPhase = "touch $out";
+          checkPhase = ''
+            runHook preCheck
+            v=$(tmux -V)
+            echo "$v"
+            [ "$v" = "tmux ${tmuxFloor.version}" ] || { echo "floor tmux is not ${tmuxFloor.version}" >&2; exit 1; }
+            pkgs=$(grep -rl --include='*_test.go' 'exec.LookPath("tmux")' . \
+              | xargs -r -n1 dirname | sort -u)
+            [ -n "$pkgs" ] || { echo "no real-tmux test packages found" >&2; exit 1; }
+            echo "real-tmux packages:" $pkgs
+            go test -v $pkgs
+            runHook postCheck
+          '';
+          preCheck = ''
+            export HOME="$TMPDIR"
+            export LANG=C.UTF-8 # as the main build: tmux needs a UTF-8 locale
+          '';
+          postCheck = "";
+        });
 
         # The site's whole `npm test` (unit suite, docusaurus build, every
         # check-* guard and the denylist), hermetic: Nix node, node_modules from
@@ -141,6 +193,7 @@
       in
       {
         checks.site = site;
+        checks.tmux-floor = tmuxFloorCheck;
         packages.mugicrew = mugicrew;
         packages.default = mugicrew;
       }

@@ -619,9 +619,11 @@ func Start(b bd.Bead, ac contract.AgentCommand) error {
 // the respawn, so a pane that dies at once is kept), so a pane
 // launched by an older mugicrew under the global setting keeps failures too, and
 // the bar is set afresh for b, so a session launched by an older mugicrew gets it,
-// and the waiting bit and Closing mark are unset.
-func respawnArgs(sess, cwd string, pane []string, b bd.Bead) []string {
-	args := append(keepFailedArgs(sess)[1:], ";", "respawn-pane", "-t", exact(sess)+":", "-c", literal(cwd))
+// and the waiting bit and Closing mark are unset. Both pane commands target
+// agentPane (a pane id from agentPaneID), never the session, which tmux would
+// resolve to the active pane — maybe a sibling.
+func respawnArgs(sess, agentPane, cwd string, pane []string, b bd.Bead) []string {
+	args := append([]string{"set-option", "-p", "-t", agentPane, "remain-on-exit", "failed"}, ";", "respawn-pane", "-t", agentPane, "-c", literal(cwd))
 	return append(append(append(appendPane(append(args, "--"), pane), ";"), setArgs(sess, bar(b))...), unmarkArgs(sess)...)
 }
 
@@ -688,11 +690,31 @@ func Resume(b bd.Bead, s Info, h contract.Harness) error {
 		return err
 	}
 	pane := resumePane(paneArgs(exe, sessionTags{b, ac.SessionID, s.Worktree, s.Profile}, argv, env))
-	if err := runTmux(sock, respawnArgs(tmuxName(b.ID), cwd, pane, b)); err != nil {
+	agentPane, err := agentPaneID(sock, tmuxName(b.ID))
+	if err != nil {
+		removeFiles(env, argv)
+		return fmt.Errorf("%s: %w", b.ID, err)
+	}
+	if err := runTmux(sock, respawnArgs(tmuxName(b.ID), agentPane, cwd, pane, b)); err != nil {
 		removeFiles(env, argv) // no pane took it
 		return err
 	}
 	return nil
+}
+
+// agentPaneID is the pane id of session sess's agent pane — the one marked
+// remain-on-exit failed (ADR 0037 §2) — read in one tmux call against the exact
+// session. A session with no marked pane has no agent pane to resume: an error.
+func agentPaneID(sock, sess string) (string, error) {
+	out, err := tmuxCmd(sock, "display-message", "-p", "-t", exact(sess)+":", agentPaneCol("pane_id")).Output()
+	if err != nil {
+		return "", fmt.Errorf("tmux: %w", err)
+	}
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", fmt.Errorf("session %s has no agent pane to resume: drop or kill it", sess)
+	}
+	return id, nil
 }
 
 // DropDrafts deletes the Drafts of b's dropped or gone session (ADR 0059 §6),
@@ -1252,8 +1274,15 @@ func Live(sessions map[string]Info) int {
 // It holds whichever pane is active, and after the agent exited under remain-on-exit.
 const agentPane = "#{P:#{?#{&&:#{pane_at_top},#{pane_at_left}},#{pane_id},}}"
 
+// agentPaneCol is a tmux pane loop reading format variable v off the agent pane —
+// the one pane whose remain-on-exit option is failed (ADR 0037 §2) — whichever pane
+// in the window is active. It is empty when no pane is marked.
+func agentPaneCol(v string) string {
+	return "#{P:#{?#{==:#{remain-on-exit},failed},#{" + v + "},}}"
+}
+
 // listFormat is the list-sessions -F row parseList reads, tab-separated.
-const listFormat = "#{@bead}\t#{@session}\t#{@worktree}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{@waiting}\t#{@closing}\t#{@autofinish}\t#{@profile}\t" + agentPane
+var listFormat = "#{@bead}\t#{@session}\t#{@worktree}\t" + agentPaneCol("pane_dead") + "\t" + agentPaneCol("pane_dead_status") + "\t" + agentPaneCol("pane_dead_signal") + "\t#{@waiting}\t#{@closing}\t#{@autofinish}\t#{@profile}\t" + agentPane
 
 // Sessions reads the repo's mugicrew tmux server's session table, keyed by bead id
 // — the only liveness source (ADR 0036 §1, §4–5). No tmux, or a server that isn't
@@ -1287,6 +1316,42 @@ func listSessions(format string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return listOn(sock, format)
+}
+
+// nudgeBound and nudgePause bound how long a listing waits for an unreaped agent pane's
+// exit status: at most nudgeBound no-op jobs, nudgePause apart (about half a second).
+const (
+	nudgeBound = 5
+	nudgePause = 100 * time.Millisecond
+)
+
+// listOn is listSessions on the server at sock. While a listing's agent pane is dead with
+// no exit status yet, a no-op job makes the server reap its children and the listing is
+// read again, up to nudgeBound times (see unreaped).
+func listOn(sock, format string) (string, error) {
+	return listSettled(
+		func() (string, error) { return listOnce(sock, format) },
+		func() error { return tmuxCmd(sock, "run-shell", "true").Run() },
+		nudgePause)
+}
+
+// listSettled is listOn's loop over a list and a nudge: it returns the first listing that
+// is not unreaped, else the last one once nudgeBound nudges are spent. A failed nudge
+// ends it with the latest listing.
+func listSettled(list func() (string, error), nudge func() error, pause time.Duration) (string, error) {
+	out, err := list()
+	for n := 0; n < nudgeBound && err == nil && unreaped(out); n++ {
+		if nudge() != nil {
+			break
+		}
+		time.Sleep(pause)
+		out, err = list()
+	}
+	return out, err
+}
+
+func listOnce(sock, format string) (string, error) {
 	var stderr strings.Builder
 	cmd := tmuxCmd(sock, "list-sessions", "-F", format)
 	cmd.Stderr = &stderr
@@ -1298,6 +1363,20 @@ func listSessions(format string) (string, error) {
 		return "", fmt.Errorf("tmux list-sessions: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return string(out), nil
+}
+
+// unreaped reports whether a listFormat row has a dead agent pane with neither an exit
+// status nor a signal. tmux marks a pane dead when its pty closes but only learns the
+// status on SIGCHLD, and tmux 3.4 can lose that signal for a respawned pane, leaving
+// the child unreaped and the status empty for good. The next SIGCHLD from any child
+// makes the server's waitpid loop reap it, so a no-op run-shell reads the status.
+func unreaped(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Split(line, "\t"); len(f) == 11 && f[3] == "1" && f[4] == "" && f[5] == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // noServer reports whether tmux's stderr says no server is listening on the socket:
@@ -1321,7 +1400,7 @@ func parseList(out string) map[string]Info {
 			continue
 		}
 		s := Info{Session: f[1], Worktree: f[2], Profile: f[9], Pane: f[10], State: Alive}
-		if f[3] == "1" {
+		if f[3] != "0" { // "1" is a dead agent pane; empty is no agent pane left: exited, status 0
 			s.State = Exited
 		}
 		s.RC, _ = strconv.Atoi(f[4])

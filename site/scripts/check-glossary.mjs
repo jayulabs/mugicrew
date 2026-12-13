@@ -21,6 +21,6 @@ export function checkGlossary(page, glossaryMd, built) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null);
-  const built = path.resolve(path.dirname(PAGE), '..', 'build', 'learn', 'bead-glossary.html');
+  const built = path.resolve(path.dirname(PAGE), '..', 'build', 'learn', 'bead-glossary', 'index.html');
   run(checkGlossary(read(PAGE), fs.readFileSync(GLOSSARY, 'utf8'), read(built)), 'bead glossary holds every kind');
 }
